@@ -1,0 +1,89 @@
+import { useState } from 'react';
+import { api, unwrap, listOf, pick, num, fmtBytes, fmtUptime } from '../lib/api';
+import { useI18n } from '../lib/i18n';
+import { Badge, btnGhost, Card, Empty, ErrorBox, input, Progress, Spinner, useFetch } from '../lib/ui';
+
+export default function Server() {
+  const { t, locale } = useI18n();
+  const [lines, setLines] = useState(200);
+  const server = useFetch(async () => unwrap(await api.get('/server')));
+  const health = useFetch(async () => unwrap(await api.get('/server/health')));
+  const logs = useFetch(async () => {
+    const r: any = await api.get(`/server/logs?lines=${lines}`);
+    const d = unwrap(r);
+    if (typeof d === 'string') return d;
+    const arr = listOf(d);
+    if (arr.length) return arr.map((l: any) => typeof l === 'string' ? l
+      : `${pick(l, 'time', 'timestamp', 'created_at') ?? ''} ${pick(l, 'level', '') ?? ''} ${pick(l, 'message', 'line', 'text') ?? JSON.stringify(l)}`).join('\n');
+    return String(pick(d, 'logs', 'output', 'text') ?? '');
+  }, [lines]);
+
+  const d = server.data ?? {};
+  const sys = d.system ?? d.resources ?? d;
+  const services = listOf(d.services ?? d.protocol_status ?? []);
+  const pctOf = (used: any, total: any, direct: any) => {
+    const dd = num(direct); if (dd !== null) return dd <= 1 && dd > 0 ? dd * 100 : dd;
+    const u = num(used), tt = num(total); return u !== null && tt ? (u / tt) * 100 : null;
+  };
+  const resources: [string, number | null, string][] = [
+    [t('cpu'), pctOf(null, null, pick(sys, 'cpu_percent', 'cpu_usage', 'cpu')), ''],
+    [t('ram'), pctOf(pick(sys, 'memory_used_bytes', 'ram_used_bytes'), pick(sys, 'memory_total_bytes', 'ram_total_bytes'), pick(sys, 'memory_percent', 'ram_percent')),
+      `${fmtBytes(pick(sys, 'memory_used_bytes', 'ram_used_bytes'), locale)} / ${fmtBytes(pick(sys, 'memory_total_bytes', 'ram_total_bytes'), locale)}`],
+    [t('disk'), pctOf(pick(sys, 'disk_used_bytes'), pick(sys, 'disk_total_bytes'), pick(sys, 'disk_percent')),
+      `${fmtBytes(pick(sys, 'disk_used_bytes'), locale)} / ${fmtBytes(pick(sys, 'disk_total_bytes'), locale)}`],
+  ];
+  const healthStatus = health.data ? String(pick(health.data, 'status', 'health') ?? (health.data.ok ? 'healthy' : 'unknown')) : null;
+  const info: [string, any][] = [
+    [t('hostname'), pick(sys, 'hostname', 'host', 'name')],
+    [t('version'), pick(d, 'version') ?? pick(sys, 'version', 'os', 'kernel')],
+    [t('uptime'), fmtUptime(pick(sys, 'uptime_seconds', 'uptime'))],
+    [t('network'), pick(sys, 'network') ? JSON.stringify(sys.network)
+      : (pick(sys, 'rx_bytes') !== undefined ? `↓ ${fmtBytes(sys.rx_bytes, locale)} · ↑ ${fmtBytes(sys.tx_bytes, locale)}` : undefined)],
+  ];
+  return <div className="space-y-4">
+    <div className="grid lg:grid-cols-2 gap-4">
+      <Card>
+        <div className="flex items-center justify-between mb-4"><h3 className="font-bold">{t('server')}</h3>
+          <button className={btnGhost} onClick={() => { server.reload(); health.reload(); logs.reload(); }}>↻ {t('refresh')}</button></div>
+        {server.loading ? <Spinner /> : server.error ? <ErrorBox error={server.error} onRetry={server.reload} /> : <>
+          <div className="space-y-3">{resources.map(([name, p, sub]) =>
+            <div key={name}><div className="flex justify-between text-sm mb-1"><span className="text-muted">{name}</span>
+              {sub && <span className="text-xs text-muted" dir="ltr">{sub}</span>}</div><Progress percent={p} /></div>)}</div>
+          <dl className="mt-5 space-y-2 text-sm">{info.filter(([, v]) => v !== undefined && v !== null && v !== '—').map(([k, v]) =>
+            <div key={k} className="flex justify-between gap-3"><dt className="text-muted">{k}</dt><dd className="font-medium break-all" dir="auto">{String(v)}</dd></div>)}</dl>
+        </>}
+      </Card>
+      <Card>
+        <h3 className="font-bold mb-3">{t('health')} & {t('services')}</h3>
+        {health.loading ? <Spinner /> : health.error ? <ErrorBox error={health.error} onRetry={health.reload} />
+          : <div className="flex items-center gap-2 mb-4 text-sm">{t('health')}: {healthStatus && <Badge value={healthStatus} />}</div>}
+        {services.length === 0 && !server.loading ? <Empty /> :
+          <ul className="space-y-2">{services.map((s: any, i: number) =>
+            <li key={i} className="flex items-center justify-between bg-panel2 border border-line rounded-xl px-3 py-2.5 text-sm">
+              <span dir="ltr" className="font-medium">{pick(s, 'name', 'protocol', 'id') ?? '—'}</span>
+              <span className="flex items-center gap-2">
+                {pick(s, 'port') !== undefined && <span className="text-xs text-muted" dir="ltr">:{s.port}</span>}
+                <Badge value={String(pick(s, 'status', 'state') ?? (s.enabled ? 'active' : 'unknown'))} />
+              </span></li>)}</ul>}
+        {health.data && Array.isArray(health.data.checks) && <ul className="mt-3 space-y-2 text-sm">
+          {health.data.checks.map((c: any, i: number) =>
+            <li key={i} className="flex justify-between gap-2"><span dir="ltr">{pick(c, 'name', 'check') ?? i}</span>
+              <Badge value={String(pick(c, 'status') ?? (c.ok ? 'healthy' : 'unhealthy'))} /></li>)}</ul>}
+      </Card>
+    </div>
+    <Card>
+      <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+        <h3 className="font-bold">{t('logs')}</h3>
+        <div className="flex items-center gap-2">
+          <select className={`${input} !w-auto !py-1.5`} value={lines} onChange={e => setLines(Number(e.target.value))}>
+            {[50, 100, 200, 500, 1000].map(n => <option key={n} value={n}>{n}</option>)}
+          </select>
+          <button className={btnGhost} onClick={logs.reload}>↻ {t('refresh')}</button>
+        </div>
+      </div>
+      {logs.loading ? <Spinner /> : logs.error ? <ErrorBox error={logs.error} onRetry={logs.reload} />
+        : logs.data ? <pre dir="ltr" className="bg-black border border-line rounded-xl p-3 text-xs leading-relaxed overflow-auto max-h-[480px] whitespace-pre-wrap break-all text-emerald-100/90">{logs.data}</pre>
+        : <Empty />}
+    </Card>
+  </div>;
+}

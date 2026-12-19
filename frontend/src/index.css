@@ -1,0 +1,9 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+html { color-scheme: dark; }
+body { background:#050807; color:#e6efe9; font-family:Vazirmatn,Tahoma,system-ui,sans-serif; }
+::selection { background:rgba(43,255,136,.35); }
+* { scrollbar-width:thin; scrollbar-color:#24352b transparent; }
+input[type='checkbox'] { accent-color:#2bff88; width:1rem; height:1rem; }
+select option { background:#0c110e; }

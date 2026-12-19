@@ -1,0 +1,805 @@
+//! API tests via tower oneshot — no sockets, no server, no proxy processes.
+use axum::{body::Body, http::{Request, StatusCode}, Router};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use tower::ServiceExt;
+
+struct TestApp { app: Router, dir: PathBuf, state: vireon::AppState }
+impl Drop for TestApp { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.dir); } }
+
+async fn test_app() -> TestApp { test_app_with_log(None).await }
+
+async fn test_app_with_log(log_file: Option<PathBuf>) -> TestApp {
+    let dir = std::env::temp_dir().join(format!("vireon-test-{}-{}",
+        std::process::id(), vireon::random_hex(6)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut state = vireon::make_state(dir.join("test.db"), dir.join("backups")).await.unwrap();
+    if let Some(lf) = log_file { state.log_file = Some(lf); }
+    TestApp { app: vireon::build_app(state.clone()), dir, state }
+}
+
+struct Resp { status: StatusCode, body: Value, text: String, headers: axum::http::HeaderMap }
+
+async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>,
+              cookie: Option<&str>, csrf: Option<&str>) -> Resp {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(c) = cookie { builder = builder.header("cookie", c); }
+    if let Some(t) = csrf { builder = builder.header("x-csrf-token", t); }
+    let req = match body {
+        Some(b) => builder.header("content-type", "application/json")
+            .body(Body::from(b.to_string())).unwrap(),
+        None => builder.body(Body::empty()).unwrap(),
+    };
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = axum::body::to_bytes(resp.into_body(), 4_000_000).await.unwrap();
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    let body = serde_json::from_str(&text).unwrap_or(Value::Null);
+    Resp { status, body, text, headers }
+}
+
+fn session_cookie(r: &Resp) -> String {
+    let raw = r.headers.get("set-cookie").unwrap().to_str().unwrap();
+    assert!(raw.contains("HttpOnly"), "cookie must be HttpOnly: {raw}");
+    assert!(raw.contains("SameSite"), "cookie must set SameSite: {raw}");
+    raw.split(';').next().unwrap().to_string()
+}
+
+/// Setup admin, return (cookie, csrf).
+async fn setup_admin(app: &Router) -> (String, String) {
+    let r = call(app, "POST", "/api/auth/setup",
+        Some(json!({"username": "admin", "password": "password123"})), None, None).await;
+    assert_eq!(r.status, StatusCode::OK, "setup: {}", r.text);
+    (session_cookie(&r), r.body["csrf_token"].as_str().unwrap().to_string())
+}
+
+#[tokio::test]
+async fn auth_flow_setup_login_logout_and_rate_limit() {
+    let t = test_app().await;
+    let r = call(&t.app, "GET", "/api/auth/status", None, None, None).await;
+    assert_eq!(r.body["setup_required"], true);
+    let (cookie, csrf) = setup_admin(&t.app).await;
+
+    // Second setup must be refused
+    let r = call(&t.app, "POST", "/api/auth/setup",
+        Some(json!({"username": "evil", "password": "password123"})), None, None).await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+
+    let r = call(&t.app, "GET", "/api/auth/me", None, Some(&cookie), None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["admin"]["username"], "admin");
+    assert_eq!(r.body["csrf_token"], csrf);
+
+    // Logout (needs CSRF), then me is unauthorized
+    let r = call(&t.app, "POST", "/api/auth/logout", None, Some(&cookie), Some(&csrf)).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = call(&t.app, "GET", "/api/auth/me", None, Some(&cookie), None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+
+    // Wrong password, then correct login
+    let r = call(&t.app, "POST", "/api/auth/login",
+        Some(json!({"username": "admin", "password": "wrong-password"})), None, None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let r = call(&t.app, "POST", "/api/auth/login",
+        Some(json!({"username": "admin", "password": "password123"})), None, None).await;
+    assert_eq!(r.status, StatusCode::OK, "login: {}", r.text);
+    let _ = session_cookie(&r);
+
+    // Rate limit: 5 failures -> 429 even with correct password
+    for _ in 0..5 {
+        let r = call(&t.app, "POST", "/api/auth/login",
+            Some(json!({"username": "admin", "password": "nope-nope"})), None, None).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    }
+    let r = call(&t.app, "POST", "/api/auth/login",
+        Some(json!({"username": "admin", "password": "password123"})), None, None).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn unauthorized_and_csrf_rejection() {
+    let t = test_app().await;
+    for uri in ["/api/users", "/api/dashboard", "/api/settings", "/api/backup", "/api/audit"] {
+        let r = call(&t.app, "GET", uri, None, None, None).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{uri}");
+    }
+    let (cookie, _csrf) = setup_admin(&t.app).await;
+    // Mutation without CSRF token -> 403
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "alice"})), Some(&cookie), None).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "alice"})), Some(&cookie), Some("bogus")).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn user_crud_bulk_search_extend_volume() {
+    let t = test_app().await;
+    let (cookie, csrf) = setup_admin(&t.app).await;
+    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
+
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "alice", "days": 30, "volume_gb": 10})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let alice = r.body["id"].as_i64().unwrap();
+    assert_eq!(r.body["status"], "active");
+    assert!(r.body["subscription_token"].as_str().unwrap().len() >= 32);
+    let exp1 = r.body["expires_at"].as_i64().unwrap();
+    assert_eq!(r.body["volume_limit_bytes"].as_i64().unwrap(), 10 * 1024 * 1024 * 1024);
+
+    // Duplicate username -> 409
+    let r = call(&t.app, "POST", "/api/users", Some(json!({"username": "alice"})), c, s).await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+
+    for name in ["bob", "carol"] {
+        let r = call(&t.app, "POST", "/api/users", Some(json!({"username": name})), c, s).await;
+        assert_eq!(r.status, StatusCode::OK);
+    }
+    // Search / filter
+    let r = call(&t.app, "GET", "/api/users?search=ali", None, c, None).await;
+    assert_eq!(r.body["items"].as_array().unwrap().len(), 1);
+    // total reflects the active filter (pagination-correct)
+    assert_eq!(r.body["total"], 1);
+    let r = call(&t.app, "GET", "/api/users", None, c, None).await;
+    assert_eq!(r.body["total"], 3);
+
+    // Extend + add volume
+    let r = call(&t.app, "POST", &format!("/api/users/{alice}/extend"),
+        Some(json!({"days": 10})), c, s).await;
+    assert_eq!(r.body["expires_at"].as_i64().unwrap(), exp1 + 10 * 86400);
+    let r = call(&t.app, "POST", &format!("/api/users/{alice}/add-volume"),
+        Some(json!({"gb": 5})), c, s).await;
+    assert_eq!(r.body["volume_limit_bytes"].as_i64().unwrap(), 15 * 1024 * 1024 * 1024);
+
+    // Disable / enable / detail
+    let r = call(&t.app, "POST", &format!("/api/users/{alice}/disable"), None, c, s).await;
+    assert_eq!(r.body["status"], "disabled");
+    let r = call(&t.app, "GET", "/api/users?enabled=false", None, c, None).await;
+    assert_eq!(r.body["items"].as_array().unwrap().len(), 1);
+    let r = call(&t.app, "POST", &format!("/api/users/{alice}/enable"), None, c, s).await;
+    assert_eq!(r.body["status"], "active");
+    let r = call(&t.app, "GET", &format!("/api/users/{alice}"), None, c, None).await;
+    assert_eq!(r.body["protocols"].as_array().unwrap().len(), 7);
+    assert_eq!(r.body["subscription"]["exists"], true);
+
+    // Links for all 7 protocols
+    let r = call(&t.app, "GET", &format!("/api/users/{alice}/links"), None, c, None).await;
+    let links = r.body["links"].as_object().unwrap();
+    assert_eq!(links.len(), 7, "{links:?}");
+    assert!(links["vless"].as_str().unwrap().starts_with("vless://"));
+    assert!(links["mtproto"].as_str().unwrap().starts_with("tg://proxy?"));
+
+    // Bulk disable then delete
+    let r = call(&t.app, "GET", "/api/users", None, c, None).await;
+    let ids: Vec<i64> = r.body["items"].as_array().unwrap()
+        .iter().map(|u| u["id"].as_i64().unwrap()).collect();
+    let r = call(&t.app, "POST", "/api/users/bulk",
+        Some(json!({"action": "disable", "ids": ids})), c, s).await;
+    assert_eq!(r.body["affected"], 3);
+    let r = call(&t.app, "POST", "/api/users/bulk",
+        Some(json!({"action": "delete", "ids": ids})), c, s).await;
+    assert_eq!(r.body["affected"], 3);
+    let r = call(&t.app, "GET", "/api/users", None, c, None).await;
+    assert_eq!(r.body["total"], 0);
+    let r = call(&t.app, "GET", &format!("/api/users/{alice}"), None, c, None).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn subscription_output_revoke_rotate() {
+    let t = test_app().await;
+    let (cookie, csrf) = setup_admin(&t.app).await;
+    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "dave", "days": 30, "volume_gb": 2})), c, s).await;
+    let id = r.body["id"].as_i64().unwrap();
+    let token = r.body["subscription_token"].as_str().unwrap().to_string();
+
+    // Public sub: base64 lines + userinfo header
+    let r = call(&t.app, "GET", &format!("/sub/{token}"), None, None, None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let header = r.headers.get("subscription-userinfo").unwrap().to_str().unwrap().to_string();
+    assert!(header.contains("upload=0"), "{header}");
+    assert!(header.contains(&format!("total={}", 2i64 * 1024 * 1024 * 1024)), "{header}");
+    assert!(header.contains("expire="), "{header}");
+    let decoded = String::from_utf8(B64.decode(r.text.trim()).unwrap()).unwrap();
+    for prefix in ["vless://", "vmess://", "trojan://", "ss://", "hysteria2://", "wireguard://", "tg://proxy?"] {
+        assert!(decoded.contains(prefix), "missing {prefix} in:\n{decoded}");
+    }
+    // Public info JSON
+    let r = call(&t.app, "GET", &format!("/api/sub/{token}/info"), None, None, None).await;
+    assert_eq!(r.body["username"], "dave");
+    assert_eq!(r.body["status"], "active");
+
+    // Revoke -> 404; rotate -> new token works, old stays dead
+    let r = call(&t.app, "POST", &format!("/api/users/{id}/subscription/revoke"), None, c, s).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = call(&t.app, "GET", &format!("/sub/{token}"), None, None, None).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let r = call(&t.app, "POST", &format!("/api/users/{id}/subscription/rotate"), None, c, s).await;
+    let token2 = r.body["token"].as_str().unwrap().to_string();
+    assert_ne!(token, token2);
+    let r = call(&t.app, "GET", &format!("/sub/{token2}"), None, None, None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = call(&t.app, "GET", &format!("/sub/{token}"), None, None, None).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+
+    // Disabled user -> 403 with userinfo header
+    call(&t.app, "POST", &format!("/api/users/{id}/disable"), None, c, s).await;
+    let r = call(&t.app, "GET", &format!("/sub/{token2}"), None, None, None).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(r.headers.contains_key("subscription-userinfo"));
+}
+
+#[tokio::test]
+async fn protocols_settings_dashboard_backup_restore() {
+    let t = test_app().await;
+    let (cookie, csrf) = setup_admin(&t.app).await;
+    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
+    call(&t.app, "POST", "/api/users", Some(json!({"username": "erin", "days": 5})), c, s).await;
+    call(&t.app, "POST", "/api/users", Some(json!({"username": "frank"})), c, s).await;
+
+    // Protocol list + server configs for all 7
+    let r = call(&t.app, "GET", "/api/protocols", None, c, None).await;
+    assert_eq!(r.body["items"].as_array().unwrap().len(), 7);
+    for proto in ["vless", "vmess", "trojan", "shadowsocks", "hysteria2", "wireguard", "mtproto"] {
+        let r = call(&t.app, "GET", &format!("/api/protocols/{proto}/server-config"), None, c, None).await;
+        assert_eq!(r.status, StatusCode::OK, "{proto}: {}", r.text);
+        assert_eq!(r.body["config"]["type"], proto);
+        assert!(r.body["config"]["listen_port"].as_i64().unwrap() > 0);
+    }
+    // WG private key must be masked
+    let r = call(&t.app, "GET", "/api/protocols/wireguard/server-config", None, c, None).await;
+    assert_eq!(r.body["config"]["private_key"], "***");
+    // Validate endpoint + service dry-run (no process execution)
+    let r = call(&t.app, "POST", "/api/protocols/validate",
+        Some(json!({"protocol": "trojan", "link": "trojan://pw@example.com:8444#x"})), c, s).await;
+    assert_eq!(r.body["link"]["valid"], true);
+    let r = call(&t.app, "POST", "/api/protocols/vless/service",
+        Some(json!({"action": "restart", "dry_run": true})), c, s).await;
+    assert_eq!(r.body["argv"], json!(["systemctl", "restart", "vireon-singbox"]));
+    let r = call(&t.app, "POST", "/api/protocols/vless/service",
+        Some(json!({"action": "restart; rm -rf /", "dry_run": true})), c, s).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+
+    // Settings: telegram token masked on read
+    let r = call(&t.app, "PUT", "/api/settings",
+        Some(json!({"host": "vpn.example.com", "ports": {"vless": 10443},
+                    "telegram_token": "123456:SECRETTOKEN", "telegram_chat_id": "999"})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["host"], "vpn.example.com");
+    assert_eq!(r.body["ports"]["vless"], 10443);
+    assert!(!r.text.contains("SECRETTOKEN"), "token leaked: {}", r.text);
+    assert_eq!(r.body["telegram_token_set"], true);
+    let r = call(&t.app, "GET", "/api/settings", None, c, None).await;
+    assert!(!r.text.contains("SECRETTOKEN"));
+    // Links now use new host/port
+    let r = call(&t.app, "GET", "/api/users?search=erin", None, c, None).await;
+    let erin = r.body["items"][0]["id"].as_i64().unwrap();
+    let r = call(&t.app, "GET", &format!("/api/users/{erin}/links"), None, c, None).await;
+    assert!(r.body["links"]["vless"].as_str().unwrap().contains("@vpn.example.com:10443"));
+
+    // Dashboard counts (real DB)
+    let r = call(&t.app, "GET", "/api/dashboard", None, c, None).await;
+    assert_eq!(r.body["users"]["total"], 2);
+    assert_eq!(r.body["users"]["enabled"], 2);
+    assert!(r.body["recent_events"].as_array().unwrap().len() >= 2);
+    assert!(r.body["server"]["memory"]["total_bytes"].as_u64().unwrap() > 0);
+
+    // Server stats + health
+    let r = call(&t.app, "GET", "/api/servers/stats", None, c, None).await;
+    assert!(r.body["uptime_seconds"].as_i64().unwrap() > 0);
+    let r = call(&t.app, "GET", "/api/health", None, None, None).await;
+    assert_eq!(r.body["status"], "ok");
+
+    // Backup -> delete user -> restore roundtrip
+    let r = call(&t.app, "POST", "/api/backup", None, c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let backup_id = r.body["id"].as_i64().unwrap();
+    assert!(r.body["size_bytes"].as_i64().unwrap() > 0);
+    let r = call(&t.app, "POST", &format!("/api/backup/{backup_id}/validate"), None, c, s).await;
+    assert_eq!(r.body["valid"], true);
+    let r = call(&t.app, "DELETE", &format!("/api/users/{erin}"), None, c, s).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = call(&t.app, "GET", "/api/users", None, c, None).await;
+    assert_eq!(r.body["total"], 1);
+    let r = call(&t.app, "POST", &format!("/api/backup/{backup_id}/restore"), None, c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "restore: {}", r.text);
+    let r = call(&t.app, "GET", "/api/users?search=erin", None, c, None).await;
+    assert_eq!(r.body["items"].as_array().unwrap().len(), 1, "erin must be back after restore");
+    // Session survived restore (admin/session rows were in the backup)
+    let r = call(&t.app, "GET", "/api/backup", None, c, None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(!r.body["items"].as_array().unwrap().is_empty());
+
+    // Audit log has entries
+    let r = call(&t.app, "GET", "/api/audit?limit=5", None, c, None).await;
+    assert!(!r.body["items"].as_array().unwrap().is_empty());
+
+    // Telegram test without config -> 400 (clear token first; no network call)
+    call(&t.app, "PUT", "/api/settings",
+        Some(json!({"telegram_token": "", "telegram_chat_id": ""})), c, s).await;
+    let r = call(&t.app, "POST", "/api/telegram/test", Some(json!({})), c, s).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+}
+
+// ---------- integration pass: frontend/installer alignment ----------
+
+#[tokio::test]
+async fn healthz_and_frontend_aliases() {
+    // Log file that does not exist -> empty list + note.
+    let missing_log = std::env::temp_dir().join(format!("vireon-no-log-{}", vireon::random_hex(6)));
+    let t = test_app_with_log(Some(missing_log)).await;
+
+    // Public healthz, no auth.
+    let r = call(&t.app, "GET", "/healthz", None, None, None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.text.trim(), "ok");
+
+    // Aliases are protected like the canonical routes.
+    for uri in ["/api/backups", "/api/subscriptions", "/api/server",
+                "/api/server/health", "/api/server/logs"] {
+        let r = call(&t.app, "GET", uri, None, None, None).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{uri}");
+    }
+
+    let (cookie, csrf) = setup_admin(&t.app).await;
+    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "ivan", "days": 30})), c, s).await;
+    let user_id = r.body["id"].as_i64().unwrap();
+    let old_token = r.body["subscription_token"].as_str().unwrap().to_string();
+
+    // Subscriptions list: id/user/status/updated_at, never token or url.
+    let r = call(&t.app, "GET", "/api/subscriptions", None, c, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let items = r.body["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    let sub = &items[0];
+    assert_eq!(sub["user_id"], user_id);
+    assert_eq!(sub["user_name"], "ivan");
+    assert_eq!(sub["status"], "active");
+    assert!(sub["updated_at"].as_i64().unwrap() > 0);
+    assert!(sub.get("token").is_none() && sub.get("url").is_none()
+        && sub.get("token_hash").is_none(), "list must not leak token/url: {sub}");
+    let sub_id = sub["id"].as_i64().unwrap();
+
+    // Rotate by subscription id returns the new url once; old token dies.
+    let r = call(&t.app, "POST", &format!("/api/subscriptions/{sub_id}/rotate"), None, c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let url = r.body["url"].as_str().unwrap().to_string();
+    assert!(url.starts_with("/sub/"), "{url}");
+    let new_token = url.trim_start_matches("/sub/").to_string();
+    assert_ne!(new_token, old_token);
+    let r = call(&t.app, "GET", &format!("/sub/{old_token}"), None, None, None).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let r = call(&t.app, "GET", &format!("/sub/{new_token}"), None, None, None).await;
+    assert_eq!(r.status, StatusCode::OK);
+
+    // Revoke by subscription id; unknown id -> 404.
+    let r = call(&t.app, "POST", &format!("/api/subscriptions/{sub_id}/revoke"), None, c, s).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["status"], "revoked");
+    let r = call(&t.app, "GET", &format!("/sub/{new_token}"), None, None, None).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let r = call(&t.app, "GET", "/api/subscriptions", None, c, None).await;
+    assert_eq!(r.body["items"][0]["status"], "revoked");
+    let r = call(&t.app, "POST", "/api/subscriptions/99999/rotate", None, c, s).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+
+    // Backups aliases: create/list/validate/download/delete.
+    let r = call(&t.app, "POST", "/api/backups", None, c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let backup_id = r.body["id"].as_i64().unwrap();
+    assert_eq!(r.body["name"], r.body["filename"]);
+    let r = call(&t.app, "GET", "/api/backups", None, c, None).await;
+    let items = r.body["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["status"], "ok");
+    assert_eq!(items[0]["download_url"], format!("/api/backups/{backup_id}/download"));
+    let r = call(&t.app, "POST", &format!("/api/backups/{backup_id}/validate"), None, c, s).await;
+    assert_eq!(r.body["valid"], true);
+    let r = call(&t.app, "GET", &format!("/api/backups/{backup_id}/download"), None, c, None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.text.len() > 100, "download should return DB bytes");
+    let r = call(&t.app, "DELETE", &format!("/api/backups/{backup_id}"), None, c, s).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = call(&t.app, "GET", "/api/backups", None, c, None).await;
+    assert!(r.body["items"].as_array().unwrap().is_empty());
+
+    // Server alias shape.
+    let r = call(&t.app, "GET", "/api/server", None, c, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.body["hostname"].is_string());
+    assert_eq!(r.body["version"], vireon::VERSION);
+    assert!(r.body["uptime_seconds"].as_i64().unwrap() > 0);
+    assert!(r.body["rx_bytes"].as_u64().is_some());
+    assert!(r.body["tx_bytes"].as_u64().is_some());
+    assert!(r.body["system"]["memory_total_bytes"].as_u64().unwrap() > 0);
+    let services = r.body["services"].as_array().unwrap();
+    assert_eq!(services.len(), 7);
+    assert_eq!(services[0]["name"], "vless");
+    assert_eq!(services[0]["status"], "enabled");
+
+    let r = call(&t.app, "GET", "/api/server/health", None, c, None).await;
+    assert_eq!(r.body["status"], "ok");
+    assert_eq!(r.body["ok"], true);
+    assert_eq!(r.body["checks"][0]["name"], "database");
+    assert_eq!(r.body["checks"][0]["ok"], true);
+
+    // Logs: missing file -> empty + note; lines param accepted and capped.
+    let r = call(&t.app, "GET", "/api/server/logs?lines=99999", None, c, None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["logs"].as_array().unwrap().len(), 0);
+    assert!(r.body["note"].as_str().unwrap().contains("journal"));
+}
+
+#[tokio::test]
+async fn server_logs_reads_configured_file_tail() {
+    let dir = std::env::temp_dir().join(format!("vireon-log-test-{}", vireon::random_hex(6)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let log_path = dir.join("vireon.log");
+    std::fs::write(&log_path, "line1\nline2\nline3\nline4\nline5\n").unwrap();
+    let t = test_app_with_log(Some(log_path)).await;
+    let (cookie, _csrf) = setup_admin(&t.app).await;
+    let r = call(&t.app, "GET", "/api/server/logs?lines=2", None, Some(&cookie), None).await;
+    assert_eq!(r.body["logs"], json!(["line4", "line5"]));
+    let r = call(&t.app, "GET", "/api/server/logs", None, Some(&cookie), None).await;
+    assert_eq!(r.body["logs"].as_array().unwrap().len(), 5);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn protocol_settings_persist_and_drive_links() {
+    let t = test_app().await;
+    let (cookie, csrf) = setup_admin(&t.app).await;
+    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
+    let r = call(&t.app, "POST", "/api/users", Some(json!({"username": "judy"})), c, s).await;
+    let judy = r.body["id"].as_i64().unwrap();
+
+    // Frontend PUT shape: nested settings + flattened copy.
+    let r = call(&t.app, "PUT", "/api/protocols/vless",
+        Some(json!({"enabled": true,
+                    "settings": {"enabled": true, "port": 10444, "transport": "ws",
+                                 "security": "tls", "path": "/ws-path", "host": "cdn.example.com"},
+                    "port": 10444, "transport": "ws", "security": "tls",
+                    "path": "/ws-path", "host": "cdn.example.com"})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["id"], "vless");
+    assert_eq!(r.body["settings"]["port"], 10444);
+    assert_eq!(r.body["settings"]["transport"], "ws");
+    assert_eq!(r.body["settings"]["host"], "cdn.example.com");
+
+    // GET reflects persisted settings.
+    let r = call(&t.app, "GET", "/api/protocols", None, c, None).await;
+    let vless = r.body["items"].as_array().unwrap().iter()
+        .find(|p| p["id"] == "vless").unwrap().clone();
+    assert_eq!(vless["enabled"], true);
+    assert_eq!(vless["status"], "enabled");
+    assert_eq!(vless["settings"]["path"], "/ws-path");
+    assert_eq!(vless["port"], 10444);
+
+    // Link generation uses stored port/host/transport/path.
+    let r = call(&t.app, "GET", &format!("/api/users/{judy}/links"), None, c, None).await;
+    let link = r.body["links"]["vless"].as_str().unwrap().to_string();
+    assert!(link.contains("@cdn.example.com:10444"), "{link}");
+    assert!(link.contains("type=ws"), "{link}");
+    assert!(link.contains("path=%2Fws-path"), "{link}");
+
+    // Disabling a protocol globally removes it from links + subscription.
+    let r = call(&t.app, "PUT", "/api/protocols/mtproto",
+        Some(json!({"enabled": false, "settings": {"enabled": false}})), c, s).await;
+    assert_eq!(r.body["status"], "disabled");
+    let r = call(&t.app, "GET", &format!("/api/users/{judy}/links"), None, c, None).await;
+    assert!(r.body["links"].get("mtproto").is_none(), "{}", r.text);
+    assert_eq!(r.body["links"].as_object().unwrap().len(), 6);
+    let r = call(&t.app, "GET", "/api/protocols", None, c, None).await;
+    let mt = r.body["items"].as_array().unwrap().iter()
+        .find(|p| p["id"] == "mtproto").unwrap().clone();
+    assert_eq!(mt["enabled"], false);
+
+    // Validation + unknown protocol.
+    let r = call(&t.app, "PUT", "/api/protocols/vless",
+        Some(json!({"settings": {"port": 70000}})), c, s).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = call(&t.app, "PUT", "/api/protocols/nope",
+        Some(json!({"enabled": true})), c, s).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn dashboard_frontend_shape_and_alerts() {
+    let t = test_app().await;
+    let (cookie, csrf) = setup_admin(&t.app).await;
+    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
+
+    // Fresh panel: no users, no backup -> only the no-backup alert.
+    let r = call(&t.app, "GET", "/api/dashboard", None, c, None).await;
+    assert_eq!(r.body["users"]["total"], 0);
+    assert_eq!(r.body["traffic_daily"].as_array().unwrap().len(), 14);
+    let alerts = r.body["alerts"].as_array().unwrap();
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+    assert_eq!(alerts[0]["type"], "no_backup");
+
+    // active + expired + volume-exceeded + disabled users
+    call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "kate", "volume_bytes": 1000})), c, s).await;
+    call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "leo", "expires_at": 1000000000})), c, s).await;
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "mia", "volume_bytes": 100})), c, s).await;
+    let mia = r.body["id"].as_i64().unwrap();
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "ned", "enabled": false})), c, s).await;
+    assert_eq!(r.body["status"], "disabled");
+
+    // Seed real usage + daily traffic directly in the DB.
+    let pool = t.state.pool().await;
+    sqlx::query("UPDATE users SET upload_bytes=40, download_bytes=80 WHERE id=?")
+        .bind(mia).execute(&pool).await.unwrap();
+    let today = vireon::dashboard::date_string(vireon::now());
+    let yesterday = vireon::dashboard::date_string(vireon::now() - 86400);
+    for (day, up, down) in [(&today, 10i64, 20i64), (&yesterday, 1, 2)] {
+        sqlx::query("INSERT INTO traffic_daily(user_id,day,upload_bytes,download_bytes) VALUES(?,?,?,?)")
+            .bind(mia).bind(day).bind(up).bind(down).execute(&pool).await.unwrap();
+    }
+    // An old backup row (30 days) -> backup-age alert, not no-backup.
+    sqlx::query("INSERT INTO backups(filename,size_bytes,sha256,created_at) VALUES('old.db',1,'x',?)")
+        .bind(vireon::now() - 30 * 86400).execute(&pool).await.unwrap();
+
+    let r = call(&t.app, "GET", "/api/dashboard", None, c, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["users"]["total"], 4);
+    assert_eq!(r.body["users"]["active"], 1);
+    assert_eq!(r.body["users"]["disabled"], 1);
+    assert_eq!(r.body["users"]["expired"], 1);
+    assert_eq!(r.body["users"]["enabled"], 3); // legacy field kept
+    assert_eq!(r.body["traffic"]["used_bytes"], 120);
+    assert_eq!(r.body["traffic"]["limit_bytes"], 1100);
+    assert_eq!(r.body["traffic"]["remaining_bytes"], 1000); // kate 1000 + mia max(100-120,0)
+    assert_eq!(r.body["traffic"]["total_bytes"], 120); // legacy field kept
+    assert!(r.body["system"]["cpu_percent"].is_number());
+    assert!(r.body["system"]["memory_total_bytes"].as_u64().unwrap() > 0);
+    assert!(r.body["system"]["disk_total_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(r.body["services"].as_array().unwrap().len(), 7);
+    assert_eq!(r.body["protocols"].as_array().unwrap().len(), 7);
+    assert_eq!(r.body["services"][0]["name"], "vless");
+    assert_eq!(r.body["services"][0]["enabled"], true);
+
+    let daily = r.body["traffic_daily"].as_array().unwrap();
+    assert_eq!(daily.len(), 14);
+    assert_eq!(daily[13]["date"], today);
+    assert_eq!(daily[13]["bytes"], 30);
+    assert_eq!(daily[12]["date"], yesterday);
+    assert_eq!(daily[12]["bytes"], 3);
+    assert_eq!(daily[0]["bytes"], 0);
+
+    let alerts = r.body["alerts"].as_array().unwrap();
+    let types: Vec<&str> = alerts.iter().filter_map(|a| a["type"].as_str()).collect();
+    assert!(types.contains(&"expired_users"), "{types:?}");
+    assert!(types.contains(&"volume_exceeded"), "{types:?}");
+    assert!(types.contains(&"backup_old"), "{types:?}");
+    for a in alerts { assert!(a["message"].as_str().unwrap().len() > 3); }
+
+    let events = r.body["recent_events"].as_array().unwrap();
+    assert!(!events.is_empty());
+    assert!(events[0]["type"].is_string());
+    assert!(events[0]["message"].is_string());
+}
+
+#[tokio::test]
+async fn settings_frontend_fields() {
+    let t = test_app().await;
+    let (cookie, csrf) = setup_admin(&t.app).await;
+    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
+
+    let r = call(&t.app, "GET", "/api/settings", None, c, None).await;
+    assert_eq!(r.body["panel_port"], 8080);
+    assert_eq!(r.body["language"], "fa");
+    assert_eq!(r.body["telegram_token_configured"], false);
+    assert_eq!(r.body["server_host"], r.body["host"]);
+    assert_eq!(r.body["vless_port"], 443);
+
+    // Exact frontend settings-page payload shape.
+    let r = call(&t.app, "PUT", "/api/settings",
+        Some(json!({"server_host": "vpn2.example.com", "host": "vpn2.example.com",
+                    "language": "en", "telegram_chat_id": "4242",
+                    "panel_port": 18080, "vless_port": 10443, "mtproto_port": 18446,
+                    "telegram_bot_token": "123456:SECRETTOKEN"})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["host"], "vpn2.example.com");
+    assert_eq!(r.body["server_host"], "vpn2.example.com");
+    assert_eq!(r.body["panel_port"], 18080);
+    assert_eq!(r.body["language"], "en");
+    assert_eq!(r.body["vless_port"], 10443);
+    assert_eq!(r.body["ports"]["vless"], 10443);
+    assert_eq!(r.body["mtproto_port"], 18446);
+    assert_eq!(r.body["telegram_token_configured"], true);
+    assert!(!r.text.contains("SECRETTOKEN"), "token leaked: {}", r.text);
+
+    let r = call(&t.app, "GET", "/api/settings", None, c, None).await;
+    assert_eq!(r.body["panel_port"], 18080);
+    assert_eq!(r.body["language"], "en");
+    assert!(!r.text.contains("SECRETTOKEN"));
+
+    let r = call(&t.app, "PUT", "/api/settings",
+        Some(json!({"panel_port": 0})), c, s).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn user_create_frontend_aliases() {
+    let t = test_app().await;
+    let (cookie, csrf) = setup_admin(&t.app).await;
+    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
+
+    // name + duration_days + volume_bytes + protocols[] (frontend payload)
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"name": "gina", "username": "gina", "note": "", "enabled": true,
+                    "protocols": ["vless", "trojan"], "volume_bytes": 12345,
+                    "expires_at": null, "duration_days": 30})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let gina = r.body["id"].as_i64().unwrap();
+    assert_eq!(r.body["username"], "gina");
+    assert_eq!(r.body["name"], "gina");
+    assert_eq!(r.body["volume_limit_bytes"], 12345);
+    assert_eq!(r.body["volume_bytes"], 12345);
+    let span = r.body["expires_at"].as_i64().unwrap() - r.body["created_at"].as_i64().unwrap();
+    assert!((30 * 86400 - 2..=30 * 86400 + 2).contains(&span), "span {span}");
+    assert_eq!(r.body["protocols"], json!(["vless", "trojan"]));
+
+    // Only the listed protocols produce links.
+    let r = call(&t.app, "GET", &format!("/api/users/{gina}/links"), None, c, None).await;
+    let links = r.body["links"].as_object().unwrap();
+    assert_eq!(links.len(), 2, "{links:?}");
+    assert!(links.contains_key("vless") && links.contains_key("trojan"));
+
+    // Detail: configs + activity in frontend shape.
+    let r = call(&t.app, "GET", &format!("/api/users/{gina}"), None, c, None).await;
+    let configs = r.body["configs"].as_array().unwrap();
+    assert_eq!(configs.len(), 7);
+    let vless_cfg = configs.iter().find(|x| x["protocol"] == "vless").unwrap();
+    assert!(vless_cfg["config"].as_str().unwrap().starts_with("vless://"));
+    assert_eq!(vless_cfg["status"], "enabled");
+    let wg_cfg = configs.iter().find(|x| x["protocol"] == "wireguard").unwrap();
+    assert_eq!(wg_cfg["status"], "disabled");
+    assert!(!r.body["activity"].as_array().unwrap().is_empty());
+
+    // ISO-8601 expires_at; explicit expires_at wins over duration_days.
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "hank", "expires_at": "2030-01-02T00:00:00Z",
+                    "duration_days": 1})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["expires_at"], 1893542400i64);
+    let hank = r.body["id"].as_i64().unwrap();
+
+    // Update with protocols[] + explicit null expiry (clears).
+    let r = call(&t.app, "PUT", &format!("/api/users/{hank}"),
+        Some(json!({"name": "hank", "username": "hank", "note": "", "enabled": true,
+                    "protocols": ["shadowsocks"], "volume_bytes": 0,
+                    "expires_at": null})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.body["expires_at"].is_null());
+    assert_eq!(r.body["protocols"], json!(["shadowsocks"]));
+
+    // Unknown protocol in create -> 400, no user created.
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "ivan2", "protocols": ["nope"]})), c, s).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+
+    // List: page/per_page + status filter + protocols column.
+    let r = call(&t.app, "GET", "/api/users?page=1&per_page=1", None, c, None).await;
+    assert_eq!(r.body["items"].as_array().unwrap().len(), 1);
+    assert_eq!(r.body["total"], 2);
+    assert_eq!(r.body["per_page"], 1);
+    let r = call(&t.app, "GET", "/api/users?status=active", None, c, None).await;
+    assert_eq!(r.body["total"], 2);
+    assert!(r.body["items"][0]["protocols"].is_array());
+    let r = call(&t.app, "GET", "/api/users?status=expired", None, c, None).await;
+    assert_eq!(r.body["total"], 0);
+
+    // add-volume with volume_bytes; bulk extend/add_volume/reset_usage.
+    let r = call(&t.app, "POST", &format!("/api/users/{gina}/add-volume"),
+        Some(json!({"volume_bytes": 655})), c, s).await;
+    assert_eq!(r.body["volume_limit_bytes"], 13000);
+    let r = call(&t.app, "POST", "/api/users/bulk",
+        Some(json!({"ids": [gina, hank], "action": "extend", "days": 5})), c, s).await;
+    assert_eq!(r.body["affected"], 2);
+    let r = call(&t.app, "POST", "/api/users/bulk",
+        Some(json!({"ids": [gina], "action": "add_volume", "volume_bytes": 1000})), c, s).await;
+    assert_eq!(r.body["affected"], 1);
+    let r = call(&t.app, "GET", &format!("/api/users/{gina}"), None, c, None).await;
+    assert_eq!(r.body["volume_limit_bytes"], 14000);
+    let r = call(&t.app, "POST", "/api/users/bulk",
+        Some(json!({"ids": [gina], "action": "reset_usage"})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = call(&t.app, "POST", "/api/users/bulk",
+        Some(json!({"ids": [gina], "action": "bogus"})), c, s).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn cli_backup_restore_and_create_admin() {
+    let t = test_app().await;
+    let (cookie, csrf) = setup_admin(&t.app).await;
+    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
+    call(&t.app, "POST", "/api/users", Some(json!({"username": "olga"})), c, s).await;
+
+    // create-admin core: admin already exists -> "exists", password untouched.
+    let pool = t.state.pool().await;
+    let outcome = vireon::auth::create_admin_cli(&pool, "admin", Some("other-password"))
+        .await.unwrap();
+    assert_eq!(outcome, "exists");
+    let r = call(&t.app, "POST", "/api/auth/login",
+        Some(json!({"username": "admin", "password": "other-password"})), None, None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let r = call(&t.app, "POST", "/api/auth/login",
+        Some(json!({"username": "admin", "password": "password123"})), None, None).await;
+    assert_eq!(r.status, StatusCode::OK);
+
+    // CLI backup bundle into the backup dir (history row recorded).
+    let config_path = t.dir.join("config.toml");
+    std::fs::write(&config_path, "[panel]\nport = 8080\n").unwrap();
+    let cfg = vireon::config::Config {
+        db_path: t.dir.join("test.db"),
+        backup_dir: t.dir.join("backups"),
+        config_path: Some(config_path),
+        ..Default::default()
+    };
+    let bundle = t.dir.join("backups").join("vireon-backup-test.tar.gz");
+    let out = vireon::backup::cli_backup(&cfg, &bundle).await.unwrap();
+    assert_eq!(out, bundle);
+    let bytes = std::fs::read(&bundle).unwrap();
+    assert_eq!(&bytes[..2], &[0x1f, 0x8b], "bundle must be gzip");
+    // Bundle validates and contains db + config.
+    let manifest = vireon::backup::validate_backup_file(&bundle).await.unwrap();
+    assert_eq!(manifest["includes_config"], true);
+    let (db_bytes, _) = vireon::backup::extract_db(&bundle).unwrap();
+    assert!(db_bytes.len() > 1000);
+    let r = call(&t.app, "GET", "/api/backups", None, c, None).await;
+    let names: Vec<&str> = r.body["items"].as_array().unwrap().iter()
+        .filter_map(|b| b["name"].as_str()).collect();
+    assert!(names.contains(&"vireon-backup-test.tar.gz"), "{names:?}");
+
+    // Restore the bundle onto a fresh DB path; data + admin come back.
+    let restored_dir = t.dir.join("restored");
+    std::fs::create_dir_all(&restored_dir).unwrap();
+    let cfg2 = vireon::config::Config {
+        db_path: restored_dir.join("vireon.db"),
+        backup_dir: restored_dir.join("backups"),
+        ..Default::default()
+    };
+    vireon::backup::cli_restore(&cfg2, &bundle).await.unwrap();
+    let state2 = vireon::make_state(cfg2.db_path.clone(), cfg2.backup_dir.clone()).await.unwrap();
+    let app2 = vireon::build_app(state2);
+    let r = call(&app2, "POST", "/api/auth/login",
+        Some(json!({"username": "admin", "password": "password123"})), None, None).await;
+    assert_eq!(r.status, StatusCode::OK, "login on restored DB: {}", r.text);
+    let cookie2 = session_cookie(&r);
+    let r = call(&app2, "GET", "/api/users?search=olga", None, Some(&cookie2), None).await;
+    assert_eq!(r.body["total"], 1);
+
+    // Raw .db restore input also works (API backup format).
+    let cfg3 = vireon::config::Config {
+        db_path: restored_dir.join("raw.db"),
+        backup_dir: restored_dir.join("backups"),
+        ..Default::default()
+    };
+    let raw = t.dir.join("raw-copy.db");
+    std::fs::write(&raw, &db_bytes).unwrap();
+    vireon::backup::cli_restore(&cfg3, &raw).await.unwrap();
+    assert!(cfg3.db_path.exists());
+
+    // create-admin on a fresh DB: created once, then exists.
+    let fresh = vireon::connect_db(&t.dir.join("fresh.db")).await.unwrap();
+    assert_eq!(vireon::auth::create_admin_cli(&fresh, "root", Some("password123"))
+        .await.unwrap(), "created");
+    assert_eq!(vireon::auth::create_admin_cli(&fresh, "root", Some("changed-password"))
+        .await.unwrap(), "exists");
+    // Missing password on a fresh DB is an error, not a silent default.
+    let fresh2 = vireon::connect_db(&t.dir.join("fresh2.db")).await.unwrap();
+    assert!(vireon::auth::create_admin_cli(&fresh2, "root", None).await.is_err());
+}

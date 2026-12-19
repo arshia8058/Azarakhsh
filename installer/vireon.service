@@ -1,0 +1,53 @@
+[Unit]
+Description=Vireon panel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=vireon
+Group=vireon
+WorkingDirectory=/var/lib/vireon
+EnvironmentFile=/etc/vireon/vireon.env
+ExecStart=/opt/vireon/bin/vireon serve --config /etc/vireon/config.toml
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+
+# Hardening: the panel runs unprivileged. Managing proxy cores or binding
+# privileged ports, if ever needed, belongs in a separate privileged helper,
+# not in this unit.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RemoveIPC=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+ReadWritePaths=/var/lib/vireon /var/log/vireon
+ReadOnlyPaths=/opt/vireon /etc/vireon
+
+# Resource limits (sized for a 1 CPU / 1 GB host).
+LimitNOFILE=65535
+MemoryMax=768M
+CPUQuota=90%
+TasksMax=512
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=vireon
+
+[Install]
+WantedBy=multi-user.target
