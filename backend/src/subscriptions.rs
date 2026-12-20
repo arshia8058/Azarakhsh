@@ -134,7 +134,19 @@ pub async fn build_links(pool: &SqlitePool, user: &Value) -> ApiResult<Vec<(Stri
     // Stable protocol order; globally disabled protocols are excluded.
     // Every config name is "<flag> <Country> | <PROTOCOL>" from the
     // detected/manual server location (🌐 Unknown until detected).
+    // Enabled inbounds drive vless/vmess/trojan/shadowsocks links.
+    for ib in crate::inbounds::list_inbounds(pool).await.iter().filter(|i| i.enabled) {
+        if let Some(r) = rows.iter().find(|r| r.get::<String, _>("protocol") == ib.protocol) {
+            let extra: Value = serde_json::from_str(&r.get::<String, _>("extra_json")).unwrap_or(json!({}));
+            if let Ok(link) = crate::inbounds::inbound_link(ib,
+                &r.get::<String, _>("credential"), &extra, &host, &geo) {
+                out.push((ib.protocol.clone(), link));
+            }
+        }
+    }
     for proto in protocols::PROTOCOLS {
+        // OpenVPN is file-based; inbound protocols handled above.
+        if proto == "openvpn" || crate::inbounds::INBOUND_PROTOCOLS.contains(&proto) { continue; }
         let ps = settings::protocol_settings(&map, proto);
         if !ps.enabled { continue; }
         if let Some(r) = rows.iter().find(|r| r.get::<String, _>("protocol") == proto) {
@@ -144,7 +156,10 @@ pub async fn build_links(pool: &SqlitePool, user: &Value) -> ApiResult<Vec<(Stri
             let ctx = protocols::LinkCtx { host: &proto_host, port: ps.port,
                 name: &name, wg_server_public: &wg_pub,
                 transport: &ps.transport, security: &ps.security, path: &ps.path,
-                sni: &ps.sni, insecure: ps.insecure };
+                sni: &ps.sni, insecure: ps.insecure, pinned_ca256: &ps.pinned_ca256, mtu: ps.mtu,
+                keepalive: ps.keepalive, dns: &ps.dns,
+                up_mbps: ps.up_mbps, down_mbps: ps.down_mbps,
+                obfs_password: &ps.obfs_password, wg_ws: ps.wg_ws, reality_public_key: "", reality_short_id: "" };
             if let Ok(link) = protocols::client_link(proto, &r.get::<String, _>("credential"), &extra, &ctx) {
                 out.push((proto.to_string(), link));
             }
@@ -230,7 +245,20 @@ fn qr_svg(link: &str) -> String {
 /// admin information; configs shown are exactly this user's own links
 /// (same generation as the base64 form), each copyable one by one with
 /// its own QR code, like Arshia-Panel.
-pub fn render_sub_page(user: &Value, links: &[(String, String)], geo: &geo::GeoInfo, token: &str) -> String {
+/// OpenVPN .ovpn available for this user: protocol enabled, user
+/// credential present+enabled, and CA configured (without a CA the
+/// profile cannot verify the server, so no broken download is shown).
+pub async fn openvpn_available(pool: &SqlitePool, user: &Value) -> bool {
+    let map = settings::get_all(pool).await;
+    let ps = settings::protocol_settings(&map, "openvpn");
+    if !ps.enabled || ps.ca_cert.is_empty() { return false; }
+    sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM user_protocols WHERE user_id=? AND protocol='openvpn' AND enabled=1")
+        .bind(user["id"].as_i64().unwrap_or(0))
+        .fetch_one(pool).await.map(|n| n > 0).unwrap_or(false)
+}
+
+pub fn render_sub_page(user: &Value, links: &[(String, String)], geo: &geo::GeoInfo, token: &str, openvpn: bool) -> String {
     let username = html_escape(user["username"].as_str().unwrap_or(""));
     let status = user["status"].as_str().unwrap_or("active");
     let (status_fa, status_cls) = match status {
@@ -284,6 +312,16 @@ pub fn render_sub_page(user: &Value, links: &[(String, String)], geo: &geo::GeoI
                 link = html_escape(link))
         }).collect()
     };
+    let servers = if openvpn && !token.is_empty() {
+        format!(r#"{servers}<div class="cfg">
+<div class="cfg-head"><span class="cfg-name">{name}</span><span class="muted" dir="ltr">openvpn</span></div>
+<p class="muted">فایل کانفیگ OpenVPN (TCP) — در برنامه OpenVPN وارد کنید.</p>
+<div class="cfg-actions">
+<a class="ghost dl" href="/sub/{token}/openvpn.ovpn" download>دانلود فایل OpenVPN</a>
+</div></div>"#,
+            name = html_escape(&geo::config_name(geo, "openvpn")),
+            token = html_escape(token))
+    } else { servers };
     let all_links = html_escape(
         &links.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>().join("\n"));
     let total_s = if unlimited { "نامحدود".to_string() } else { fmt_bytes(total) };
@@ -377,7 +415,7 @@ if(el)el.hidden=!el.hidden}}
 </script>
 </body></html>"#,
         used_s = fmt_bytes(used),
-        config_count = links.len(),
+        config_count = links.len() + if openvpn { 1 } else { 0 },
         start_date = fmt_date(user["created_at"].as_i64()),
         expiry_date = fmt_date(expires),
     )
@@ -400,9 +438,10 @@ pub async fn public_sub(
         let links = if status == "active" {
             build_links(&pool, &user).await?
         } else { vec![] };
+        let openvpn = status == "active" && openvpn_available(&pool, &user).await;
         let map = settings::get_all(&pool).await;
         let geo = geo::from_map(&map);
-        let mut resp = render_sub_page(&user, &links, &geo, &token).into_response();
+        let mut resp = render_sub_page(&user, &links, &geo, &token, openvpn).into_response();
         resp.headers_mut().insert(header::CONTENT_TYPE,
             "text/html; charset=utf-8".parse().unwrap());
         resp.headers_mut().insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
@@ -455,8 +494,9 @@ pub async fn public_wireguard_conf(
     let extra: Value = serde_json::from_str(&row.get::<String, _>("extra_json"))
         .unwrap_or(json!({}));
     let ctx = protocols::LinkCtx { host: &host, port: ps.port, name: "",
-        wg_server_public: &wg_pub, transport: "", security: "", path: "",
-        sni: "", insecure: false };
+        wg_server_public: &wg_pub, transport: "", security: "", path: &ps.path,
+        sni: "", insecure: false, pinned_ca256: "", mtu: ps.mtu, keepalive: ps.keepalive,
+        dns: &ps.dns, up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: ps.wg_ws, reality_public_key: "", reality_short_id: "" };
     let conf = protocols::wireguard_client_config(
         &row.get::<String, _>("credential"), &extra, &ctx);
     let safe_name: String = user["username"].as_str().unwrap_or("user").chars()
@@ -467,6 +507,54 @@ pub async fn public_wireguard_conf(
         "text/plain; charset=utf-8".parse().unwrap());
     resp.headers_mut().insert(header::CONTENT_DISPOSITION,
         format!("attachment; filename=\"vireon-{safe_name}.conf\"").parse().unwrap());
+    resp.headers_mut().insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    Ok(resp)
+}
+
+
+/// GET /sub/:token/openvpn.ovpn — OpenVPN TCP client profile for this
+/// user. Same token auth as the subscription page; only this user's
+/// own credential, only while active, only with a configured CA.
+pub async fn public_openvpn_ovpn(
+    State(state): State<AppState>, Path(token): Path<String>,
+) -> Result<Response, ApiError> {
+    let pool = state.pool().await;
+    let user = user_by_token(&pool, &token).await?;
+    if user["status"].as_str() != Some("active") {
+        return Err(ApiError::not_found("subscription not found"));
+    }
+    let map = settings::get_all(&pool).await;
+    let ps = settings::protocol_settings(&map, "openvpn");
+    if !ps.enabled || ps.ca_cert.is_empty() {
+        return Err(ApiError::not_found("openvpn not configured"));
+    }
+    let credential: String = sqlx::query_scalar(
+        "SELECT credential FROM user_protocols \
+         WHERE user_id=? AND protocol='openvpn' AND enabled=1")
+        .bind(user["id"].as_i64().unwrap_or(0))
+        .fetch_optional(&pool).await?
+        .ok_or_else(|| ApiError::not_found("openvpn not enabled"))?;
+    let host = if ps.host.is_empty() {
+        map.get("host").cloned().unwrap_or_else(|| "example.com".into())
+    } else { ps.host.clone() };
+    let geo = geo::from_map(&map);
+    let name = geo::config_name(&geo, "openvpn");
+    let ctx = protocols::LinkCtx { host: &host, port: ps.port, name: &name,
+        wg_server_public: "", transport: "tcp", security: "tls", path: "",
+        sni: "", insecure: false, pinned_ca256: "", mtu: 0, keepalive: 0,
+        dns: "", up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: false, reality_public_key: "", reality_short_id: "" };
+    let username = user["username"].as_str().unwrap_or("user");
+    let ovpn = protocols::openvpn_client_config(
+        username, &credential, &ctx, &ps.ca_cert, &ps.cipher, &ps.auth_digest)
+        .map_err(|_| ApiError::not_found("openvpn not configured"))?;
+    let safe_name: String = username.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    let mut resp = ovpn.into_response();
+    resp.headers_mut().insert(header::CONTENT_TYPE,
+        "application/x-openvpn-profile; charset=utf-8".parse().unwrap());
+    resp.headers_mut().insert(header::CONTENT_DISPOSITION,
+        format!("attachment; filename=\"vireon-{safe_name}.ovpn\"").parse().unwrap());
     resp.headers_mut().insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
     Ok(resp)
 }
@@ -483,6 +571,7 @@ pub async fn public_info(State(state): State<AppState>, Path(token): Path<String
     let geo = geo::from_map(&map);
     let active_configs = if user["status"].as_str() == Some("active") {
         build_links(&pool, &user).await.map(|l| l.len()).unwrap_or(0)
+            + if openvpn_available(&pool, &user).await { 1 } else { 0 }
     } else { 0 };
     let expires = user["expires_at"].as_i64();
     Ok(Json(json!({

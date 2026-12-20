@@ -1,0 +1,381 @@
+//! Inbounds: professional-panel style CRUD. Multiple inbounds per
+//! protocol with transport tcp/ws/grpc/httpupgrade/xhttp and security
+//! none/tls/reality. Enabled inbounds drive subscription links for
+//! vless/vmess/trojan/shadowsocks and the generated core config
+//! (sing-box, or xray for xhttp/reality).
+use crate::{audit, auth::AdminCtx, geo, protocols, settings, ApiError, ApiResult};
+use axum::{extract::{Path, Query, State}, Extension, Json};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sqlx::{Row, SqlitePool};
+use std::collections::HashMap;
+
+pub const INBOUND_PROTOCOLS: [&str; 4] = ["vless", "vmess", "trojan", "shadowsocks"];
+pub const TRANSPORTS: [&str; 5] = ["tcp", "ws", "grpc", "httpupgrade", "xhttp"];
+pub const SECURITIES: [&str; 3] = ["none", "tls", "reality"];
+
+#[derive(Debug, Clone)]
+pub struct Inbound {
+    pub id: i64, pub tag: String, pub name: String, pub protocol: String,
+    pub transport: String, pub security: String, pub port: i64,
+    pub path: String, pub host: String, pub sni: String, pub enabled: bool,
+    pub extra: Value,
+}
+impl Inbound {
+    fn from_row(r: &sqlx::sqlite::SqliteRow) -> Self {
+        Self { id: r.get("id"), tag: r.get("tag"), name: r.get("name"),
+            protocol: r.get("protocol"), transport: r.get("transport"),
+            security: r.get("security"), port: r.get("port"), path: r.get("path"),
+            host: r.get("host"), sni: r.get("sni"),
+            enabled: r.get::<i64, _>("enabled") != 0,
+            extra: serde_json::from_str(&r.get::<String, _>("extra_json")).unwrap_or(json!({})) }
+    }
+    pub fn to_json(&self) -> Value {
+        // Never leak reality private key to the panel API.
+        let mut extra = self.extra.clone();
+        if let Some(o) = extra.as_object_mut() {
+            if o.contains_key("reality_private_key") { o["reality_private_key"] = json!("***"); }
+        }
+        json!({"id": self.id, "tag": self.tag, "name": self.name,
+            "protocol": self.protocol, "transport": self.transport,
+            "security": self.security, "port": self.port, "path": self.path,
+            "host": self.host, "sni": self.sni, "enabled": self.enabled,
+            "extra": extra})
+    }
+    fn extra_str(&self, k: &str) -> &str {
+        self.extra.get(k).and_then(|v| v.as_str()).unwrap_or("")
+    }
+}
+
+pub async fn list_inbounds(pool: &SqlitePool) -> Vec<Inbound> {
+    sqlx::query("SELECT * FROM inbounds ORDER BY id").fetch_all(pool).await
+        .unwrap_or_default().iter().map(Inbound::from_row).collect()
+}
+
+/// Seed default inbounds from legacy protocol settings on first run
+/// (SS enabled). Existing deployments keep their host/port/path.
+pub async fn seed_defaults(pool: &SqlitePool) {
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM inbounds")
+        .fetch_one(pool).await.unwrap_or(0);
+    if count > 0 { return; }
+    let map = settings::get_all(pool).await;
+    let now = crate::now();
+    for proto in INBOUND_PROTOCOLS {
+        let ps = settings::protocol_settings(&map, proto);
+        let (transport, security) = if proto == "shadowsocks" {
+            ("tcp".to_string(), "none".to_string())
+        } else { (ps.transport.clone(), ps.security.clone()) };
+        let _ = sqlx::query(
+            "INSERT OR IGNORE INTO inbounds(tag,name,protocol,transport,security,port,path,host,sni,enabled,extra_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,1,'{}',?,?)")
+            .bind(format!("{proto}-in")).bind(proto).bind(proto)
+            .bind(transport).bind(security).bind(ps.port).bind(&ps.path)
+            .bind(&ps.host).bind(&ps.sni).bind(now).bind(now)
+            .execute(pool).await;
+    }
+}
+
+fn validate(b: &InboundBody, cur: Option<&Inbound>) -> ApiResult<(String,String,String,String,i64,String,String,String,bool,Value)> {
+    let pick = |v: &Option<String>, old: &str| v.clone().unwrap_or_else(|| old.to_string());
+    let protocol = pick(&b.protocol, cur.map(|c| c.protocol.as_str()).unwrap_or("vless"));
+    let transport = pick(&b.transport, cur.map(|c| c.transport.as_str()).unwrap_or("tcp"));
+    let security = pick(&b.security, cur.map(|c| c.security.as_str()).unwrap_or("tls"));
+    if !INBOUND_PROTOCOLS.contains(&protocol.as_str()) {
+        return Err(ApiError::bad("protocol must be vless/vmess/trojan/shadowsocks"));
+    }
+    if !TRANSPORTS.contains(&transport.as_str()) {
+        return Err(ApiError::bad("transport must be tcp/ws/grpc/httpupgrade/xhttp"));
+    }
+    if !SECURITIES.contains(&security.as_str()) {
+        return Err(ApiError::bad("security must be none/tls/reality"));
+    }
+    if protocol == "shadowsocks" && (transport != "tcp" || security != "none") {
+        return Err(ApiError::bad("shadowsocks inbound is tcp + none (plugin transports not supported)"));
+    }
+    if security == "reality" && protocol == "vmess" {
+        return Err(ApiError::bad("reality is not supported for vmess"));
+    }
+    let port = b.port.or(cur.map(|c| c.port)).unwrap_or(443);
+    if !(1..=65535).contains(&port) { return Err(ApiError::bad("port out of range")); }
+    let path = pick(&b.path, cur.map(|c| c.path.as_str()).unwrap_or(""));
+    if path.len() > 256 || path.contains(char::is_whitespace) {
+        return Err(ApiError::bad("invalid path"));
+    }
+    let host = pick(&b.host, cur.map(|c| c.host.as_str()).unwrap_or(""));
+    let sni = pick(&b.sni, cur.map(|c| c.sni.as_str()).unwrap_or(""));
+    for v in [&host, &sni] {
+        if !v.is_empty() && !settings::valid_host(v) { return Err(ApiError::bad("invalid host/sni")); }
+    }
+    let enabled = b.enabled.or(cur.map(|c| c.enabled)).unwrap_or(true);
+    let mut extra = cur.map(|c| c.extra.clone()).unwrap_or(json!({}));
+    if let Some(e) = &b.extra {
+        if let (Some(dst), Some(src)) = (extra.as_object_mut(), e.as_object()) {
+            for (k, v) in src {
+                if k == "reality_private_key" && v.as_str() == Some("***") { continue; }
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    if security == "reality" {
+        let pk = extra.get("reality_public_key").and_then(|v| v.as_str()).unwrap_or("");
+        if pk.is_empty() {
+            return Err(ApiError::bad("reality needs extra.reality_public_key (and reality_private_key for xray)"));
+        }
+    }
+    Ok((protocol, transport, security, path, port, host, sni,
+        pick(&b.name, cur.map(|c| c.name.as_str()).unwrap_or("")), enabled, extra))
+}
+
+#[derive(Deserialize, Default)]
+pub struct InboundBody {
+    pub tag: Option<String>, pub name: Option<String>, pub protocol: Option<String>,
+    pub transport: Option<String>, pub security: Option<String>, pub port: Option<i64>,
+    pub path: Option<String>, pub host: Option<String>, pub sni: Option<String>,
+    pub enabled: Option<bool>, pub extra: Option<Value>,
+}
+
+pub async fn list(State(state): State<crate::AppState>) -> ApiResult<Json<Value>> {
+    let pool = state.pool().await;
+    let items: Vec<Value> = list_inbounds(&pool).await.iter().map(|i| i.to_json()).collect();
+    Ok(Json(json!({"items": items,
+        "protocols": INBOUND_PROTOCOLS, "transports": TRANSPORTS, "securities": SECURITIES})))
+}
+
+pub async fn create(State(state): State<crate::AppState>,
+    Extension(ctx): Extension<AdminCtx>, Json(body): Json<InboundBody>) -> ApiResult<Json<Value>>
+{
+    let (protocol, transport, security, path, port, host, sni, name, enabled, extra) =
+        validate(&body, None)?;
+    let tag = body.tag.clone().filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| format!("{protocol}-{transport}-{port}"));
+    if tag.len() > 64 || tag.contains(char::is_whitespace) {
+        return Err(ApiError::bad("invalid tag"));
+    }
+    let pool = state.pool().await;
+    let now = crate::now();
+    let id = sqlx::query(
+        "INSERT INTO inbounds(tag,name,protocol,transport,security,port,path,host,sni,enabled,extra_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")
+        .bind(&tag).bind(&name).bind(&protocol).bind(&transport).bind(&security)
+        .bind(port).bind(&path).bind(&host).bind(&sni)
+        .bind(if enabled { 1 } else { 0 }).bind(extra.to_string())
+        .bind(now).bind(now).execute(&pool).await?.last_insert_rowid();
+    audit::log(&pool, Some(ctx.admin_id), "inbound.create", &tag, "").await;
+    let ib = list_inbounds(&pool).await.into_iter().find(|i| i.id == id)
+        .ok_or_else(|| ApiError::internal("inbound vanished"))?;
+    Ok(Json(ib.to_json()))
+}
+
+async fn fetch(pool: &SqlitePool, id: i64) -> ApiResult<Inbound> {
+    list_inbounds(pool).await.into_iter().find(|i| i.id == id)
+        .ok_or_else(|| ApiError::not_found("inbound not found"))
+}
+
+pub async fn update(State(state): State<crate::AppState>,
+    Extension(ctx): Extension<AdminCtx>, Path(id): Path<i64>,
+    Json(body): Json<InboundBody>) -> ApiResult<Json<Value>>
+{
+    let pool = state.pool().await;
+    let cur = fetch(&pool, id).await?;
+    let (protocol, transport, security, path, port, host, sni, name, enabled, extra) =
+        validate(&body, Some(&cur))?;
+    let tag = body.tag.clone().filter(|t| !t.trim().is_empty()).unwrap_or(cur.tag.clone());
+    sqlx::query("UPDATE inbounds SET tag=?,name=?,protocol=?,transport=?,security=?,port=?,path=?,host=?,sni=?,enabled=?,extra_json=?,updated_at=? WHERE id=?")
+        .bind(&tag).bind(&name).bind(&protocol).bind(&transport).bind(&security)
+        .bind(port).bind(&path).bind(&host).bind(&sni)
+        .bind(if enabled { 1 } else { 0 }).bind(extra.to_string())
+        .bind(crate::now()).bind(id).execute(&pool).await?;
+    audit::log(&pool, Some(ctx.admin_id), "inbound.update", &tag, "").await;
+    Ok(Json(fetch(&pool, id).await?.to_json()))
+}
+
+pub async fn delete(State(state): State<crate::AppState>,
+    Extension(ctx): Extension<AdminCtx>, Path(id): Path<i64>) -> ApiResult<Json<Value>>
+{
+    let pool = state.pool().await;
+    let cur = fetch(&pool, id).await?;
+    sqlx::query("DELETE FROM inbounds WHERE id=?").bind(id).execute(&pool).await?;
+    audit::log(&pool, Some(ctx.admin_id), "inbound.delete", &cur.tag, "").await;
+    Ok(Json(json!({"ok": true})))
+}
+
+/// Client link for one user on one inbound.
+pub fn inbound_link(ib: &Inbound, credential: &str, extra: &Value,
+    global_host: &str, geo: &geo::GeoInfo) -> Result<String, String>
+{
+    let host = if ib.host.is_empty() { global_host } else { &ib.host };
+    let base = geo::config_name(geo, &ib.protocol);
+    let name = if ib.name.is_empty() || ib.name == ib.protocol { base }
+        else { format!("{base} {}", ib.name) };
+    let ctx = protocols::LinkCtx { host, port: ib.port, name: &name,
+        wg_server_public: "", transport: &ib.transport, security: &ib.security,
+        path: &ib.path, sni: &ib.sni, insecure: false, pinned_ca256: "",
+        mtu: 1280, keepalive: 25, dns: "1.1.1.1", up_mbps: 0, down_mbps: 0,
+        obfs_password: "", wg_ws: false,
+        reality_public_key: ib.extra_str("reality_public_key"),
+        reality_short_id: ib.extra_str("reality_short_id") };
+    protocols::client_link(&ib.protocol, credential, extra, &ctx)
+}
+
+async fn users_for(pool: &SqlitePool, protocol: &str) -> Vec<protocols::ServerUser> {
+    let rows = sqlx::query(
+        "SELECT u.username AS username, up.credential AS credential, up.extra_json AS extra_json \
+         FROM user_protocols up JOIN users u ON u.id=up.user_id \
+         WHERE up.protocol=? AND up.enabled=1 AND u.enabled=1 ORDER BY u.id")
+        .bind(protocol).fetch_all(pool).await.unwrap_or_default();
+    rows.iter().map(|r| protocols::ServerUser {
+        username: r.get("username"), credential: r.get("credential"),
+        extra: serde_json::from_str(&r.get::<String, _>("extra_json")).unwrap_or(json!({})),
+    }).collect()
+}
+
+fn singbox_inbound(ib: &Inbound, users: &[protocols::ServerUser]) -> Result<Value, String> {
+    if ib.transport == "xhttp" {
+        return Err(format!("inbound {}: xhttp needs xray engine", ib.tag));
+    }
+    let mut ps_map = HashMap::new();
+    ps_map.insert(format!("proto_{}_transport", ib.protocol), ib.transport.clone());
+    ps_map.insert(format!("proto_{}_security", ib.protocol), ib.security.clone());
+    ps_map.insert(format!("proto_{}_path", ib.protocol), ib.path.clone());
+    ps_map.insert(format!("proto_{}_host", ib.protocol), ib.host.clone());
+    ps_map.insert(format!("proto_{}_sni", ib.protocol), ib.sni.clone());
+    let ps = settings::protocol_settings(&ps_map, &ib.protocol);
+    let mut cfg = protocols::server_config_with_settings(&ib.protocol, ib.port, users, "", Some(&ps))?;
+    cfg["tag"] = json!(ib.tag);
+    if ib.security == "reality" {
+        cfg["tls"] = json!({"enabled": true, "server_name": ib.sni,
+            "reality": {"enabled": true,
+                "handshake": {"server": ib.sni, "server_port": 443},
+                "private_key": ib.extra_str("reality_private_key"),
+                "short_id": [ib.extra_str("reality_short_id")]}});
+    }
+    Ok(cfg)
+}
+
+fn xray_inbound(ib: &Inbound, users: &[protocols::ServerUser]) -> Value {
+    let clients: Vec<Value> = users.iter().map(|u| match ib.protocol.as_str() {
+        "vless" => json!({"id": u.credential, "email": u.username}),
+        "vmess" => json!({"id": u.credential, "alterId": 0, "email": u.username}),
+        "trojan" => json!({"password": u.credential, "email": u.username}),
+        _ => json!({"password": u.credential, "email": u.username,
+            "method": protocols::SS_METHOD}),
+    }).collect();
+    let mut stream = json!({"network": ib.transport, "security": ib.security});
+    match ib.transport.as_str() {
+        "ws" => stream["wsSettings"] = json!({"path": if ib.path.is_empty() { "/" } else { &ib.path },
+            "headers": {"Host": ib.host}}),
+        "grpc" => stream["grpcSettings"] = json!({"serviceName": ib.path.trim_start_matches('/')}),
+        "httpupgrade" => stream["httpupgradeSettings"] = json!({
+            "path": if ib.path.is_empty() { "/" } else { &ib.path }, "host": ib.host}),
+        "xhttp" => stream["xhttpSettings"] = json!({
+            "path": if ib.path.is_empty() { "/" } else { &ib.path }, "host": ib.host,
+            "mode": ib.extra_str("xhttp_mode")}),
+        _ => {}
+    }
+    if ib.security == "tls" {
+        stream["tlsSettings"] = json!({"serverName": ib.sni,
+            "certificates": [{"certificateFile": "/etc/vireon/cert.pem",
+                "keyFile": "/etc/vireon/key.pem"}]});
+    } else if ib.security == "reality" {
+        stream["realitySettings"] = json!({"show": false,
+            "dest": format!("{}:443", ib.sni), "xver": 0,
+            "serverNames": [ib.sni],
+            "privateKey": ib.extra_str("reality_private_key"),
+            "shortIds": [ib.extra_str("reality_short_id")]});
+    }
+    let settings = match ib.protocol.as_str() {
+        "vless" => json!({"clients": clients, "decryption": "none"}),
+        "shadowsocks" => json!({"method": protocols::SS_METHOD, "clients": clients,
+            "network": "tcp"}),
+        _ => json!({"clients": clients}),
+    };
+    json!({"tag": ib.tag, "listen": "0.0.0.0", "port": ib.port,
+        "protocol": ib.protocol, "settings": settings, "streamSettings": stream})
+}
+
+#[derive(Deserialize, Default)]
+pub struct ConfigQuery { pub engine: Option<String> }
+
+/// GET /api/inbounds/config?engine=singbox|xray — full core config for
+/// all enabled inbounds. Reality private keys are included (admin-only
+/// endpoint; this config is what the core runs).
+pub async fn core_config(State(state): State<crate::AppState>,
+    Query(q): Query<ConfigQuery>) -> ApiResult<Json<Value>>
+{
+    let pool = state.pool().await;
+    let engine = q.engine.as_deref().unwrap_or("singbox");
+    if !["singbox", "xray"].contains(&engine) {
+        return Err(ApiError::bad("engine must be singbox or xray"));
+    }
+    let mut inbounds = vec![];
+    for ib in list_inbounds(&pool).await.iter().filter(|i| i.enabled) {
+        let users = users_for(&pool, &ib.protocol).await;
+        if engine == "xray" { inbounds.push(xray_inbound(ib, &users)); }
+        else { inbounds.push(singbox_inbound(ib, &users).map_err(ApiError::bad)?); }
+    }
+    let cfg = if engine == "xray" {
+        json!({"log": {"loglevel": "warning"}, "inbounds": inbounds,
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]})
+    } else {
+        json!({"log": {"level": "info"}, "inbounds": inbounds,
+            "outbounds": [{"type": "direct", "tag": "direct"}],
+            "route": {"final": "direct"}})
+    };
+    Ok(Json(json!({"engine": engine, "config": cfg})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn ib(protocol: &str, transport: &str, security: &str) -> Inbound {
+        Inbound { id: 1, tag: "t".into(), name: "".into(), protocol: protocol.into(),
+            transport: transport.into(), security: security.into(), port: 443,
+            path: "/p".into(), host: "cdn.example.com".into(), sni: "cdn.example.com".into(),
+            enabled: true, extra: json!({"reality_public_key": "PUBKEY",
+                "reality_private_key": "PRIV", "reality_short_id": "ab12"}) }
+    }
+    #[test]
+    fn all_transports_links_and_configs() {
+        let geo = geo::GeoInfo::default();
+        for proto in ["vless", "vmess", "trojan"] {
+            for tr in TRANSPORTS {
+                let cred = if proto == "trojan" { "pw123".to_string() }
+                    else { uuid::Uuid::new_v4().to_string() };
+                let link = inbound_link(&ib(proto, tr, "tls"), &cred, &json!({}),
+                    "example.com", &geo).unwrap();
+                protocols::validate_link(proto, &link).unwrap();
+                if proto != "vmess" { assert!(link.contains(&format!("type={tr}")), "{link}"); }
+                let users = vec![protocols::ServerUser { username: "a".into(),
+                    credential: cred, extra: json!({}) }];
+                let x = xray_inbound(&ib(proto, tr, "tls"), &users);
+                assert_eq!(x["streamSettings"]["network"], tr);
+                if tr == "xhttp" {
+                    assert!(singbox_inbound(&ib(proto, tr, "tls"), &users).is_err());
+                    assert!(x["streamSettings"]["xhttpSettings"].is_object());
+                } else {
+                    let s = singbox_inbound(&ib(proto, tr, "tls"), &users).unwrap();
+                    if tr != "tcp" { assert_eq!(s["transport"]["type"], tr); }
+                }
+            }
+        }
+        // SS tcp/none + reality link params
+        let link = inbound_link(&ib("shadowsocks", "tcp", "none"), "pw", &json!({}),
+            "example.com", &geo).unwrap();
+        assert!(link.starts_with("ss://"));
+        let cred = uuid::Uuid::new_v4().to_string();
+        let link = inbound_link(&ib("vless", "tcp", "reality"), &cred, &json!({}),
+            "example.com", &geo).unwrap();
+        assert!(link.contains("security=reality") && link.contains("pbk=PUBKEY")
+            && link.contains("sid=ab12"), "{link}");
+        // private key masked in API json
+        assert_eq!(ib("vless", "tcp", "reality").to_json()["extra"]["reality_private_key"], "***");
+    }
+    #[test]
+    fn validation_combos() {
+        let bad = InboundBody { protocol: Some("shadowsocks".into()),
+            transport: Some("ws".into()), ..Default::default() };
+        assert!(validate(&bad, None).is_err());
+        let bad = InboundBody { protocol: Some("hysteria2".into()), ..Default::default() };
+        assert!(validate(&bad, None).is_err());
+        let bad = InboundBody { security: Some("reality".into()), ..Default::default() };
+        assert!(validate(&bad, None).is_err());
+    }
+}

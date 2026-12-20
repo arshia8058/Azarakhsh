@@ -1,4 +1,4 @@
-use crate::{audit, auth, backup, dashboard, geo, protocols, servers, settings, subscriptions,
+use crate::{audit, auth, backup, dashboard, geo, inbounds, protocols, servers, settings, subscriptions,
             telegram, users, AppState};
 use axum::{middleware, routing::{delete, get, post, put}, Router};
 
@@ -30,9 +30,13 @@ pub fn router(state: AppState) -> Router {
         .route("/api/subscriptions/{id}/revoke", post(subscriptions::revoke_by_id))
         .route("/api/protocols", get(protocols::list_protocols))
         .route("/api/protocols/validate", post(protocols::validate))
+        .route("/api/protocols/diagnostics", get(protocols::diagnostics))
         .route("/api/protocols/{protocol}", put(protocols::update_protocol))
         .route("/api/protocols/{protocol}/server-config", get(protocols::get_server_config))
         .route("/api/protocols/{protocol}/service", post(protocols::service_action))
+        .route("/api/inbounds", get(inbounds::list).post(inbounds::create))
+        .route("/api/inbounds/config", get(inbounds::core_config))
+        .route("/api/inbounds/{id}", put(inbounds::update).delete(inbounds::delete))
         .route("/api/server", get(servers::server_info))
         .route("/api/server/health", get(servers::health))
         .route("/api/server/health-check", get(servers::health_check))
@@ -67,6 +71,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/auth/login", post(auth::login))
         .route("/sub/{token}", get(subscriptions::public_sub))
         .route("/sub/{token}/wireguard.conf", get(subscriptions::public_wireguard_conf))
+        .route("/sub/{token}/openvpn.ovpn", get(subscriptions::public_openvpn_ovpn))
         .route("/api/sub/{token}/info", get(subscriptions::public_info))
         .merge(protected)
         .with_state(state);

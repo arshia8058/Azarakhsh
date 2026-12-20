@@ -306,9 +306,11 @@ pub async fn detail(State(state): State<AppState>, Path(id): Path<i64>) -> ApiRe
         .into_iter().collect();
     user["configs"] = json!(proto_rows.iter().map(|(p, en)| {
         let link = links.get(p).cloned().unwrap_or_default();
+        // OpenVPN is file-based: enabled with no link (see .ovpn download).
+        let has = links.contains_key(p) || p == "openvpn";
         json!({"id": p, "protocol": p, "config": link, "link": link,
-               "enabled": *en && links.contains_key(p),
-               "status": if *en && links.contains_key(p) { "enabled" } else { "disabled" }})
+               "enabled": *en && has,
+               "status": if *en && has { "enabled" } else { "disabled" }})
     }).collect::<Vec<_>>());
     let username = user["username"].as_str().unwrap_or("").to_string();
     let activity = sqlx::query(
@@ -381,6 +383,13 @@ pub async fn update(
     }
     if let Some(list) = &body.protocols {
         validate_protocol_list(list)?;
+        // Backfill credentials for protocols added after this user was
+        // created (e.g. OpenVPN) before toggling enabled flags.
+        for (proto, cred, extra) in protocols::generate_credentials(id) {
+            sqlx::query("INSERT OR IGNORE INTO user_protocols(user_id,protocol,credential,extra_json,enabled) VALUES(?,?,?,?,0)")
+                .bind(id).bind(proto).bind(cred).bind(extra.to_string())
+                .execute(&pool).await?;
+        }
         for proto in protocols::PROTOCOLS {
             let en = list.iter().any(|p| p == proto);
             sqlx::query("UPDATE user_protocols SET enabled=? WHERE user_id=? AND protocol=?")

@@ -83,7 +83,7 @@ pub fn config_name(geo: &GeoInfo, protocol: &str) -> String {
     let proto = match protocol {
         "vless" => "VLESS", "vmess" => "VMess", "trojan" => "Trojan",
         "shadowsocks" => "Shadowsocks", "hysteria2" => "Hysteria2",
-        "wireguard" => "WireGuard", "mtproto" => "MTProto",
+        "wireguard" => "WireGuard", "mtproto" => "MTProto", "openvpn" => "OpenVPN",
         other => other,
     };
     format!("{} {} | {}", geo.flag(), geo.display_country(), proto)

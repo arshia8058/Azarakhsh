@@ -8,8 +8,10 @@ use base64::{engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD}, Engine
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+// Hysteria2 removed by owner request: code kept disabled below, but it is
+// not listed, generated, diagnosed or put in subscriptions.
 pub const PROTOCOLS: [&str; 7] = [
-    "vless", "vmess", "trojan", "shadowsocks", "hysteria2", "wireguard", "mtproto",
+    "vless", "vmess", "trojan", "shadowsocks", "wireguard", "mtproto", "openvpn",
 ];
 pub const SS_METHOD: &str = "chacha20-ietf-poly1305";
 
@@ -42,10 +44,13 @@ pub fn generate_credentials(user_id: i64) -> Vec<(String, String, Value)> {
         ("vmess".into(), uuid::Uuid::new_v4().to_string(), json!({})),
         ("trojan".into(), crate::random_hex(16), json!({})),
         ("shadowsocks".into(), crate::random_hex(16), json!({"method": SS_METHOD})),
-        ("hysteria2".into(), crate::random_hex(16), json!({})),
         ("wireguard".into(), B64.encode(wg_secret.to_bytes()),
             json!({"public_key": B64.encode(wg_public.as_bytes()), "address": addr})),
         ("mtproto".into(), crate::random_hex(16), json!({})),
+        // OpenVPN: per-user password for auth-user-pass (username is
+        // the panel username). File-based protocol: no share link,
+        // the .ovpn download carries credential + CA (see below).
+        ("openvpn".into(), crate::random_hex(16), json!({"auth": "username-password"})),
     ]
 }
 
@@ -64,6 +69,20 @@ pub struct LinkCtx<'a> {
     pub sni: &'a str,
     /// Hysteria2: insecure=1 for self-signed core certs.
     pub insecure: bool,
+    /// Hysteria2 cert SHA256 pin (64 hex); emitted as pinnedCA256 so
+    /// Xray 26.2.6+ clients accept the self-signed core cert.
+    pub pinned_ca256: &'a str,
+    pub mtu: i64,
+    pub keepalive: i64,
+    pub dns: &'a str,
+    pub up_mbps: i64,
+    pub down_mbps: i64,
+    /// Hysteria2 salamander obfs password; empty = no obfs params.
+    pub obfs_password: &'a str,
+    /// WireGuard-over-WebSocket tunnel enabled (adds guidance to .conf).
+    pub wg_ws: bool,
+    pub reality_public_key: &'a str,
+    pub reality_short_id: &'a str,
 }
 
 /// Build a client config link for one protocol.
@@ -74,16 +93,29 @@ pub fn client_link(protocol: &str, credential: &str, extra: &Value, ctx: &LinkCt
     let transport = if ctx.transport.is_empty() { settings::default_transport(protocol) } else { ctx.transport };
     let security = if ctx.security.is_empty() { settings::default_security(protocol) } else { ctx.security };
     let path_q = if ctx.path.is_empty() { String::new() }
+        else if transport == "grpc" { format!("&serviceName={}", urlencode(ctx.path.trim_start_matches('/'))) }
         else { format!("&path={}", urlencode(ctx.path)) };
+    // WS clients need an explicit Host header value; without host=
+    // several clients send the IP and CDN/reverse-proxy routing fails.
+    let host_q = if matches!(transport, "ws" | "httpupgrade" | "xhttp") { format!("&host={}", urlencode(h)) } else { String::new() };
+    // SNI only makes sense with TLS/Reality; emitting sni= with
+    // security=none confuses strict parsers.
+    let sni_q = if security == "tls" || security == "reality" {
+        format!("&sni={}", urlencode(if ctx.sni.is_empty() { h } else { ctx.sni }))
+    } else { String::new() };
+    let reality_q = if security == "reality" {
+        format!("&fp=chrome&pbk={}&sid={}", urlencode(ctx.reality_public_key), urlencode(ctx.reality_short_id))
+    } else { String::new() };
     Ok(match protocol {
-        "vless" => format!("vless://{credential}@{h}:{p}?encryption=none&security={security}&type={transport}&sni={h}{path_q}#{name}"),
+        "vless" => format!("vless://{credential}@{h}:{p}?encryption=none&security={security}&type={transport}{sni_q}{reality_q}{host_q}{path_q}#{name}"),
         "vmess" => {
             let cfg = json!({"v":"2","ps":ctx.name,"add":h,"port":p.to_string(),"id":credential,
                 "aid":"0","scy":"auto","net":transport,"type":"none","host":h,"path":ctx.path,
-                "tls": if security == "tls" { "tls" } else { "" },"sni":h});
+                "tls": if security == "tls" { "tls" } else { "" },
+                "sni": if security == "tls" { if ctx.sni.is_empty() { h } else { ctx.sni } } else { "" }});
             format!("vmess://{}", B64.encode(cfg.to_string()))
         }
-        "trojan" => format!("trojan://{}@{h}:{p}?security={security}&type={transport}&sni={h}{path_q}#{name}", urlencode(credential)),
+        "trojan" => format!("trojan://{}@{h}:{p}?security={security}&type={transport}{sni_q}{reality_q}{host_q}{path_q}#{name}", urlencode(credential)),
         "shadowsocks" => {
             let method = extra.get("method").and_then(|v| v.as_str()).unwrap_or(SS_METHOD);
             let userinfo = URL_SAFE_NO_PAD.encode(format!("{method}:{credential}"));
@@ -101,11 +133,33 @@ pub fn client_link(protocol: &str, credential: &str, extra: &Value, ctx: &LinkCt
                 else if h.parse::<std::net::IpAddr>().is_err() { h } else { "" };
             let sni_q = if sni.is_empty() { String::new() }
                 else { format!("sni={}&", urlencode(sni)) };
-            // sing-box inbound sets tls.alpn=["h3"] and no obfs
-            // (no salamander), so the link must advertise alpn=h3 and
-            // must NOT carry an obfs/obfs-password param — an obfs
-            // mismatch makes the server silently drop the handshake.
-            format!("hysteria2://{}@{h}:{p}/?{sni_q}insecure={}&alpn=h3#{name}",
+            // Link advertises alpn=h3. Obfs params are emitted only
+            // when an obfs_password is configured AND the core inbound
+            // has the same salamander password — an obfs mismatch
+            // (either side) makes the server silently drop packets.
+            // Bandwidth: only emit upmbps/downmbps when configured.
+            // Unset = BBR congestion control (better latency); setting
+            // Brutal rates above the real link causes queueing delay
+            // (~600ms ping) and loss, so never guess a rate here.
+            let bw_q = match (ctx.up_mbps > 0, ctx.down_mbps > 0) {
+                (true, true) => format!("&upmbps={}&downmbps={}", ctx.up_mbps, ctx.down_mbps),
+                (true, false) => format!("&upmbps={}", ctx.up_mbps),
+                (false, true) => format!("&downmbps={}", ctx.down_mbps),
+                (false, false) => String::new(),
+            };
+            // Cert pin: Xray core 26.2.6+ blocks insecure/self-signed
+            // nodes outright ("unencrypted connection") unless the link
+            // carries pinnedCA256=<cert SHA256 fingerprint>. Emit it
+            // alongside insecure=1 (pin replaces blind trust; insecure
+            // stays for sing-box/Hiddify-style clients).
+            let pin_q = match settings::normalize_pinned_ca256(ctx.pinned_ca256) {
+                Some(pin) => format!("&pinnedCA256={pin}"),
+                None => String::new(),
+            };
+            // Salamander obfs (Iran/DPI): hides QUIC fingerprint.
+            let obfs_q = if ctx.obfs_password.is_empty() { String::new() }
+                else { format!("&obfs=salamander&obfs-password={}", urlencode(ctx.obfs_password)) };
+            format!("hysteria2://{}@{h}:{p}/?{sni_q}insecure={}&alpn=h3{pin_q}{bw_q}{obfs_q}#{name}",
                 urlencode(credential), if ctx.insecure { 1 } else { 0 })
         }
         "wireguard" => {
@@ -114,21 +168,83 @@ pub fn client_link(protocol: &str, credential: &str, extra: &Value, ctx: &LinkCt
             // Hiddify / Amnezia-style parsers): without it they import
             // the peer with no routes (or as AmneziaWG obfs) and the
             // handshake never completes even though packets arrive.
-            format!("wireguard://{}@{h}:{p}?publickey={}&address={}&allowedips={}&mtu=1280#{name}",
+            format!("wireguard://{}@{h}:{p}?publickey={}&address={}&allowedips={}&mtu={}&keepalive={}#{name}",
                 urlencode(credential), urlencode(ctx.wg_server_public), urlencode(address),
-                urlencode("0.0.0.0/0,::/0"))
+                urlencode("0.0.0.0/0,::/0"),
+                if ctx.mtu > 0 { ctx.mtu } else { 1280 },
+                if ctx.keepalive > 0 { ctx.keepalive } else { 25 })
         }
-        "mtproto" => format!("tg://proxy?server={h}&port={p}&secret={credential}"),
+        "mtproto" => {
+            // mtg FakeTLS mode requires secret = ee + 32hex +
+            // hex(SNI domain); a bare 32hex secret only works in plain
+            // mode and Telegram silently fails against a FakeTLS core.
+            // When an SNI is configured, emit the FakeTLS form.
+            let secret = if ctx.sni.is_empty() { credential.to_string() } else {
+                format!("ee{credential}{}", ctx.sni.bytes()
+                    .map(|b| format!("{b:02x}")).collect::<String>())
+            };
+            format!("tg://proxy?server={h}&port={p}&secret={secret}")
+        }
+        // OpenVPN has no standard share-link form; it is delivered as
+        // a .ovpn file download from the subscription page instead of
+        // a base64 subscription line (clients would reject the line).
+        "openvpn" => return Err("openvpn is file-based: use the .ovpn download".into()),
         _ => return Err(format!("unknown protocol {protocol}")),
     })
+}
+
+/// OpenVPN client profile (.ovpn), TCP transport. Username/password
+/// auth (auth-user-pass inline) + embedded CA cert; the server must
+/// run an OpenVPN core with the same CA/cipher/auth and a user-pass
+/// verifier matching panel credentials. Returns Err without a CA:
+/// a profile without <ca> cannot verify the server.
+pub fn openvpn_client_config(username: &str, credential: &str, ctx: &LinkCtx,
+    ca_cert: &str, cipher: &str, auth_digest: &str) -> Result<String, String>
+{
+    if ctx.host.is_empty() { return Err("host not configured".into()); }
+    if !(1..=65535).contains(&ctx.port) { return Err("invalid port".into()); }
+    let ca = ca_cert.trim();
+    if !ca.contains("-----BEGIN CERTIFICATE-----") || !ca.contains("-----END CERTIFICATE-----") {
+        return Err("openvpn CA certificate not configured".into());
+    }
+    let cipher = if cipher.is_empty() { "AES-256-GCM" } else { cipher };
+    let auth = if auth_digest.is_empty() { "SHA256" } else { auth_digest };
+    Ok(format!(
+        "# Vireon OpenVPN (TCP) — {name}\nclient\ndev tun\nproto tcp-client\n\
+         remote {host} {port}\nresolv-retry infinite\nnobind\npersist-key\n\
+         persist-tun\nremote-cert-tls server\nauth-user-pass\n\
+         cipher {cipher}\nauth {auth}\nverb 3\n\
+         <ca>\n{ca}\n</ca>\n<auth-user-pass>\n{username}\n{credential}\n</auth-user-pass>\n",
+        name = ctx.name, host = ctx.host, port = ctx.port))
+}
+
+/// Structural validation of a generated .ovpn profile.
+pub fn validate_ovpn(text: &str) -> Result<(), String> {
+    for needle in ["client", "dev tun", "proto tcp-client", "remote ",
+                   "remote-cert-tls server", "<ca>", "</ca>",
+                   "<auth-user-pass>", "</auth-user-pass>"] {
+        if !text.contains(needle) { return Err(format!("ovpn missing {needle}")); }
+    }
+    Ok(())
 }
 
 /// WireGuard client config file text (in addition to the link form).
 pub fn wireguard_client_config(credential: &str, extra: &Value, ctx: &LinkCtx) -> String {
     let address = extra.get("address").and_then(|v| v.as_str()).unwrap_or("10.66.0.2/32");
-    format!("[Interface]\nPrivateKey = {credential}\nAddress = {address}\nDNS = 1.1.1.1\nMTU = 1280\n\n\
-             [Peer]\nPublicKey = {}\nEndpoint = {}:{}\nAllowedIPs = 0.0.0.0/0, ::/0\nPersistentKeepalive = 25\n",
-        ctx.wg_server_public, ctx.host, ctx.port)
+    // WG-over-WebSocket (Iran): plain WG UDP is blocked/fingerprinted
+    // on some ISPs. With wg_ws on, run a local wstunnel client and
+    // point Endpoint at it; the server WS endpoint forwards to WG.
+    let ws_note = if ctx.wg_ws {
+        format!("# Vireon WG-over-WebSocket enabled: wstunnel client -L udp://127.0.0.1:{}:{}:{} wss://{}/{} \n# then set Endpoint = 127.0.0.1:{} below.\n",
+            ctx.port, ctx.host, ctx.port, ctx.host,
+            if ctx.path.is_empty() { "wg-ws" } else { ctx.path.trim_start_matches('/') }, ctx.port)
+    } else { String::new() };
+    format!("{ws_note}[Interface]\nPrivateKey = {credential}\nAddress = {address}\nDNS = {}\nMTU = {}\n\n\
+             [Peer]\nPublicKey = {}\nEndpoint = {}:{}\nAllowedIPs = 0.0.0.0/0, ::/0\nPersistentKeepalive = {}\n",
+        if ctx.dns.is_empty() { "1.1.1.1" } else { ctx.dns },
+        if ctx.mtu > 0 { ctx.mtu } else { 1280 },
+        ctx.wg_server_public, ctx.host, ctx.port,
+        if ctx.keepalive > 0 { ctx.keepalive } else { 25 })
 }
 
 pub struct ServerUser {
@@ -142,10 +258,21 @@ pub struct ServerUser {
 pub fn server_config(protocol: &str, port: i64, users: &[ServerUser], wg_server_private: &str)
     -> Result<Value, String>
 {
+    server_config_with_settings(protocol, port, users, wg_server_private, None)
+}
+
+/// Server config honoring stored transport/path/security/bandwidth.
+/// Previously this ignored settings entirely: a WS client link pointed
+/// at a plain-TCP inbound (silent handshake failure). Now ws/grpc
+/// transports and tls on/off match what client_link emits.
+pub fn server_config_with_settings(protocol: &str, port: i64, users: &[ServerUser],
+    wg_server_private: &str, ps: Option<&settings::ProtocolSettings>)
+    -> Result<Value, String>
+{
     if !(1..=65535).contains(&port) { return Err("invalid port".into()); }
     let base = |ty: &str| json!({"type": ty, "tag": format!("{ty}-in"),
         "listen": "::", "listen_port": port});
-    Ok(match protocol {
+    let mut cfg = match protocol {
         "vless" => { let mut c = base("vless");
             c["users"] = json!(users.iter().map(|u| json!({"name": u.username, "uuid": u.credential, "flow": ""})).collect::<Vec<_>>());
             c["tls"] = json!({"enabled": true, "server_name": "", "certificate_path": "/etc/vireon/cert.pem", "key_path": "/etc/vireon/key.pem"});
@@ -174,8 +301,51 @@ pub fn server_config(protocol: &str, port: i64, users: &[ServerUser], wg_server_
             })).collect::<Vec<_>>() }),
         "mtproto" => json!({"type": "mtproto", "tag": "mtproto-in", "listen": "::", "listen_port": port,
             "users": users.iter().map(|u| json!({"name": u.username, "secret": u.credential})).collect::<Vec<_>>() }),
+        // Generic shape for an OpenVPN core (not sing-box): TCP server,
+        // username/password auth against panel credentials.
+        "openvpn" => json!({"type": "openvpn", "tag": "openvpn-in", "listen": "::",
+            "listen_port": port, "proto": "tcp-server", "dev": "tun",
+            "cipher": "AES-256-GCM", "auth": "SHA256",
+            "ca_path": "/etc/vireon/openvpn-ca.pem",
+            "cert_path": "/etc/vireon/openvpn-server.pem",
+            "key_path": "/etc/vireon/openvpn-server-key.pem",
+            "users": users.iter().map(|u| json!({"name": u.username, "password": u.credential})).collect::<Vec<_>>() }),
         _ => return Err(format!("unknown protocol {protocol}")),
-    })
+    };
+    if let Some(ps) = ps {
+        match protocol {
+            "vless" | "vmess" | "trojan" => {
+                match ps.transport.as_str() {
+                    "ws" => cfg["transport"] = json!({"type": "ws",
+                        "path": if ps.path.is_empty() { "/".to_string() } else { ps.path.clone() }}),
+                    "grpc" => cfg["transport"] = json!({"type": "grpc",
+                        "service_name": ps.path.trim_start_matches('/').to_string()}),
+                    "httpupgrade" => cfg["transport"] = json!({"type": "httpupgrade",
+                        "host": ps.host, "path": if ps.path.is_empty() { "/".to_string() } else { ps.path.clone() }}),
+                    "xhttp" => return Err("xhttp requires xray core (use /api/inbounds/config?engine=xray)".into()),
+                    "tcp" | "" => {}
+                    other => return Err(format!("unsupported transport {other}")),
+                }
+                if ps.security == "none" { cfg.as_object_mut().map(|o| o.remove("tls")); }
+                else if !ps.sni.is_empty() { cfg["tls"]["server_name"] = json!(ps.sni); }
+            }
+            "hysteria2" => {
+                // 0 = omit => BBR. Only pin Brutal rates when the
+                // admin measured the link; guessed rates inflate ping.
+                if ps.up_mbps > 0 { cfg["up_mbps"] = json!(ps.up_mbps); }
+                if ps.down_mbps > 0 { cfg["down_mbps"] = json!(ps.down_mbps); }
+                // Salamander obfs must match the client link exactly.
+                if !ps.obfs_password.is_empty() {
+                    cfg["obfs"] = json!({"type": "salamander", "password": ps.obfs_password});
+                }
+            }
+            "wireguard" => { cfg["mtu"] = json!(ps.mtu); }
+            "shadowsocks" => { cfg["network"] = json!("tcp"); }
+            "openvpn" => { cfg["cipher"] = json!(ps.cipher); cfg["auth"] = json!(ps.auth_digest); }
+            _ => {}
+        }
+    }
+    Ok(cfg)
 }
 
 /// Structural validation of a client link (not a live connectivity test).
@@ -184,6 +354,8 @@ pub fn validate_link(protocol: &str, link: &str) -> Result<(), String> {
         "vless" => "vless://", "vmess" => "vmess://", "trojan" => "trojan://",
         "shadowsocks" => "ss://", "hysteria2" => "hysteria2://",
         "wireguard" => "wireguard://", "mtproto" => "tg://proxy?",
+        // File-based: validate the .ovpn text itself, not a link.
+        "openvpn" => return validate_ovpn(link),
         _ => return Err(format!("unknown protocol {protocol}")),
     };
     let rest = link.strip_prefix(prefix).ok_or("wrong scheme")?;
@@ -208,7 +380,22 @@ pub fn validate_link(protocol: &str, link: &str) -> Result<(), String> {
             if !rest.contains('@') { return Err("missing host".into()); }
         }
         "hysteria2" => {
-            if rest.contains("obfs") { return Err("hysteria2 obfs not configured on server".into()); }
+            if rest.contains("obfs=") {
+                if !rest.contains("obfs=salamander") {
+                    return Err("hysteria2 obfs must be salamander".into());
+                }
+                let pw = rest.split("obfs-password=").nth(1)
+                    .map(|v| v.split(['&', '#']).next().unwrap_or("")).unwrap_or("");
+                if pw.is_empty() { return Err("hysteria2 obfs-password missing".into()); }
+            } else if rest.contains("obfs-password=") {
+                return Err("hysteria2 obfs-password without obfs=salamander".into());
+            }
+            if let Some(pin) = rest.split("pinnedCA256=").nth(1) {
+                let pin = pin.split(['&', '#']).next().unwrap_or("");
+                if settings::normalize_pinned_ca256(pin).is_none() {
+                    return Err("hysteria2 pinnedCA256 must be 64 hex chars".into());
+                }
+            }
             if !rest.contains('@') { return Err("missing host".into()); }
         }
         "vless" => {
@@ -248,8 +435,9 @@ pub fn validate_server_config(protocol: &str, cfg: &Value) -> Result<(), String>
 }
 
 // ---------- safe command layer: fixed argv from an allowlist, never shell ----------
-pub const SERVICE_ALLOWLIST: [&str; 4] = [
+pub const SERVICE_ALLOWLIST: [&str; 5] = [
     "vireon-singbox", "vireon-hysteria2", "vireon-wireguard", "vireon-mtproto",
+    "vireon-openvpn",
 ];
 pub fn service_for(protocol: &str) -> Option<&'static str> {
     match protocol {
@@ -257,6 +445,7 @@ pub fn service_for(protocol: &str) -> Option<&'static str> {
         "hysteria2" => Some("vireon-hysteria2"),
         "wireguard" => Some("vireon-wireguard"),
         "mtproto" => Some("vireon-mtproto"),
+        "openvpn" => Some("vireon-openvpn"),
         _ => None,
     }
 }
@@ -305,7 +494,20 @@ pub struct ProtocolSettingsBody {
     pub host: Option<String>,
     pub sni: Option<String>,
     pub insecure: Option<bool>,
+    #[serde(alias = "pinnedCA256")]
+    pub pinned_ca256: Option<String>,
     pub enabled: Option<bool>,
+    pub mtu: Option<i64>,
+    pub keepalive: Option<i64>,
+    pub dns: Option<String>,
+    pub up_mbps: Option<i64>,
+    pub down_mbps: Option<i64>,
+    #[serde(alias = "obfs-password")]
+    pub obfs_password: Option<String>,
+    pub wg_ws: Option<bool>,
+    pub ca_cert: Option<String>,
+    pub cipher: Option<String>,
+    pub auth_digest: Option<String>,
 }
 
 /// PUT /api/protocols/{protocol} — persist enabled + settings in the
@@ -335,7 +537,19 @@ pub async fn update_protocol(
     let host = pick(nested.host, body.flat.host);
     let sni = pick(nested.sni, body.flat.sni);
     let insecure = nested.insecure.or(body.flat.insecure);
+    let pinned_ca256 = pick(nested.pinned_ca256, body.flat.pinned_ca256);
+    let mtu = nested.mtu.or(body.flat.mtu);
+    let keepalive = nested.keepalive.or(body.flat.keepalive);
+    let dns = pick(nested.dns, body.flat.dns);
+    let up_mbps = nested.up_mbps.or(body.flat.up_mbps);
+    let down_mbps = nested.down_mbps.or(body.flat.down_mbps);
+    let obfs_password = pick(nested.obfs_password, body.flat.obfs_password);
+    let wg_ws = nested.wg_ws.or(body.flat.wg_ws);
+    let ca_cert = pick(nested.ca_cert, body.flat.ca_cert);
+    let cipher = pick(nested.cipher, body.flat.cipher);
+    let auth_digest = pick(nested.auth_digest, body.flat.auth_digest);
 
+    let sync = (enabled, port, transport.clone(), security.clone(), path.clone(), host.clone(), sni.clone());
     let pool = state.pool().await;
     if let Some(en) = enabled {
         settings::set(&pool, &format!("proto_{protocol}_enabled"), if en { "1" } else { "0" }).await?;
@@ -344,11 +558,25 @@ pub async fn update_protocol(
         if !(1..=65535).contains(&port) { return Err(ApiError::bad("port out of range")); }
         settings::set(&pool, &format!("port_{protocol}"), &port.to_string()).await?;
     }
-    for (key, value) in [("transport", transport), ("security", security)] {
+    // Allowlist per protocol: free-form values produced silently
+    // broken links (e.g. transport=ws on hysteria2, security=banana).
+    let allowed_transports: &[&str] = match protocol.as_str() {
+        "vless" | "vmess" | "trojan" => &["tcp", "ws", "grpc", "httpupgrade", "xhttp"],
+        "wireguard" => &["udp"],
+        _ => &["tcp"],
+    };
+    let allowed_security: &[&str] = match protocol.as_str() {
+        "vless" => &["none", "tls", "reality"],
+        "vmess" | "trojan" | "openvpn" => &["none", "tls", "reality"],
+        _ => &["none"],
+    };
+    for (key, value, allowed) in [("transport", transport, allowed_transports),
+                                  ("security", security, allowed_security)] {
         if let Some(v) = value {
             let v = v.trim();
-            if v.len() > 32 || !v.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)) {
-                return Err(ApiError::bad(format!("invalid {key}")));
+            if !v.is_empty() && !allowed.contains(&v) {
+                return Err(ApiError::bad(format!(
+                    "invalid {key} for {protocol}: allowed {}", allowed.join("/"))));
             }
             settings::set(&pool, &format!("proto_{protocol}_{key}"), v).await?;
         }
@@ -378,6 +606,72 @@ pub async fn update_protocol(
         settings::set(&pool, &format!("proto_{protocol}_insecure"),
             if v { "1" } else { "0" }).await?;
     }
+    if let Some(v) = pinned_ca256 {
+        let v = v.trim();
+        if v.is_empty() {
+            settings::set(&pool, &format!("proto_{protocol}_pinned_ca256"), "").await?;
+        } else {
+            let pin = settings::normalize_pinned_ca256(v).ok_or_else(||
+                ApiError::bad("pinned_ca256 must be a SHA256 fingerprint (64 hex chars)"))?;
+            settings::set(&pool, &format!("proto_{protocol}_pinned_ca256"), &pin).await?;
+        }
+    }
+    for (key, value, lo, hi) in [("mtu", mtu, 576, 9000), ("keepalive", keepalive, 0, 300),
+                                 ("up_mbps", up_mbps, 0, 10000), ("down_mbps", down_mbps, 0, 10000)] {
+        if let Some(v) = value {
+            if !(lo..=hi).contains(&v) { return Err(ApiError::bad(format!("{key} out of range"))); }
+            settings::set(&pool, &format!("proto_{protocol}_{key}"), &v.to_string()).await?;
+        }
+    }
+    if let Some(v) = dns {
+        let v = v.trim();
+        if !v.is_empty() && v.parse::<std::net::IpAddr>().is_err() {
+            return Err(ApiError::bad("dns must be an IP address"));
+        }
+        settings::set(&pool, &format!("proto_{protocol}_dns"), v).await?;
+    }
+    if let Some(v) = obfs_password {
+        let v = v.trim();
+        if v.len() > 128 || v.contains(char::is_whitespace) {
+            return Err(ApiError::bad("invalid obfs_password"));
+        }
+        settings::set(&pool, &format!("proto_{protocol}_obfs_password"), v).await?;
+    }
+    if let Some(v) = wg_ws {
+        settings::set(&pool, &format!("proto_{protocol}_wg_ws"),
+            if v { "1" } else { "0" }).await?;
+    }
+    if let Some(v) = ca_cert {
+        let v = v.trim();
+        if !v.is_empty() && (!v.contains("-----BEGIN CERTIFICATE-----")
+            || !v.contains("-----END CERTIFICATE-----") || v.len() > 16384) {
+            return Err(ApiError::bad("ca_cert must be a PEM certificate"));
+        }
+        settings::set(&pool, &format!("proto_{protocol}_ca_cert"), v).await?;
+    }
+    if let Some(v) = cipher {
+        let v = v.trim();
+        if !v.is_empty() && !["AES-256-GCM", "AES-128-GCM", "CHACHA20-POLY1305"].contains(&v) {
+            return Err(ApiError::bad("invalid cipher"));
+        }
+        settings::set(&pool, &format!("proto_{protocol}_cipher"), v).await?;
+    }
+    if let Some(v) = auth_digest {
+        let v = v.trim();
+        if !v.is_empty() && !["SHA256", "SHA512", "SHA384"].contains(&v) {
+            return Err(ApiError::bad("invalid auth_digest"));
+        }
+        settings::set(&pool, &format!("proto_{protocol}_auth_digest"), v).await?;
+    }
+    // Keep the seeded/default inbound in sync with legacy protocol
+    // settings so links reflect either UI.
+    if crate::inbounds::INBOUND_PROTOCOLS.contains(&protocol.as_str()) {
+        let (en, port, transport, security, path, host, sni) = sync;
+        let _ = sqlx::query("UPDATE inbounds SET enabled=COALESCE(?,enabled),port=COALESCE(?,port),transport=COALESCE(NULLIF(?,''),transport),security=COALESCE(NULLIF(?,''),security),path=COALESCE(?,path),host=COALESCE(?,host),sni=COALESCE(?,sni),updated_at=? WHERE id=(SELECT MIN(id) FROM inbounds WHERE protocol=?)")
+            .bind(en.map(|v| if v {1} else {0})).bind(port).bind(transport).bind(security)
+            .bind(path).bind(host).bind(sni).bind(crate::now()).bind(&protocol)
+            .execute(&pool).await;
+    }
     audit::log(&pool, Some(ctx.admin_id), "protocol.update", &protocol, "").await;
     let map = settings::get_all(&pool).await;
     Ok(Json(settings::protocol_json(&map, &protocol)))
@@ -402,12 +696,77 @@ pub async fn get_server_config(
         extra: serde_json::from_str(&r.get::<String, _>("extra_json")).unwrap_or(json!({})),
     }).collect();
     let wg_priv = if protocol == "wireguard" { settings::get(&pool, "wg_server_private").await } else { String::new() };
-    let cfg = server_config(&protocol, port, &users, &wg_priv).map_err(ApiError::bad)?;
+    let ps = settings::protocol_settings(&map, &protocol);
+    let cfg = server_config_with_settings(&protocol, port, &users, &wg_priv, Some(&ps)).map_err(ApiError::bad)?;
     validate_server_config(&protocol, &cfg).map_err(ApiError::internal)?;
     // Never hand the WG server private key back over the API.
     let mut public = cfg.clone();
     if protocol == "wireguard" { public["private_key"] = json!("***"); }
     Ok(Json(json!({"protocol": protocol, "config": public})))
+}
+
+/// GET /api/protocols/diagnostics — per-protocol real state: settings,
+/// service, last health-check result (persisted by health-check:
+/// last_checked/status/latency/error), and config warnings that would
+/// silently break clients. No credentials are included.
+pub async fn diagnostics(State(state): State<crate::AppState>) -> ApiResult<Json<Value>> {
+    let pool = state.pool().await;
+    let map = settings::get_all(&pool).await;
+    let global_host = map.get("host").cloned().unwrap_or_default();
+    let items: Vec<Value> = PROTOCOLS.iter().map(|p| {
+        let ps = settings::protocol_settings(&map, p);
+        let host = if ps.host.is_empty() { global_host.clone() } else { ps.host.clone() };
+        let mut warnings: Vec<String> = vec![];
+        if host.is_empty() || host == "example.com" {
+            warnings.push("host not configured (example.com): client links cannot connect".into());
+        }
+        if *p == "hysteria2" && host.parse::<std::net::IpAddr>().is_ok() && ps.sni.is_empty() {
+            warnings.push("hysteria2 host is an IP with no SNI: set sni to the cert name".into());
+        }
+        if *p == "hysteria2" && ps.insecure && ps.pinned_ca256.is_empty() {
+            warnings.push("hysteria2 insecure without pinnedCA256: Xray 26.2.6+ clients block self-signed nodes; set pinned_ca256 to the core cert SHA256 fingerprint".into());
+        }
+        if *p == "hysteria2" && (ps.up_mbps > 0 || ps.down_mbps > 0) {
+            warnings.push("hysteria2 Brutal bandwidth pinned: rates above the real link inflate ping; 0 = BBR".into());
+        }
+        if *p == "hysteria2" && ps.obfs_password.is_empty() {
+            warnings.push("hysteria2 obfs off: QUIC fingerprint visible to DPI; set obfs_password (salamander) on DPI-heavy networks (Iran) and the same password on the core inbound".into());
+        }
+        if *p == "wireguard" && ps.wg_ws {
+            warnings.push("wireguard wg_ws on: requires server-side WebSocket tunnel endpoint (wstunnel) forwarding to the WG UDP port; plain UDP endpoint alone will not connect".into());
+        }
+        if *p == "openvpn" && ps.ca_cert.is_empty() {
+            warnings.push("openvpn CA certificate not configured: .ovpn download unavailable until ca_cert is set in protocol settings".into());
+        }
+        if *p == "openvpn" && ps.transport != "tcp" {
+            warnings.push("openvpn transport is not tcp: Vireon profiles are TCP (proto tcp-client); UDP is blocked/throttled on the target networks".into());
+        }
+        if *p == "mtproto" && ps.sni.is_empty() {
+            warnings.push("mtproto has no SNI: plain secret form; set sni for mtg FakeTLS cores".into());
+        }
+        if matches!(*p, "vless" | "vmess" | "trojan") && ps.transport == "ws" && ps.path.is_empty() {
+            warnings.push("ws transport with empty path: reverse proxies usually need a path".into());
+        }
+        let get = |k: &str| map.get(&format!("diag_{p}_{k}")).cloned().unwrap_or_default();
+        json!({
+            "protocol": p, "enabled": ps.enabled, "host": host, "port": ps.port,
+            "transport": ps.transport, "security": ps.security, "path": ps.path,
+            "sni": ps.sni, "insecure": ps.insecure, "pinned_ca256": ps.pinned_ca256,
+            "mtu": ps.mtu, "keepalive": ps.keepalive, "dns": ps.dns,
+            "up_mbps": ps.up_mbps, "down_mbps": ps.down_mbps,
+            "obfs_enabled": !ps.obfs_password.is_empty(), "wg_ws": ps.wg_ws,
+            "ca_configured": !ps.ca_cert.is_empty(),
+            "cipher": ps.cipher, "auth_digest": ps.auth_digest,
+            "service": service_for(p),
+            "core_status": if get("status").is_empty() { "unknown".to_string() } else { get("status") },
+            "last_checked": get("last_checked").parse::<i64>().unwrap_or(0),
+            "last_latency_ms": get("latency_ms").parse::<f64>().ok(),
+            "last_error": if get("error").is_empty() { Value::Null } else { json!(get("error")) },
+            "test_type": if get("test_type").is_empty() { Value::Null } else { json!(get("test_type")) },
+            "warnings": warnings,
+        })
+    }).collect();
+    Ok(Json(json!({"items": items})))
 }
 
 #[derive(Deserialize)]
@@ -455,15 +814,29 @@ pub async fn service_action(
 mod tests {
     use super::*;
     #[test]
-    fn all_seven_links_generate_and_validate() {
+    fn all_seven_protocols_generate_and_validate() {
         let creds = generate_credentials(7);
         assert_eq!(creds.len(), 7);
         for (proto, cred, extra) in &creds {
             let ctx = LinkCtx { host: "example.com", port: settings::default_port(proto),
                 name: "alice", wg_server_public: "c2VydmVycHVia2V5AAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-                transport: "", security: "", path: "", sni: "", insecure: true };
-            let link = client_link(proto, cred, extra, &ctx).unwrap();
-            validate_link(proto, &link).unwrap_or_else(|e| panic!("{proto} link invalid: {e} ({link})"));
+                transport: "", security: "", path: "", sni: "", insecure: true, pinned_ca256: "", mtu: 1280, keepalive: 25, dns: "1.1.1.1", up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: false, reality_public_key: "", reality_short_id: "" };
+            if proto == "openvpn" {
+                // File-based: no share link; .ovpn profile instead.
+                assert!(client_link(proto, cred, extra, &ctx).is_err());
+                let ca = "-----BEGIN CERTIFICATE-----\nMIIBtest\n-----END CERTIFICATE-----";
+                let ovpn = openvpn_client_config("alice", cred, &ctx, ca, "", "").unwrap();
+                validate_ovpn(&ovpn).unwrap();
+                validate_link(proto, &ovpn).unwrap();
+                for needle in ["proto tcp-client", "remote example.com 1194",
+                               "cipher AES-256-GCM", "auth SHA256", "alice"] {
+                    assert!(ovpn.contains(needle), "ovpn missing {needle}: {ovpn}");
+                }
+                assert!(openvpn_client_config("alice", cred, &ctx, "", "", "").is_err());
+            } else {
+                let link = client_link(proto, cred, extra, &ctx).unwrap();
+                validate_link(proto, &link).unwrap_or_else(|e| panic!("{proto} link invalid: {e} ({link})"));
+            }
             let cfg = server_config(proto, ctx.port,
                 &[ServerUser { username: "alice".into(), credential: cred.clone(), extra: extra.clone() }],
                 "c2VydmVycHJpdmF0ZQ==").unwrap();
@@ -473,10 +846,10 @@ mod tests {
     #[test]
     fn link_prefixes() {
         let creds = generate_credentials(1);
-        let expect = ["vless://", "vmess://", "trojan://", "ss://", "hysteria2://", "wireguard://", "tg://proxy?"];
-        for ((proto, cred, extra), pre) in creds.iter().zip(expect) {
+        let expect = ["vless://", "vmess://", "trojan://", "ss://", "wireguard://", "tg://proxy?"];
+        for ((proto, cred, extra), pre) in creds.iter().filter(|(p, _, _)| p != "openvpn").zip(expect) {
             let ctx = LinkCtx { host: "h.example.com", port: 443, name: "bob", wg_server_public: "AAAA",
-                transport: "", security: "", path: "", sni: "", insecure: true };
+                transport: "", security: "", path: "", sni: "", insecure: true, pinned_ca256: "", mtu: 1280, keepalive: 25, dns: "1.1.1.1", up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: false, reality_public_key: "", reality_short_id: "" };
             assert!(client_link(proto, cred, extra, &ctx).unwrap().starts_with(pre), "{proto}");
         }
     }
@@ -498,7 +871,7 @@ mod tests {
         let ctx = LinkCtx { host: "195.63.225.54", port: 25167,
             name: "🇨🇿 Czechia | Hysteria2", wg_server_public: "",
             transport: "", security: "", path: "",
-            sni: "vireon-panel.go.altare.global", insecure: true };
+            sni: "vireon-panel.go.altare.global", insecure: true, pinned_ca256: "", mtu: 1280, keepalive: 25, dns: "1.1.1.1", up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: false, reality_public_key: "", reality_short_id: "" };
         let link = client_link("hysteria2", "secretpw", &json!({}), &ctx).unwrap();
         assert!(link.contains("insecure=1"), "{link}");
         assert!(link.contains("sni=vireon-panel.go.altare.global"), "{link}");
@@ -511,11 +884,68 @@ mod tests {
         let link = client_link("hysteria2", "secretpw", &json!({}), &ctx).unwrap();
         assert!(!link.contains("sni="), "{link}");
         assert!(link.contains("insecure=1"), "{link}");
+        // Cert pin: Xray 26.2.6+ blocks insecure nodes without
+        // pinnedCA256; pin is emitted alongside insecure=1, normalized
+        // to lowercase hex, and validate_link rejects a bad pin.
+        let pin = "AB".repeat(32);
+        let ctx = LinkCtx { sni: "vireon-panel.go.altare.global",
+            pinned_ca256: &pin, ..ctx };
+        let link = client_link("hysteria2", "secretpw", &json!({}), &ctx).unwrap();
+        assert!(link.contains("insecure=1"), "{link}");
+        assert!(link.contains(&format!("pinnedCA256={}", "ab".repeat(32))), "{link}");
+        validate_link("hysteria2", &link).unwrap();
+        assert!(validate_link("hysteria2",
+            "hysteria2://pw@h:443/?insecure=1&pinnedCA256=xyz#n").is_err());
+        assert!(validate_link("hysteria2",
+            &format!("hysteria2://pw@h:443/?insecure=1&pinnedCA256={}#n", "a".repeat(63))).is_err());
+        // Invalid stored pin is omitted, never emitted broken.
+        let ctx = LinkCtx { pinned_ca256: "not-a-pin", ..ctx };
+        let link = client_link("hysteria2", "secretpw", &json!({}), &ctx).unwrap();
+        assert!(!link.contains("pinnedCA256"), "{link}");
         // Real cert mode: hostname host + insecure off.
         let ctx = LinkCtx { host: "vpn.example.com", sni: "", insecure: false, ..ctx };
         let link = client_link("hysteria2", "secretpw", &json!({}), &ctx).unwrap();
         assert!(link.contains("sni=vpn.example.com"), "{link}");
         assert!(link.contains("insecure=0"), "{link}");
+    }
+    #[test]
+    fn hysteria2_obfs_salamander_iran() {
+        // Iran/DPI: obfs password set => link + server config carry
+        // salamander; unset => no obfs params (mismatch drops packets).
+        let base = LinkCtx { host: "195.63.225.54", port: 25167, name: "x",
+            wg_server_public: "", transport: "", security: "", path: "",
+            sni: "vireon-panel.go.altare.global", insecure: true, pinned_ca256: "",
+            mtu: 1280, keepalive: 25, dns: "1.1.1.1", up_mbps: 0, down_mbps: 0,
+            obfs_password: "s3cret obfs", wg_ws: false, reality_public_key: "", reality_short_id: "" };
+        let link = client_link("hysteria2", "pw", &json!({}), &base).unwrap();
+        assert!(link.contains("&obfs=salamander&obfs-password=s3cret%20obfs"), "{link}");
+        validate_link("hysteria2", &link).unwrap();
+        assert!(validate_link("hysteria2",
+            "hysteria2://pw@h:443/?insecure=1&obfs=salamander#n").is_err());
+        assert!(validate_link("hysteria2",
+            "hysteria2://pw@h:443/?insecure=1&obfs=other&obfs-password=x#n").is_err());
+        assert!(validate_link("hysteria2",
+            "hysteria2://pw@h:443/?insecure=1&obfs-password=x#n").is_err());
+        let mut map = std::collections::HashMap::new();
+        map.insert("proto_hysteria2_obfs_password".to_string(), "s3cret".to_string());
+        let ps = settings::protocol_settings(&map, "hysteria2");
+        let cfg = server_config_with_settings("hysteria2", 25167,
+            &[ServerUser { username: "a".into(), credential: "pw".into(), extra: json!({}) }],
+            "", Some(&ps)).unwrap();
+        assert_eq!(cfg["obfs"]["type"], "salamander");
+        assert_eq!(cfg["obfs"]["password"], "s3cret");
+        // WG-over-WebSocket guidance appears in .conf only when enabled.
+        let ctx = LinkCtx { host: "vireon-panel.go.altare.global", port: 25167, name: "x",
+            wg_server_public: "AAAA", transport: "", security: "", path: "/wg-ws",
+            sni: "", insecure: false, pinned_ca256: "", mtu: 1280, keepalive: 25,
+            dns: "1.1.1.1", up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: true, reality_public_key: "", reality_short_id: "" };
+        let conf = wireguard_client_config("cHJpdmF0ZWtleQ==",
+            &json!({"address": "10.66.0.3/32"}), &ctx);
+        assert!(conf.contains("WG-over-WebSocket"), "{conf}");
+        assert!(conf.contains("wss://vireon-panel.go.altare.global/wg-ws"), "{conf}");
+        let mut map = std::collections::HashMap::new();
+        map.insert("proto_wireguard_wg_ws".to_string(), "1".to_string());
+        assert!(settings::protocol_settings(&map, "wireguard").wg_ws);
     }
     #[test]
     fn wireguard_subnet_consistent() {
@@ -534,7 +964,7 @@ mod tests {
         let ctx = LinkCtx { host: "195.63.225.54", port: 25167,
             name: "🇨🇿 Czechia | WireGuard",
             wg_server_public: "c2VydmVycHVia2V5AAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-            transport: "", security: "", path: "", sni: "", insecure: false };
+            transport: "", security: "", path: "", sni: "", insecure: false, pinned_ca256: "", mtu: 1280, keepalive: 25, dns: "1.1.1.1", up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: false, reality_public_key: "", reality_short_id: "" };
         let link = client_link("wireguard", "cHJpdmF0ZWtleQ==", extra, &ctx).unwrap();
         assert!(link.contains("allowedips=0.0.0.0%2F0%2C%3A%3A%2F0"), "{link}");
         assert!(link.contains("address=10.66.0.3%2F32"), "{link}");
@@ -554,11 +984,39 @@ mod tests {
         // Flag/country names must survive as a percent-encoded fragment.
         let ctx = LinkCtx { host: "example.com", port: 443,
             name: "🇨🇿 Czechia | VLESS", wg_server_public: "",
-            transport: "", security: "", path: "", sni: "", insecure: false };
+            transport: "", security: "", path: "", sni: "", insecure: false, pinned_ca256: "", mtu: 1280, keepalive: 25, dns: "1.1.1.1", up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: false, reality_public_key: "", reality_short_id: "" };
         let cred = uuid::Uuid::new_v4().to_string();
         let link = client_link("vless", &cred, &json!({}), &ctx).unwrap();
         assert!(link.contains("#%F0%9F%87%A8%F0%9F%87%BF%20Czechia%20%7C%20VLESS"), "{link}");
         validate_link("vless", &link).unwrap();
+    }
+    #[test]
+    fn audit_mtproto_faketls_hy2_bw_ws_server_config() {
+        let base = LinkCtx { host: "195.63.225.54", port: 25167, name: "x",
+            wg_server_public: "", transport: "", security: "", path: "",
+            sni: "dl.google.com", insecure: true, pinned_ca256: "", mtu: 1280, keepalive: 25,
+            dns: "1.1.1.1", up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: false, reality_public_key: "", reality_short_id: "" };
+        let link = client_link("mtproto", "0123456789abcdef0123456789abcdef",
+            &json!({}), &base).unwrap();
+        // ee + 32hex + hex("dl.google.com")
+        assert!(link.contains("secret=ee0123456789abcdef0123456789abcdef646c2e676f6f676c652e636f6d"), "{link}");
+        // HY2: no bw params by default (BBR), params when configured.
+        let link = client_link("hysteria2", "pw", &json!({}), &base).unwrap();
+        assert!(!link.contains("mbps"), "{link}");
+        let ctx = LinkCtx { up_mbps: 50, down_mbps: 100, ..base };
+        let link = client_link("hysteria2", "pw", &json!({}), &ctx).unwrap();
+        assert!(link.contains("upmbps=50") && link.contains("downmbps=100"), "{link}");
+        // WS server config must match WS client link.
+        let mut map = std::collections::HashMap::new();
+        map.insert("proto_vless_transport".to_string(), "ws".to_string());
+        map.insert("proto_vless_path".to_string(), "/vireon-vless".to_string());
+        let ps = settings::protocol_settings(&map, "vless");
+        let cfg = server_config_with_settings("vless", 443,
+            &[ServerUser { username: "a".into(),
+                credential: uuid::Uuid::new_v4().to_string(), extra: json!({}) }],
+            "", Some(&ps)).unwrap();
+        assert_eq!(cfg["transport"]["type"], "ws");
+        assert_eq!(cfg["transport"]["path"], "/vireon-vless");
     }
     #[test]
     fn validation_rejects_garbage() {

@@ -8,17 +8,19 @@ import Dashboard from './pages/Dashboard';
 import Users from './pages/Users';
 import UserDetail from './pages/UserDetail';
 import Protocols from './pages/Protocols';
+import Inbounds from './pages/Inbounds';
 import Subscriptions from './pages/Subscriptions';
 import Server from './pages/Server';
 import Backup from './pages/Backup';
 import Settings from './pages/Settings';
 import Audit from './pages/Audit';
 
-type Route = 'dashboard' | 'users' | 'user' | 'protocols' | 'subscriptions' | 'server' | 'backup' | 'settings' | 'audit';
+type Route = 'dashboard' | 'users' | 'user' | 'protocols' | 'inbounds' | 'subscriptions' | 'server' | 'backup' | 'settings' | 'audit';
 const NAV: { route: Route; key: Key; icon: string }[] = [
   { route: 'dashboard', key: 'dashboard', icon: '◧' },
   { route: 'users', key: 'users', icon: '◉' },
   { route: 'protocols', key: 'protocols', icon: '⬡' },
+  { route: 'inbounds', key: 'inbounds', icon: '⇥' },
   { route: 'subscriptions', key: 'subscriptions', icon: '↗' },
   { route: 'server', key: 'server', icon: '▦' },
   { route: 'backup', key: 'backup', icon: '⧉' },
@@ -124,6 +126,7 @@ export default function App() {
         {route === 'users' && <Users openUser={(id) => go('user', id)} />}
         {route === 'user' && userId && <UserDetail id={userId} back={() => go('users')} />}
         {route === 'protocols' && <Protocols />}
+        {route === 'inbounds' && <Inbounds />}
         {route === 'subscriptions' && <Subscriptions />}
         {route === 'server' && <Server />}
         {route === 'backup' && <Backup />}

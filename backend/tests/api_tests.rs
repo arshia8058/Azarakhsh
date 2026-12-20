@@ -177,10 +177,10 @@ async fn user_crud_bulk_search_extend_volume() {
     assert_eq!(r.body["protocols"].as_array().unwrap().len(), 7);
     assert_eq!(r.body["subscription"]["exists"], true);
 
-    // Links for all 7 protocols
+    // Links for the 7 link-based protocols (OpenVPN is .ovpn file)
     let r = call(&t.app, "GET", &format!("/api/users/{alice}/links"), None, c, None).await;
     let links = r.body["links"].as_object().unwrap();
-    assert_eq!(links.len(), 7, "{links:?}");
+    assert_eq!(links.len(), 6, "{links:?}");
     assert!(links["vless"].as_str().unwrap().starts_with("vless://"));
     assert!(links["mtproto"].as_str().unwrap().starts_with("tg://proxy?"));
 
@@ -218,7 +218,7 @@ async fn subscription_output_revoke_rotate() {
     assert!(header.contains(&format!("total={}", 2i64 * 1024 * 1024 * 1024)), "{header}");
     assert!(header.contains("expire="), "{header}");
     let decoded = String::from_utf8(B64.decode(r.text.trim()).unwrap()).unwrap();
-    for prefix in ["vless://", "vmess://", "trojan://", "ss://", "hysteria2://", "wireguard://", "tg://proxy?"] {
+    for prefix in ["vless://", "vmess://", "trojan://", "ss://", "wireguard://", "tg://proxy?"] {
         assert!(decoded.contains(prefix), "missing {prefix} in:\n{decoded}");
     }
     // Public info JSON
@@ -254,10 +254,10 @@ async fn protocols_settings_dashboard_backup_restore() {
     call(&t.app, "POST", "/api/users", Some(json!({"username": "erin", "days": 5})), c, s).await;
     call(&t.app, "POST", "/api/users", Some(json!({"username": "frank"})), c, s).await;
 
-    // Protocol list + server configs for all 7
+    // Protocol list + server configs for all 8
     let r = call(&t.app, "GET", "/api/protocols", None, c, None).await;
     assert_eq!(r.body["items"].as_array().unwrap().len(), 7);
-    for proto in ["vless", "vmess", "trojan", "shadowsocks", "hysteria2", "wireguard", "mtproto"] {
+    for proto in ["vless", "vmess", "trojan", "shadowsocks", "wireguard", "mtproto", "openvpn"] {
         let r = call(&t.app, "GET", &format!("/api/protocols/{proto}/server-config"), None, c, None).await;
         assert_eq!(r.status, StatusCode::OK, "{proto}: {}", r.text);
         assert_eq!(r.body["config"]["type"], proto);
@@ -507,7 +507,7 @@ async fn protocol_settings_persist_and_drive_links() {
     assert_eq!(r.body["status"], "disabled");
     let r = call(&t.app, "GET", &format!("/api/users/{judy}/links"), None, c, None).await;
     assert!(r.body["links"].get("mtproto").is_none(), "{}", r.text);
-    assert_eq!(r.body["links"].as_object().unwrap().len(), 6);
+    assert_eq!(r.body["links"].as_object().unwrap().len(), 5);
     let r = call(&t.app, "GET", "/api/protocols", None, c, None).await;
     let mt = r.body["items"].as_array().unwrap().iter()
         .find(|p| p["id"] == "mtproto").unwrap().clone();
@@ -838,15 +838,15 @@ async fn subscription_page_negotiation_and_geo_naming() {
     }
     // Per-config cards: own configs copyable one by one (like
     // Arshia-Panel), each with copy button + QR, plus copy-all.
-    for needle in ["vless://", "vmess://", "trojan://", "hysteria2://",
+    for needle in ["vless://", "vmess://", "trojan://", "ss://",
                    "wireguard://", "کپی کانفیگ", "کپی همه کانفیگ‌ها",
                    "کپی لینک اشتراک", "data-copy-target=\"cfg-0\"",
                    "id=\"all-links\"", "<svg", "🌐 Unknown | VLESS"] {
         assert!(r.text.contains(needle), "sub page missing {needle}");
     }
     // One copy button per active config (7 protocols).
-    assert_eq!(r.text.matches("data-copy-target=").count(), 7);
-    assert_eq!(r.text.matches("class=\"cfg\"").count(), 7);
+    assert_eq!(r.text.matches("data-copy-target=").count(), 6);
+    assert_eq!(r.text.matches("class=\"cfg\"").count(), 6);
 
     // Client Accept -> base64 (unchanged), names carry flag+country.
     let r = call_accept(&t.app, &format!("/sub/{token}"), "*/*").await;
@@ -855,12 +855,7 @@ async fn subscription_page_negotiation_and_geo_naming() {
     assert!(decoded.contains("vless://"), "{decoded}");
     // Unknown geo until detected: 🌐 Unknown | VLESS, percent-encoded.
     assert!(decoded.contains("%F0%9F%8C%90%20Unknown%20%7C%20VLESS"), "{decoded}");
-    // HY2 default: insecure=1, alpn=h3 (matches sing-box inbound),
-    // no obfs param (server has none), no sni=<IP> regression.
-    let hy2 = decoded.lines().find(|l| l.starts_with("hysteria2://")).unwrap();
-    assert!(hy2.contains("insecure=1"), "{hy2}");
-    assert!(hy2.contains("alpn=h3"), "{hy2}");
-    assert!(!hy2.contains("obfs"), "{hy2}");
+    assert!(!decoded.contains("hysteria2://"), "{decoded}");
     // WG link must carry allowedips or clients import a routeless peer.
     let wg = decoded.lines().find(|l| l.starts_with("wireguard://")).unwrap();
     assert!(wg.contains("allowedips=0.0.0.0%2F0%2C%3A%3A%2F0"), "{wg}");
@@ -903,7 +898,7 @@ async fn subscription_page_negotiation_and_geo_naming() {
     let r = call_accept(&t.app, &format!("/sub/{token}"), "*/*").await;
     let decoded = String::from_utf8(B64.decode(r.text.trim()).unwrap()).unwrap();
     assert!(decoded.contains("Czechia%20%7C%20VLESS"), "{decoded}");
-    assert!(decoded.contains("Czechia%20%7C%20Hysteria2"), "{decoded}");
+    assert!(decoded.contains("Czechia%20%7C%20Shadowsocks"), "{decoded}");
     // VMess ps field carries the same name (inside base64 JSON).
     let vmess = decoded.lines().find(|l| l.starts_with("vmess://")).unwrap();
     let vmess_json: Value = serde_json::from_slice(
@@ -930,37 +925,9 @@ async fn subscription_page_negotiation_and_geo_naming() {
 
     // Public info carries geo + counts.
     let r = call(&t.app, "GET", &format!("/api/sub/{token}/info"), None, None, None).await;
-    assert_eq!(r.body["active_configs"], 7);
+    assert_eq!(r.body["active_configs"], 6);
     assert_eq!(r.body["geo"]["status"], "unknown");
     assert!(r.body["days_left"].as_i64().unwrap() >= 29);
-}
-
-#[tokio::test]
-async fn hysteria2_sni_insecure_settings_drive_link() {
-    let t = test_app().await;
-    let (cookie, csrf) = setup_admin(&t.app).await;
-    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
-    let r = call(&t.app, "POST", "/api/users", Some(json!({"username": "omid"})), c, s).await;
-    let id = r.body["id"].as_i64().unwrap();
-
-    // Altare shape: IP host + panel-domain SNI + self-signed insecure.
-    let r = call(&t.app, "PUT", "/api/protocols/hysteria2",
-        Some(json!({"settings": {"host": "195.63.225.54", "port": 25167,
-                    "sni": "vireon-panel.go.altare.global", "insecure": true}})), c, s).await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-    assert_eq!(r.body["settings"]["sni"], "vireon-panel.go.altare.global");
-    assert_eq!(r.body["settings"]["insecure"], true);
-    let r = call(&t.app, "GET", &format!("/api/users/{id}/links"), None, c, None).await;
-    let hy2 = r.body["links"]["hysteria2"].as_str().unwrap().to_string();
-    assert!(hy2.contains("@195.63.225.54:25167"), "{hy2}");
-    assert!(hy2.contains("sni=vireon-panel.go.altare.global"), "{hy2}");
-    assert!(hy2.contains("insecure=1"), "{hy2}");
-
-    // Real-cert mode can turn insecure off explicitly.
-    call(&t.app, "PUT", "/api/protocols/hysteria2",
-        Some(json!({"settings": {"insecure": false}})), c, s).await;
-    let r = call(&t.app, "GET", &format!("/api/users/{id}/links"), None, c, None).await;
-    assert!(r.body["links"]["hysteria2"].as_str().unwrap().contains("insecure=0"));
 }
 
 #[tokio::test]
@@ -983,20 +950,161 @@ async fn health_check_shape_and_auth() {
     let items = r.body["items"].as_array().unwrap();
     assert_eq!(items.len(), 7);
     for item in items {
-        assert_eq!(item["test_type"], "tcp_connect");
+        // UDP protocols must not be TCP-probed (false offline).
+        if matches!(item["protocol"].as_str(), Some("wireguard")) {
+            assert_eq!(item["test_type"], "udp_icmp", "{item}");
+            assert!(item["status"] == "unknown" || item["status"] == "offline", "{item}");
+        } else {
+            assert_eq!(item["test_type"], "tcp_connect", "{item}");
+        }
         assert!(item["last_checked"].as_i64().unwrap() > 0);
         assert!(item["host"].is_string() && item["port"].as_i64().unwrap() > 0);
         if item["protocol"] == "mtproto" {
             assert_eq!(item["status"], "disabled");
-        } else {
+        } else if item["test_type"] == "tcp_connect" {
             assert_eq!(item["online"], false, "{item}");
             assert!(item["error"].as_str().unwrap().len() > 3, "{item}");
             assert!(item["latency_ms"].is_null());
         }
     }
+    // Diagnostics: persisted last result + warnings, no credentials.
+    let r = call(&t.app, "GET", "/api/protocols/diagnostics", None, c, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let ditems = r.body["items"].as_array().unwrap();
+    assert_eq!(ditems.len(), 7);
+    let hy2 = ditems.iter().find(|i| i["protocol"] == "wireguard").unwrap();
+    assert!(hy2["last_checked"].as_i64().unwrap() > 0);
+    assert_eq!(hy2["test_type"], "udp_icmp");
+    assert!(hy2["warnings"].is_array());
+    // Invalid transport/security are rejected, not silently stored.
+    let r = call(&t.app, "PUT", "/api/protocols/vless",
+        Some(json!({"settings": {"transport": "banana"}})), c, s).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
     // Geo detect without a real host is a clear error, never a guess.
     call(&t.app, "PUT", "/api/settings",
         Some(json!({"host": "example.com"})), c, s).await;
     let r = call(&t.app, "POST", "/api/server/geo/detect", Some(json!({})), c, s).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn openvpn_tcp_settings_and_ovpn_download() {
+    let t = test_app().await;
+    let (cookie, csrf) = setup_admin(&t.app).await;
+    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "ovpnuser", "days": 30})), c, s).await;
+    let token = r.body["subscription_token"].as_str().unwrap().to_string();
+
+    // No CA yet: download unavailable, diagnostics warns, no sub card.
+    let r = call(&t.app, "GET", &format!("/sub/{token}/openvpn.ovpn"), None, None, None).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let r = call(&t.app, "GET", "/api/protocols/diagnostics", None, c, None).await;
+    let ov = r.body["items"].as_array().unwrap().iter()
+        .find(|i| i["protocol"] == "openvpn").unwrap().clone();
+    assert_eq!(ov["transport"], "tcp");
+    assert_eq!(ov["ca_configured"], false);
+    assert!(ov["warnings"].to_string().contains("CA certificate"), "{ov}");
+
+    // Invalid CA / cipher rejected.
+    let r = call(&t.app, "PUT", "/api/protocols/openvpn",
+        Some(json!({"settings": {"ca_cert": "not a pem"}})), c, s).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = call(&t.app, "PUT", "/api/protocols/openvpn",
+        Some(json!({"settings": {"cipher": "BF-CBC"}})), c, s).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+
+    // Configure TCP OpenVPN with CA.
+    let ca = "-----BEGIN CERTIFICATE-----\nMIIBtestca\n-----END CERTIFICATE-----";
+    let r = call(&t.app, "PUT", "/api/protocols/openvpn",
+        Some(json!({"settings": {"host": "195.63.225.54", "port": 25167,
+            "transport": "tcp", "ca_cert": ca,
+            "cipher": "AES-256-GCM", "auth_digest": "SHA256"}})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["settings"]["cipher"], "AES-256-GCM");
+
+    // .ovpn download: TCP profile, embedded CA + user credential.
+    let r = call(&t.app, "GET", &format!("/sub/{token}/openvpn.ovpn"), None, None, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.headers.get("content-disposition").unwrap().to_str().unwrap()
+        .contains("vireon-ovpnuser.ovpn"));
+    for needle in ["client", "dev tun", "proto tcp-client",
+                   "remote 195.63.225.54 25167", "remote-cert-tls server",
+                   "cipher AES-256-GCM", "auth SHA256", "<ca>", "MIIBtestca",
+                   "<auth-user-pass>", "ovpnuser"] {
+        assert!(r.text.contains(needle), "ovpn missing {needle}: {}", r.text);
+    }
+    // Bad token gets nothing; sub page shows the download card;
+    // base64 sub stays link-only (no ovpn line breaking clients).
+    let r = call(&t.app, "GET", "/sub/00000000000000000000000000000000/openvpn.ovpn",
+        None, None, None).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let r = call_accept(&t.app, &format!("/sub/{token}"), "text/html").await;
+    assert!(r.text.contains(&format!("/sub/{token}/openvpn.ovpn")), "ovpn card");
+    assert!(r.text.contains("دانلود فایل OpenVPN"), "ovpn label");
+    let r = call_accept(&t.app, &format!("/sub/{token}"), "*/*").await;
+    let decoded = String::from_utf8(B64.decode(r.text.trim()).unwrap()).unwrap();
+    assert!(!decoded.contains("openvpn"), "{decoded}");
+    assert_eq!(decoded.lines().count(), 6);
+    // Diagnostics warning cleared once CA configured.
+    let r = call(&t.app, "GET", "/api/protocols/diagnostics", None, c, None).await;
+    let ov = r.body["items"].as_array().unwrap().iter()
+        .find(|i| i["protocol"] == "openvpn").unwrap().clone();
+    assert_eq!(ov["ca_configured"], true);
+    assert!(!ov["warnings"].to_string().contains("CA certificate"), "{ov}");
+}
+
+#[tokio::test]
+async fn inbounds_crud_config_and_sub_links() {
+    let t = test_app().await;
+    let (cookie, csrf) = setup_admin(&t.app).await;
+    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "ibuser", "days": 30})), c, s).await;
+    let token = r.body["subscription_token"].as_str().unwrap().to_string();
+    // Seeded defaults incl. SS enabled
+    let r = call(&t.app, "GET", "/api/inbounds", None, c, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let items = r.body["items"].as_array().unwrap();
+    assert_eq!(items.len(), 4, "{items:?}");
+    assert!(items.iter().any(|i| i["protocol"] == "shadowsocks" && i["enabled"] == true));
+    // Create xhttp + reality inbounds
+    let r = call(&t.app, "POST", "/api/inbounds",
+        Some(json!({"tag": "vless-xhttp", "protocol": "vless", "transport": "xhttp",
+            "security": "tls", "port": 8443, "path": "/xh", "host": "cdn.example.com",
+            "sni": "cdn.example.com"})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let xid = r.body["id"].as_i64().unwrap();
+    let r = call(&t.app, "POST", "/api/inbounds",
+        Some(json!({"tag": "vless-reality", "protocol": "vless", "transport": "tcp",
+            "security": "reality", "port": 443, "sni": "www.example.com",
+            "extra": {"reality_public_key": "PUB", "reality_private_key": "PRIV",
+                      "reality_short_id": "ab"}})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["extra"]["reality_private_key"], "***");
+    // Invalid combos rejected
+    let r = call(&t.app, "POST", "/api/inbounds",
+        Some(json!({"protocol": "hysteria2"})), c, s).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    // Sub carries xhttp + reality + ss, no hysteria2
+    let r = call_accept(&t.app, &format!("/sub/{token}"), "*/*").await;
+    let decoded = String::from_utf8(B64.decode(r.text.trim()).unwrap()).unwrap();
+    assert!(decoded.contains("type=xhttp"), "{decoded}");
+    assert!(decoded.contains("security=reality") && decoded.contains("pbk=PUB"), "{decoded}");
+    assert!(decoded.contains("ss://"), "{decoded}");
+    assert!(!decoded.contains("hysteria2"), "{decoded}");
+    // Core configs
+    let r = call(&t.app, "GET", "/api/inbounds/config?engine=xray", None, c, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.text.contains("xhttpSettings") && r.text.contains("realitySettings"), "{}", r.text);
+    let r = call(&t.app, "GET", "/api/inbounds/config?engine=singbox", None, c, None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST); // xhttp needs xray
+    // Disable + delete
+    let r = call(&t.app, "PUT", &format!("/api/inbounds/{xid}"),
+        Some(json!({"enabled": false})), c, s).await;
+    assert_eq!(r.body["enabled"], false);
+    let r = call(&t.app, "GET", "/api/inbounds/config?engine=singbox", None, c, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = call(&t.app, "DELETE", &format!("/api/inbounds/{xid}"), None, c, s).await;
+    assert_eq!(r.status, StatusCode::OK);
 }

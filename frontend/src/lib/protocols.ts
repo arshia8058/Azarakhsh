@@ -3,8 +3,8 @@ export const PROTOCOLS = [
   { id: 'vmess', name: 'VMess' },
   { id: 'trojan', name: 'Trojan' },
   { id: 'shadowsocks', name: 'Shadowsocks' },
-  { id: 'hysteria2', name: 'Hysteria2' },
   { id: 'wireguard', name: 'WireGuard' },
   { id: 'mtproto', name: 'MTProto' },
+  { id: 'openvpn', name: 'OpenVPN' },
 ] as const;
 export const protoName = (id: string) => PROTOCOLS.find(p => p.id === String(id).toLowerCase())?.name ?? id;

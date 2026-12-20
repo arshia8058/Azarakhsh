@@ -185,6 +185,32 @@ pub async fn tcp_probe(host: &str, port: i64, timeout: std::time::Duration)
     Ok((start.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0)
 }
 
+/// Connected-UDP probe: send one byte, wait briefly. An ICMP
+/// port-unreachable surfaces as ECONNREFUSED on recv => offline.
+/// Silence means open-or-filtered => Ok (caller reports "unknown").
+pub async fn udp_probe(host: &str, port: i64, timeout: std::time::Duration)
+    -> Result<(), String>
+{
+    if !(1..=65535).contains(&port) { return Err("invalid port".into()); }
+    let addrs = tokio::time::timeout(timeout, tokio::net::lookup_host((host, port as u16)))
+        .await.map_err(|_| "dns resolve timeout".to_string())?
+        .map_err(|e| format!("dns resolve failed: {e}"))?;
+    let addr = addrs.into_iter().next()
+        .ok_or_else(|| "dns resolve returned no addresses".to_string())?;
+    let bind: std::net::SocketAddr = if addr.is_ipv6() { "[::]:0".parse().unwrap() }
+        else { "0.0.0.0:0".parse().unwrap() };
+    let sock = tokio::net::UdpSocket::bind(bind).await
+        .map_err(|e| format!("udp bind failed: {e}"))?;
+    sock.connect(addr).await.map_err(|e| format!("udp connect failed: {e}"))?;
+    sock.send(&[0u8]).await.map_err(|e| format!("udp send failed: {e}"))?;
+    let mut buf = [0u8; 64];
+    match tokio::time::timeout(std::time::Duration::from_millis(800), sock.recv(&mut buf)).await {
+        Ok(Ok(_)) => Ok(()),                       // something answered
+        Ok(Err(e)) => Err(format!("udp refused: {e}")), // ICMP unreachable
+        Err(_) => Ok(()),                          // silence: open|filtered
+    }
+}
+
 /// GET /api/server/health-check (auth) — concurrent TCP-connect checks
 /// (3s timeout each) against every configured protocol host:port.
 /// Latency here is TCP connect time, not ICMP ping and not proof the
@@ -205,6 +231,22 @@ pub async fn health_check(State(state): State<AppState>) -> ApiResult<Json<Value
                     "latency_ms": null, "last_checked": checked_at,
                     "test_type": "tcp_connect", "error": "protocol disabled"});
             }
+            // UDP protocols (hysteria2/wireguard) cannot be TCP-probed:
+            // the old code reported them offline even when healthy.
+            // A connected-UDP probe only proves "not ICMP-refused":
+            // status stays "unknown", never a fake online/offline.
+            if matches!(proto, "hysteria2" | "wireguard") {
+                return match udp_probe(&host, ps.port, std::time::Duration::from_secs(3)).await {
+                    Ok(()) => json!({"protocol": proto, "host": host, "port": ps.port,
+                        "enabled": true, "online": null, "status": "unknown",
+                        "latency_ms": null, "last_checked": checked_at,
+                        "test_type": "udp_icmp", "error": "udp port not refused; handshake not verified"}),
+                    Err(e) => json!({"protocol": proto, "host": host, "port": ps.port,
+                        "enabled": true, "online": false, "status": "offline",
+                        "latency_ms": null, "last_checked": checked_at,
+                        "test_type": "udp_icmp", "error": e}),
+                };
+            }
             match tcp_probe(&host, ps.port, std::time::Duration::from_secs(3)).await {
                 Ok(ms) => json!({"protocol": proto, "host": host, "port": ps.port,
                     "enabled": true, "online": true, "status": "online",
@@ -221,6 +263,21 @@ pub async fn health_check(State(state): State<AppState>) -> ApiResult<Json<Value
     for t in tasks {
         items.push(t.await.unwrap_or_else(|_| json!({"status": "error",
             "online": false, "error": "probe task failed"})));
+    }
+    // Persist last result per protocol for /api/protocols/diagnostics.
+    for item in &items {
+        if let Some(proto) = item["protocol"].as_str() {
+            let _ = settings::set(&pool, &format!("diag_{proto}_status"),
+                item["status"].as_str().unwrap_or("unknown")).await;
+            let _ = settings::set(&pool, &format!("diag_{proto}_last_checked"),
+                &checked_at.to_string()).await;
+            let _ = settings::set(&pool, &format!("diag_{proto}_latency_ms"),
+                &item["latency_ms"].as_f64().map(|v| v.to_string()).unwrap_or_default()).await;
+            let _ = settings::set(&pool, &format!("diag_{proto}_error"),
+                item["error"].as_str().unwrap_or("")).await;
+            let _ = settings::set(&pool, &format!("diag_{proto}_test_type"),
+                item["test_type"].as_str().unwrap_or("")).await;
+        }
     }
     let geo = crate::geo::from_map(&map);
     Ok(Json(json!({"items": items, "checked_at": checked_at,

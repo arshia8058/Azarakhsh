@@ -5,6 +5,7 @@ pub mod auth;
 pub mod backup;
 pub mod dashboard;
 pub mod geo;
+pub mod inbounds;
 pub mod protocols;
 pub mod servers;
 pub mod settings;
@@ -96,6 +97,7 @@ pub async fn connect_db(path: &Path) -> Result<SqlitePool, sqlx::Error> {
     sqlx::migrate!("../migrations").run(&pool).await
         .map_err(|e| sqlx::Error::Configuration(e.to_string().into()))?;
     settings::ensure_defaults(&pool).await?;
+    inbounds::seed_defaults(&pool).await;
     Ok(pool)
 }
 

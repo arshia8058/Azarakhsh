@@ -5,7 +5,7 @@ import { btnGhost, btnPrimary, Card, ErrorBox, input, label, Spinner, useFetch, 
 
 const PORT_FIELDS = [
   ['panel_port', 'Panel'], ['vless_port', 'VLESS'], ['vmess_port', 'VMess'], ['trojan_port', 'Trojan'],
-  ['shadowsocks_port', 'Shadowsocks'], ['hysteria2_port', 'Hysteria2'], ['wireguard_port', 'WireGuard'], ['mtproto_port', 'MTProto'],
+  ['shadowsocks_port', 'Shadowsocks'], ['wireguard_port', 'WireGuard'], ['mtproto_port', 'MTProto'],
 ] as const;
 
 export default function Settings() {

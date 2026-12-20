@@ -8,14 +8,15 @@ use std::collections::HashMap;
 pub fn default_port(p: &str) -> i64 {
     match p {
         "vless" => 443, "vmess" => 8443, "trojan" => 8444, "shadowsocks" => 8388,
-        "hysteria2" => 8445, "wireguard" => 51820, "mtproto" => 8446, _ => 443,
+        "hysteria2" => 8445, "wireguard" => 51820, "mtproto" => 8446,
+        "openvpn" => 1194, _ => 443,
     }
 }
 pub fn default_transport(p: &str) -> &'static str {
     match p { "hysteria2" | "wireguard" => "udp", _ => "tcp" }
 }
 pub fn default_security(p: &str) -> &'static str {
-    match p { "vless" | "vmess" | "trojan" | "hysteria2" => "tls", _ => "none" }
+    match p { "vless" | "vmess" | "trojan" | "hysteria2" | "openvpn" => "tls", _ => "none" }
 }
 
 /// Per-protocol panel settings, persisted in the `settings` table:
@@ -35,6 +36,48 @@ pub struct ProtocolSettings {
     /// Defaults to true for hysteria2 (self-signed is the default core
     /// cert); set proto_hysteria2_insecure=0 when a real cert is used.
     pub insecure: bool,
+    /// Hysteria2 cert SHA256 fingerprint (64 hex chars, lowercase) for
+    /// client cert pinning (`pinnedCA256` in the link). Xray core
+    /// 26.2.6+ refuses insecure/self-signed nodes without a pin, so
+    /// insecure mode needs this set. Empty = not configured.
+    pub pinned_ca256: String,
+    /// WireGuard MTU (default 1280: safe on PPPoE/mobile paths; raise
+    /// toward 1420 only on clean Ethernet paths).
+    pub mtu: i64,
+    /// WireGuard PersistentKeepalive seconds (default 25, NAT-friendly).
+    pub keepalive: i64,
+    /// WireGuard client DNS (default 1.1.1.1).
+    pub dns: String,
+    /// Hysteria2 bandwidth caps Mbps; 0 = unset (BBR congestion,
+    /// lower latency than Brutal overshoot on unknown links).
+    pub up_mbps: i64,
+    pub down_mbps: i64,
+    /// Hysteria2 salamander obfs password (Iran/DPI optimization:
+    /// obfuscates QUIC so DPI cannot fingerprint/block it by SNI/ALPN).
+    /// Empty = obfs off. Must match the core inbound obfs password.
+    pub obfs_password: String,
+    /// WireGuard-over-WebSocket tunnel option (Iran optimization):
+    /// plain WG UDP is fingerprintable/blocked on some ISPs; when on,
+    /// WG packets ride a WSS tunnel (wstunnel/udp2raw style) to the
+    /// panel domain. Requires the matching server-side WS endpoint.
+    pub wg_ws: bool,
+    /// OpenVPN CA certificate PEM (public cert, embedded in .ovpn).
+    /// Empty = .ovpn download unavailable; diagnostics warns.
+    pub ca_cert: String,
+    /// OpenVPN data cipher (default AES-256-GCM).
+    pub cipher: String,
+    /// OpenVPN auth digest (default SHA256).
+    pub auth_digest: String,
+}
+
+/// Normalize a cert SHA256 fingerprint to 64 lowercase hex chars.
+/// Accepts openssl-style colon-separated uppercase; returns None for
+/// anything that is not exactly 32 bytes of hex.
+pub fn normalize_pinned_ca256(v: &str) -> Option<String> {
+    let hex: String = v.trim().chars().filter(|c| *c != ':' && !c.is_whitespace()).collect();
+    if hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(hex.to_ascii_lowercase())
+    } else { None }
 }
 
 pub fn protocol_settings(map: &HashMap<String, String>, p: &str) -> ProtocolSettings {
@@ -59,6 +102,26 @@ pub fn protocol_settings(map: &HashMap<String, String>, p: &str) -> ProtocolSett
             Some(_) => false,
             None => p == "hysteria2",
         },
+        mtu: map.get(&format!("proto_{p}_mtu")).and_then(|s| s.parse().ok())
+            .filter(|v| (576..=9000).contains(v)).unwrap_or(1280),
+        keepalive: map.get(&format!("proto_{p}_keepalive")).and_then(|s| s.parse().ok())
+            .filter(|v| (0..=300).contains(v)).unwrap_or(25),
+        dns: { let v = get(format!("proto_{p}_dns"));
+            if v.is_empty() { "1.1.1.1".to_string() } else { v } },
+        pinned_ca256: normalize_pinned_ca256(&get(format!("proto_{p}_pinned_ca256")))
+            .unwrap_or_default(),
+        up_mbps: map.get(&format!("proto_{p}_up_mbps")).and_then(|s| s.parse().ok())
+            .filter(|v| (0..=10000).contains(v)).unwrap_or(0),
+        down_mbps: map.get(&format!("proto_{p}_down_mbps")).and_then(|s| s.parse().ok())
+            .filter(|v| (0..=10000).contains(v)).unwrap_or(0),
+        obfs_password: get(format!("proto_{p}_obfs_password")),
+        wg_ws: matches!(map.get(&format!("proto_{p}_wg_ws")).map(|v| v.as_str()),
+            Some("1") | Some("true")),
+        ca_cert: get(format!("proto_{p}_ca_cert")),
+        cipher: { let v = get(format!("proto_{p}_cipher"));
+            if v.is_empty() { "AES-256-GCM".to_string() } else { v } },
+        auth_digest: { let v = get(format!("proto_{p}_auth_digest"));
+            if v.is_empty() { "SHA256".to_string() } else { v } },
     }
 }
 
@@ -72,7 +135,7 @@ pub fn protocol_json(map: &HashMap<String, String>, p: &str) -> serde_json::Valu
         "status": if s.enabled { "enabled" } else { "disabled" },
         "port": s.port,
         "service": service_for(p),
-        "engine": if p == "mtproto" { "mtproto" } else { "sing-box" },
+        "engine": match p { "mtproto" => "mtproto", "openvpn" => "openvpn", _ => "sing-box" },
         "settings": {
             "port": s.port,
             "transport": s.transport,
@@ -81,6 +144,17 @@ pub fn protocol_json(map: &HashMap<String, String>, p: &str) -> serde_json::Valu
             "host": s.host,
             "sni": s.sni,
             "insecure": s.insecure,
+            "pinned_ca256": s.pinned_ca256,
+            "mtu": s.mtu,
+            "keepalive": s.keepalive,
+            "dns": s.dns,
+            "up_mbps": s.up_mbps,
+            "down_mbps": s.down_mbps,
+            "obfs_password": s.obfs_password,
+            "wg_ws": s.wg_ws,
+            "ca_cert": s.ca_cert,
+            "cipher": s.cipher,
+            "auth_digest": s.auth_digest,
         },
     })
 }
@@ -104,6 +178,14 @@ pub async fn ensure_defaults(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         let secret = x25519_dalek::StaticSecret::from(crate::random_bytes(32).try_into().unwrap_or([0u8;32]));
         sqlx::query("INSERT OR IGNORE INTO settings(key,value) VALUES('wg_server_private',?)")
             .bind(B64.encode(secret.to_bytes())).execute(pool).await?;
+    }
+    // Backfill OpenVPN credentials for users created before OpenVPN
+    // support existed (new users get one from generate_credentials).
+    let user_ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM users")
+        .fetch_all(pool).await.unwrap_or_default();
+    for uid in user_ids {
+        sqlx::query("INSERT OR IGNORE INTO user_protocols(user_id,protocol,credential,extra_json,enabled) VALUES(?,'openvpn',?,'{\"auth\":\"username-password\"}',1)")
+            .bind(uid).bind(crate::random_hex(16)).execute(pool).await?;
     }
     Ok(())
 }
@@ -197,6 +279,7 @@ pub struct UpdateSettings {
     pub hysteria2_port: Option<i64>,
     pub wireguard_port: Option<i64>,
     pub mtproto_port: Option<i64>,
+    pub openvpn_port: Option<i64>,
     /// omit = keep, "" = clear, non-empty = set
     pub telegram_token: Option<String>,
     pub telegram_bot_token: Option<String>,
@@ -245,13 +328,15 @@ pub async fn update_settings(
         ("vless", body.vless_port), ("vmess", body.vmess_port),
         ("trojan", body.trojan_port), ("shadowsocks", body.shadowsocks_port),
         ("hysteria2", body.hysteria2_port), ("wireguard", body.wireguard_port),
-        ("mtproto", body.mtproto_port),
+        ("mtproto", body.mtproto_port), ("openvpn", body.openvpn_port),
     ] {
         if let Some(port) = port { port_updates.push((proto, port)); }
     }
     for (proto, port) in port_updates {
         if !(1..=65535).contains(&port) { return Err(ApiError::bad("port out of range")); }
         set(&pool, &format!("port_{proto}"), &port.to_string()).await?;
+        let _ = sqlx::query("UPDATE inbounds SET port=?,updated_at=? WHERE id=(SELECT MIN(id) FROM inbounds WHERE protocol=?)")
+            .bind(port).bind(crate::now()).bind(proto).execute(&pool).await;
     }
     if let Some(t) = body.telegram_bot_token.as_ref().or(body.telegram_token.as_ref()) {
         // Ignore masked echo-backs from the UI
@@ -292,6 +377,23 @@ pub async fn update_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pinned_ca256_normalization() {
+        let pin = "ab".repeat(32);
+        assert_eq!(normalize_pinned_ca256(&pin).as_deref(), Some(pin.as_str()));
+        // openssl fingerprint form: uppercase, colon-separated.
+        let colon = (0..32).map(|_| "AB").collect::<Vec<_>>().join(":");
+        assert_eq!(normalize_pinned_ca256(&colon).as_deref(), Some(pin.as_str()));
+        assert_eq!(normalize_pinned_ca256(""), None);
+        assert_eq!(normalize_pinned_ca256(&"a".repeat(63)), None);
+        assert_eq!(normalize_pinned_ca256(&"g".repeat(64)), None);
+        // Stored invalid value reads back as unset, valid as lowercase.
+        let mut map = HashMap::new();
+        map.insert("proto_hysteria2_pinned_ca256".to_string(), "junk".to_string());
+        assert_eq!(protocol_settings(&map, "hysteria2").pinned_ca256, "");
+        map.insert("proto_hysteria2_pinned_ca256".to_string(), "AB".repeat(32));
+        assert_eq!(protocol_settings(&map, "hysteria2").pinned_ca256, pin);
+    }
     #[test]
     fn masking() {
         assert_eq!(mask(""), "");

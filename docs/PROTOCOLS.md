@@ -31,6 +31,7 @@ may be read as "this protocol works end to end".
 | Hysteria2 | config generation | validated (unit/structural) | **pending** owner-approved server | No |
 | WireGuard | config generation | validated (unit/structural) | **pending** owner-approved server | No |
 | MTProto | config generation | validated (unit/structural) | **pending** owner-approved server | No |
+| OpenVPN (TCP) | .ovpn profile generation | validated (unit/structural) | **pending** owner-approved server | No |
 
 ## What "validated" means here
 
@@ -67,6 +68,14 @@ Root causes found on the Altare test deployment and fixed in code:
   for self-signed mode, set 0 with a real cert). An IP host never becomes
   the SNI. On Altare set host=195.63.225.54, port=25167,
   sni=vireon-panel.go.altare.global, insecure=true.
+- **Hysteria2 blocked by Xray 26.2.6+ clients**: insecure/self-signed
+  nodes are refused ("unencrypted connection") unless the link pins the
+  cert. Fix: `pinned_ca256` protocol setting
+  (`proto_hysteria2_pinned_ca256`, cert SHA256 fingerprint, 64 hex;
+  openssl colon/uppercase form accepted and normalized) emitted as
+  `pinnedCA256=<hex>` alongside `insecure=1`. Diagnostics warns while
+  insecure is on without a pin. Get the fingerprint on the core host:
+  `openssl x509 -in cert.pem -noout -fingerprint -sha256`.
 - **WireGuard subnet mismatch**: peer addresses are 10.66.0.x (first 250
   users, 10.66.0.0/16 overall) and the server endpoint is 10.66.0.1/16;
   stale 10.66.66.2 fallbacks were removed. A core configured with a
@@ -92,3 +101,79 @@ Real E2E status after this fix is still **pending redeploy + client test
 on Altare**: VLESS/VMess/Trojan WS were client-verified working before
 this fix; Hysteria2/WireGuard/MTProto must be re-tested with the new
 links. Traffic accounting from the core is still not wired.
+
+## Iran optimization (2026-12-20)
+
+Plain UDP (WireGuard handshake, QUIC/Hysteria2) is fingerprinted and
+throttled/blocked by some Iranian ISPs even when the server side is
+healthy (HY2 server-side E2E 179-197ms while the phone client got -1).
+
+- **Hysteria2 salamander obfs**: set `obfs_password` in the Hysteria2
+  protocol settings (`proto_hysteria2_obfs_password`). The client link
+  then carries `obfs=salamander&obfs-password=<pw>` and the generated
+  sing-box inbound carries `"obfs":{"type":"salamander","password":...}`.
+  Both sides must match exactly or packets are silently dropped; rotate
+  the subscription after changing it. Diagnostics warns while obfs is
+  off. Keep `pinnedCA256` set for Xray 26.2.6+ clients.
+- **WireGuard over WebSocket**: enable `wg_ws` in the WireGuard
+  protocol settings (`proto_wireguard_wg_ws=1`, path from the protocol
+  `path` setting, default `/wg-ws`). Plain WG UDP then rides a WSS
+  tunnel: run a wstunnel-compatible server endpoint on the panel domain
+  forwarding to the WG UDP port, and on the client
+  `wstunnel client -L udp://127.0.0.1:<port>:<host>:<port> wss://<domain>/wg-ws`
+  with the .conf `Endpoint = 127.0.0.1:<port>` (the downloaded .conf
+  includes this guidance as comments when wg_ws is on). Without the
+  server-side WS endpoint this option alone does not connect.
+- WS/TLS protocols (VLESS/VMess/Trojan on 443) remain the most reliable
+  on Iranian networks; UDP protocols are best-effort per ISP.
+
+## OpenVPN (TCP) (2026-12-20)
+
+Panel support added: OpenVPN is the 8th protocol, TCP transport only
+(UDP is blocked/throttled on the target networks; TCP can share the
+allocated TCP port path like the other TCP protocols).
+
+- **Credential**: per-user password generated at user creation
+  (backfilled for existing users on startup); username is the panel
+  username, auth is `auth-user-pass`.
+- **Settings** (Protocols page / `PUT /api/protocols/openvpn`):
+  host, port (default 1194), transport `tcp`, `ca_cert` (CA PEM,
+  embedded in the profile), `cipher` (default `AES-256-GCM`),
+  `auth_digest` (default `SHA256`).
+- **Delivery**: file-based, no share link. The subscription page shows
+  a «دانلود فایل OpenVPN» card and `GET /sub/:token/openvpn.ovpn`
+  returns the profile (`proto tcp-client`, `remote-cert-tls server`,
+  embedded `<ca>` + inline `<auth-user-pass>`) — only for the token's
+  own active user, and only once a CA is configured (no broken
+  download without one; diagnostics warns while `ca_cert` is empty).
+  The base64 subscription stays link-only (7 lines) so proxy clients
+  are not broken by a non-link entry.
+- **Server side**: generated server config shape is available at
+  `GET /api/protocols/openvpn/server-config` (type `openvpn`,
+  `proto tcp-server`, users with panel passwords, CA/cert/key paths
+  under `/etc/vireon/`). The installer does **not** install an OpenVPN
+  core; the operator must run one with the same CA/cipher/auth and a
+  user-pass verifier matching panel credentials, service name
+  `vireon-openvpn`.
+- **Honest status**: config generation + structural validation only.
+  Real E2E (core accepts config, client connects over TCP, traffic +
+  expiry/volume enforcement) is **pending** an owner-approved server
+  test, same as the other protocols.
+
+## Inbounds (professional panels) / Hysteria2 removed
+
+Hysteria2 was removed by owner request: it is no longer listed,
+generated for new users, diagnosed, or included in subscriptions
+(legacy code remains disabled). WireGuard stays (move it to the new
+allocated port in protocol settings).
+
+**Inbounds** page/API (`/api/inbounds` CRUD): multiple inbounds for
+VLESS/VMess/Trojan/Shadowsocks with transports
+`tcp/ws/grpc/httpupgrade/xhttp`, security `none/tls/reality`,
+port/path/host/SNI, enable/disable. Shadowsocks is enabled by
+default (tcp/none). Enabled inbounds drive subscription links.
+Core config: `GET /api/inbounds/config?engine=singbox` (xhttp
+rejected — sing-box has no xhttp) or `?engine=xray` (all transports
++ reality). Reality needs `extra.reality_public_key` for links and
+`extra.reality_private_key`+`reality_short_id` for the core; the
+private key is masked in list/create/update responses.
