@@ -121,7 +121,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 ```bash
 git clone https://github.com/arshia8058/Vireon.git
 cd Vireon
-git checkout dev
+git checkout clean
 
 # بک‌اند
 cd backend && cargo build --release && cd ..
@@ -668,7 +668,7 @@ a real backend — no fake stats.
 
 ```bash
 git clone https://github.com/arshia8058/Vireon.git
-cd Vireon && git checkout dev
+cd Vireon && git checkout clean
 cd backend && cargo build --release && cd ..
 cd frontend && npm install && npm run build && cd ..
 sudo bash installer/install.sh
