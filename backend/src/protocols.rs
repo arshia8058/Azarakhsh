@@ -101,13 +101,22 @@ pub fn client_link(protocol: &str, credential: &str, extra: &Value, ctx: &LinkCt
                 else if h.parse::<std::net::IpAddr>().is_err() { h } else { "" };
             let sni_q = if sni.is_empty() { String::new() }
                 else { format!("sni={}&", urlencode(sni)) };
-            format!("hysteria2://{}@{h}:{p}/?{sni_q}insecure={}#{name}",
+            // sing-box inbound sets tls.alpn=["h3"] and no obfs
+            // (no salamander), so the link must advertise alpn=h3 and
+            // must NOT carry an obfs/obfs-password param — an obfs
+            // mismatch makes the server silently drop the handshake.
+            format!("hysteria2://{}@{h}:{p}/?{sni_q}insecure={}&alpn=h3#{name}",
                 urlencode(credential), if ctx.insecure { 1 } else { 0 })
         }
         "wireguard" => {
             let address = extra.get("address").and_then(|v| v.as_str()).unwrap_or("10.66.0.2/32");
-            format!("wireguard://{}@{h}:{p}?publickey={}&address={}&mtu=1280#{name}",
-                urlencode(credential), urlencode(ctx.wg_server_public), urlencode(address))
+            // allowedips is mandatory for several clients (v2rayNG /
+            // Hiddify / Amnezia-style parsers): without it they import
+            // the peer with no routes (or as AmneziaWG obfs) and the
+            // handshake never completes even though packets arrive.
+            format!("wireguard://{}@{h}:{p}?publickey={}&address={}&allowedips={}&mtu=1280#{name}",
+                urlencode(credential), urlencode(ctx.wg_server_public), urlencode(address),
+                urlencode("0.0.0.0/0,::/0"))
         }
         "mtproto" => format!("tg://proxy?server={h}&port={p}&secret={credential}"),
         _ => return Err(format!("unknown protocol {protocol}")),
@@ -191,6 +200,16 @@ pub fn validate_link(protocol: &str, link: &str) -> Result<(), String> {
             if !rest.contains("server=") || !rest.contains("port=") || !rest.contains("secret=") {
                 return Err("mtproto link missing params".into());
             }
+        }
+        "wireguard" => {
+            for k in ["publickey=", "address=", "allowedips="] {
+                if !rest.contains(k) { return Err(format!("wireguard link missing {k}")); }
+            }
+            if !rest.contains('@') { return Err("missing host".into()); }
+        }
+        "hysteria2" => {
+            if rest.contains("obfs") { return Err("hysteria2 obfs not configured on server".into()); }
+            if !rest.contains('@') { return Err("missing host".into()); }
         }
         "vless" => {
             let cred = rest.split('@').next().unwrap_or("");
@@ -484,6 +503,8 @@ mod tests {
         assert!(link.contains("insecure=1"), "{link}");
         assert!(link.contains("sni=vireon-panel.go.altare.global"), "{link}");
         assert!(!link.contains("sni=195.63.225.54"), "{link}");
+        assert!(link.contains("alpn=h3"), "{link}");
+        assert!(!link.contains("obfs"), "{link}");
         validate_link("hysteria2", &link).unwrap();
         // IP host without SNI setting: no bogus IP SNI is emitted.
         let ctx = LinkCtx { sni: "", ..ctx };
@@ -508,6 +529,25 @@ mod tests {
             "c2VydmVycHJpdmF0ZQ==").unwrap();
         assert_eq!(cfg["address"][0], "10.66.0.1/16");
         assert_eq!(cfg["peers"][0]["allowed_ips"][0], "10.66.0.2/32");
+        // Client link must carry allowedips or several clients import
+        // a routeless/AmneziaWG peer and the handshake never completes.
+        let ctx = LinkCtx { host: "195.63.225.54", port: 25167,
+            name: "🇨🇿 Czechia | WireGuard",
+            wg_server_public: "c2VydmVycHVia2V5AAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            transport: "", security: "", path: "", sni: "", insecure: false };
+        let link = client_link("wireguard", "cHJpdmF0ZWtleQ==", extra, &ctx).unwrap();
+        assert!(link.contains("allowedips=0.0.0.0%2F0%2C%3A%3A%2F0"), "{link}");
+        assert!(link.contains("address=10.66.0.3%2F32"), "{link}");
+        assert!(link.contains("mtu=1280"), "{link}");
+        validate_link("wireguard", &link).unwrap();
+        // Standard .conf form (the form that worked before).
+        let conf = wireguard_client_config("cHJpdmF0ZWtleQ==", extra, &ctx);
+        for needle in ["[Interface]", "PrivateKey = cHJpdmF0ZWtleQ==",
+                       "Address = 10.66.0.3/32", "DNS = 1.1.1.1", "MTU = 1280",
+                       "[Peer]", "Endpoint = 195.63.225.54:25167",
+                       "AllowedIPs = 0.0.0.0/0, ::/0", "PersistentKeepalive = 25"] {
+            assert!(conf.contains(needle), "wg conf missing {needle}: {conf}");
+        }
     }
     #[test]
     fn config_names_url_encoded_safely() {

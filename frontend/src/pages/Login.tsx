@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { api, unwrap, pick } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 import { btnPrimary, errMsg, input, label } from '../lib/ui';
+import Logo from '../lib/Logo';
 
 export default function Login({ setupNeeded, onDone }: { setupNeeded: boolean; onDone: (admin: any) => void }) {
   const { t, lang, setLang } = useI18n();
@@ -24,7 +25,7 @@ export default function Login({ setupNeeded, onDone }: { setupNeeded: boolean; o
     <form onSubmit={submit} className="w-full max-w-sm bg-panel border border-line rounded-3xl p-6 sm:p-8 shadow-glow animate-fadeUp">
       <div className="flex items-start justify-between">
         <div>
-          <div className="w-11 h-11 rounded-2xl bg-neon text-black grid place-items-center font-black text-xl mb-3">V</div>
+          <div className="mb-3"><Logo size={52} /></div>
           <h1 className="text-2xl font-black">{t('app')}</h1>
           <p className="text-muted text-sm mt-1">{setupNeeded ? t('setupHint') : t('panel')}</p>
         </div>

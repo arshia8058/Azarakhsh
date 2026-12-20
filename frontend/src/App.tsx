@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { api, unwrap, pick, setOnUnauthorized, ApiError } from './lib/api';
 import { useI18n, Key } from './lib/i18n';
 import { Spinner } from './lib/ui';
+import Logo from './lib/Logo';
 import Login from './pages/Login';
 import Dashboard from './pages/Dashboard';
 import Users from './pages/Users';
@@ -81,7 +82,7 @@ export default function App() {
   const title = NAV.find(n => n.route === activeNav)?.key ?? 'dashboard';
   const sidebar = <div className="flex flex-col h-full">
     <div className="flex items-center gap-3 px-5 py-5">
-      <div className="w-10 h-10 rounded-2xl bg-neon text-black grid place-items-center font-black text-lg shadow-glow shrink-0">V</div>
+      <Logo size={42} />
       <div className="min-w-0">
         <p className="font-black leading-tight">{t('app')}</p>
         <p className="text-[11px] text-muted truncate">{t('panel')}</p>

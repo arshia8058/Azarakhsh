@@ -855,9 +855,36 @@ async fn subscription_page_negotiation_and_geo_naming() {
     assert!(decoded.contains("vless://"), "{decoded}");
     // Unknown geo until detected: 🌐 Unknown | VLESS, percent-encoded.
     assert!(decoded.contains("%F0%9F%8C%90%20Unknown%20%7C%20VLESS"), "{decoded}");
-    // HY2 default: insecure=1, and no sni=<IP>/insecure=0 regression.
+    // HY2 default: insecure=1, alpn=h3 (matches sing-box inbound),
+    // no obfs param (server has none), no sni=<IP> regression.
     let hy2 = decoded.lines().find(|l| l.starts_with("hysteria2://")).unwrap();
     assert!(hy2.contains("insecure=1"), "{hy2}");
+    assert!(hy2.contains("alpn=h3"), "{hy2}");
+    assert!(!hy2.contains("obfs"), "{hy2}");
+    // WG link must carry allowedips or clients import a routeless peer.
+    let wg = decoded.lines().find(|l| l.starts_with("wireguard://")).unwrap();
+    assert!(wg.contains("allowedips=0.0.0.0%2F0%2C%3A%3A%2F0"), "{wg}");
+    assert!(wg.contains("publickey=") && wg.contains("address="), "{wg}");
+    assert!(wg.contains("mtu=1280"), "{wg}");
+
+    // Standard WireGuard .conf download from the sub page/token.
+    let r = call_accept(&t.app, &format!("/sub/{token}"), "text/html").await;
+    assert!(r.text.contains(&format!("/sub/{token}/wireguard.conf")), "wg download link");
+    assert!(r.text.contains("دانلود فایل WireGuard"), "wg download label");
+    let r = call(&t.app, "GET", &format!("/sub/{token}/wireguard.conf"), None, None, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.headers.get("content-disposition").unwrap().to_str().unwrap()
+        .contains("vireon-sara.conf"));
+    for needle in ["[Interface]", "PrivateKey = ", "Address = 10.66.0.",
+                   "DNS = 1.1.1.1", "MTU = 1280", "[Peer]", "PublicKey = ",
+                   "Endpoint = ", "AllowedIPs = 0.0.0.0/0, ::/0",
+                   "PersistentKeepalive = 25"] {
+        assert!(r.text.contains(needle), "wg conf missing {needle}: {}", r.text);
+    }
+    // Bad token gets nothing.
+    let r = call(&t.app, "GET", "/sub/00000000000000000000000000000000/wireguard.conf",
+        None, None, None).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
 
     // ?format overrides negotiation both ways.
     let r = call_accept(&t.app, &format!("/sub/{token}?format=raw"), "text/html").await;

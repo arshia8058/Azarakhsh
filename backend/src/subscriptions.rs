@@ -230,7 +230,7 @@ fn qr_svg(link: &str) -> String {
 /// admin information; configs shown are exactly this user's own links
 /// (same generation as the base64 form), each copyable one by one with
 /// its own QR code, like Arshia-Panel.
-pub fn render_sub_page(user: &Value, links: &[(String, String)], geo: &geo::GeoInfo) -> String {
+pub fn render_sub_page(user: &Value, links: &[(String, String)], geo: &geo::GeoInfo, token: &str) -> String {
     let username = html_escape(user["username"].as_str().unwrap_or(""));
     let status = user["status"].as_str().unwrap_or("active");
     let (status_fa, status_cls) = match status {
@@ -264,11 +264,19 @@ pub fn render_sub_page(user: &Value, links: &[(String, String)], geo: &geo::GeoI
                 format!(r#"<button type="button" class="ghost" onclick="toggleQr({i})">QR</button>
 <div class="qr" id="qr-{i}" hidden>{qr}</div>"#)
             };
+            // WireGuard also gets a standard .conf download: several
+            // clients mishandle wireguard:// links (routeless /
+            // AmneziaWG-obfs import) while the plain .conf works.
+            let wg_block = if proto == "wireguard" && !token.is_empty() {
+                format!(r#"<a class="ghost dl" href="/sub/{token}/wireguard.conf" download>دانلود فایل WireGuard</a>"#,
+                    token = html_escape(token))
+            } else { String::new() };
             format!(r#"<div class="cfg">
 <div class="cfg-head"><span class="cfg-name">{name}</span><span class="muted" dir="ltr">{proto}</span></div>
 <textarea class="cfg-link" dir="ltr" readonly rows="2" id="cfg-{i}">{link}</textarea>
 <div class="cfg-actions">
 <button type="button" class="copy" data-copy-target="cfg-{i}" onclick="copyCfg(this)">کپی کانفیگ</button>
+{wg_block}
 {qr_block}
 </div></div>"#,
                 name = html_escape(&geo::config_name(geo, proto)),
@@ -286,9 +294,10 @@ pub fn render_sub_page(user: &Value, links: &[(String, String)], geo: &geo::GeoI
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex,nofollow">
 <title>Vireon — اشتراک {username}</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 64 64%27%3E%3Crect width=%2764%27 height=%2764%27 rx=%2716%27 fill=%27%23050807%27/%3E%3Cpath d=%27M22 22l10 19 10-19%27 fill=%27none%27 stroke=%27%2300e676%27 stroke-width=%275%27 stroke-linecap=%27round%27/%3E%3C/svg%3E">
 <style>
 *{{box-sizing:border-box}}body{{margin:0;background:#050807;color:#e8f5ee;
-font-family:system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif;padding:20px 14px}}
+font-family:"Vazirmatn Variable",Vazirmatn,Tahoma,system-ui,-apple-system,"Segoe UI",sans-serif;padding:20px 14px}}
 .wrap{{max-width:560px;margin:0 auto}}
 .card{{background:#0b100e;border:1px solid #1c2b22;border-radius:20px;padding:22px;margin-bottom:14px}}
 h1{{font-size:22px;margin:0 0 4px}}.muted{{color:#8aa598;font-size:13px}}
@@ -312,11 +321,16 @@ padding:10px;font-size:12px;resize:none;word-break:break-all;font-family:ui-mono
 .cfg-actions .copy{{flex:1;padding:12px;font-size:15px}}
 .cfg-actions .ghost{{width:auto;padding:12px 18px;background:#16211a;color:#00ff8c;
 border:1px solid #1c2b22;font-size:15px}}
+.cfg-actions a.dl{{display:inline-flex;align-items:center;text-decoration:none;
+border-radius:14px;font-weight:800}}
 .qr{{margin-top:12px;background:#fff;border-radius:12px;padding:10px;text-align:center}}
 .qr svg{{max-width:200px;height:auto}}
 .actions{{display:grid;gap:10px}}
 .actions .ghost{{background:#16211a;color:#00ff8c;border:1px solid #1c2b22}}
 </style></head><body><div class="wrap">
+<div style="display:flex;align-items:center;gap:12px;margin-bottom:16px">
+<svg width="48" height="48" viewBox="0 0 64 64" role="img" aria-label="Vireon"><defs><linearGradient id="vg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="rgb(0,230,118)"/><stop offset="1" stop-color="rgb(0,191,165)"/></linearGradient></defs><rect width="64" height="64" rx="16" fill="rgb(5,8,7)"/><path d="M32 7l17 6v15c0 12-7.5 21.5-17 29C22.5 49.5 15 40 15 28V13z" fill="none" stroke="url(#vg)" stroke-width="3.5" stroke-linejoin="round"/><path d="M22 22l10 19 10-19" fill="none" stroke="url(#vg)" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/><circle cx="32" cy="17" r="2.6" fill="rgb(0,230,118)"/></svg>
+<div><div style="font-weight:900;font-size:20px" dir="ltr">Vireon</div><div class="muted">پنل مدیریت اشتراک</div></div></div>
 <div class="card">
 <h1 dir="ltr">{username}</h1>
 <p class="muted">اشتراک Vireon</p>
@@ -388,7 +402,7 @@ pub async fn public_sub(
         } else { vec![] };
         let map = settings::get_all(&pool).await;
         let geo = geo::from_map(&map);
-        let mut resp = render_sub_page(&user, &links, &geo).into_response();
+        let mut resp = render_sub_page(&user, &links, &geo, &token).into_response();
         resp.headers_mut().insert(header::CONTENT_TYPE,
             "text/html; charset=utf-8".parse().unwrap());
         resp.headers_mut().insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
@@ -408,6 +422,52 @@ pub async fn public_sub(
     resp.headers_mut().insert("subscription-userinfo", userinfo_header(&user).parse().unwrap());
     resp.headers_mut().insert("profile-title",
         B64.encode(format!("Vireon-{}", user["username"].as_str().unwrap_or(""))).parse().unwrap());
+    Ok(resp)
+}
+
+
+/// GET /sub/:token/wireguard.conf — standard WireGuard client file for
+/// this user. Same token auth as the subscription page; only this
+/// user's own credential, only while the account is active.
+pub async fn public_wireguard_conf(
+    State(state): State<AppState>, Path(token): Path<String>,
+) -> Result<Response, ApiError> {
+    let pool = state.pool().await;
+    let user = user_by_token(&pool, &token).await?;
+    if user["status"].as_str() != Some("active") {
+        return Err(ApiError::not_found("subscription not found"));
+    }
+    let map = settings::get_all(&pool).await;
+    let ps = settings::protocol_settings(&map, "wireguard");
+    if !ps.enabled {
+        return Err(ApiError::not_found("wireguard not enabled"));
+    }
+    let row = sqlx::query(
+        "SELECT credential,extra_json FROM user_protocols \
+         WHERE user_id=? AND protocol='wireguard' AND enabled=1")
+        .bind(user["id"].as_i64().unwrap_or(0))
+        .fetch_optional(&pool).await?
+        .ok_or_else(|| ApiError::not_found("wireguard not enabled"))?;
+    let host = if ps.host.is_empty() {
+        map.get("host").cloned().unwrap_or_else(|| "example.com".into())
+    } else { ps.host.clone() };
+    let wg_pub = wg_server_public(&pool).await;
+    let extra: Value = serde_json::from_str(&row.get::<String, _>("extra_json"))
+        .unwrap_or(json!({}));
+    let ctx = protocols::LinkCtx { host: &host, port: ps.port, name: "",
+        wg_server_public: &wg_pub, transport: "", security: "", path: "",
+        sni: "", insecure: false };
+    let conf = protocols::wireguard_client_config(
+        &row.get::<String, _>("credential"), &extra, &ctx);
+    let safe_name: String = user["username"].as_str().unwrap_or("user").chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    let mut resp = conf.into_response();
+    resp.headers_mut().insert(header::CONTENT_TYPE,
+        "text/plain; charset=utf-8".parse().unwrap());
+    resp.headers_mut().insert(header::CONTENT_DISPOSITION,
+        format!("attachment; filename=\"vireon-{safe_name}.conf\"").parse().unwrap());
+    resp.headers_mut().insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
     Ok(resp)
 }
 

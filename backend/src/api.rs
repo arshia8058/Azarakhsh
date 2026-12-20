@@ -66,6 +66,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/auth/setup", post(auth::setup))
         .route("/api/auth/login", post(auth::login))
         .route("/sub/{token}", get(subscriptions::public_sub))
+        .route("/sub/{token}/wireguard.conf", get(subscriptions::public_wireguard_conf))
         .route("/api/sub/{token}/info", get(subscriptions::public_info))
         .merge(protected)
         .with_state(state);
