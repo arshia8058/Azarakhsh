@@ -163,6 +163,71 @@ pub async fn health(State(state): State<crate::AppState>) -> ApiResult<Json<Valu
     })))
 }
 
+/// One real TCP-connect probe with a hard timeout. Independent per
+/// protocol: a failure (DNS, refused, timeout) is reported with its
+/// reason and never marks other protocols offline. No ICMP is used, so
+/// ICMP filtering cannot produce a false "offline".
+pub async fn tcp_probe(host: &str, port: i64, timeout: std::time::Duration)
+    -> Result<f64, String>
+{
+    if !(1..=65535).contains(&port) { return Err("invalid port".into()); }
+    let start = std::time::Instant::now();
+    let addrs = tokio::time::timeout(timeout, tokio::net::lookup_host((host, port as u16)))
+        .await.map_err(|_| "dns resolve timeout".to_string())?
+        .map_err(|e| format!("dns resolve failed: {e}"))?;
+    let addr = addrs.into_iter().next()
+        .ok_or_else(|| "dns resolve returned no addresses".to_string())?;
+    let remaining = timeout.checked_sub(start.elapsed())
+        .ok_or_else(|| "timeout".to_string())?;
+    tokio::time::timeout(remaining, tokio::net::TcpStream::connect(addr))
+        .await.map_err(|_| "connect timeout".to_string())?
+        .map_err(|e| format!("connect failed: {e}"))?;
+    Ok((start.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0)
+}
+
+/// GET /api/server/health-check (auth) — concurrent TCP-connect checks
+/// (3s timeout each) against every configured protocol host:port.
+/// Latency here is TCP connect time, not ICMP ping and not proof the
+/// protocol handshake works; `test_type` says exactly what was measured.
+pub async fn health_check(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    let pool = state.pool().await;
+    let map = settings::get_all(&pool).await;
+    let global_host = map.get("host").cloned().unwrap_or_else(|| "example.com".into());
+    let checked_at = crate::now();
+    let mut tasks = Vec::new();
+    for proto in PROTOCOLS {
+        let ps = settings::protocol_settings(&map, proto);
+        let host = if ps.host.is_empty() { global_host.clone() } else { ps.host.clone() };
+        tasks.push(tokio::spawn(async move {
+            if !ps.enabled {
+                return json!({"protocol": proto, "host": host, "port": ps.port,
+                    "enabled": false, "online": false, "status": "disabled",
+                    "latency_ms": null, "last_checked": checked_at,
+                    "test_type": "tcp_connect", "error": "protocol disabled"});
+            }
+            match tcp_probe(&host, ps.port, std::time::Duration::from_secs(3)).await {
+                Ok(ms) => json!({"protocol": proto, "host": host, "port": ps.port,
+                    "enabled": true, "online": true, "status": "online",
+                    "latency_ms": ms, "last_checked": checked_at,
+                    "test_type": "tcp_connect", "error": null}),
+                Err(e) => json!({"protocol": proto, "host": host, "port": ps.port,
+                    "enabled": true, "online": false, "status": "offline",
+                    "latency_ms": null, "last_checked": checked_at,
+                    "test_type": "tcp_connect", "error": e}),
+            }
+        }));
+    }
+    let mut items = Vec::new();
+    for t in tasks {
+        items.push(t.await.unwrap_or_else(|_| json!({"status": "error",
+            "online": false, "error": "probe task failed"})));
+    }
+    let geo = crate::geo::from_map(&map);
+    Ok(Json(json!({"items": items, "checked_at": checked_at,
+                   "test_type": "tcp_connect", "timeout_seconds": 3,
+                   "geo": geo.to_json()})))
+}
+
 #[derive(Deserialize)]
 pub struct LogsQ { pub lines: Option<usize> }
 

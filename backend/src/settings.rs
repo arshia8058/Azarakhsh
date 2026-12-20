@@ -29,6 +29,12 @@ pub struct ProtocolSettings {
     pub path: String,
     /// Per-protocol host override; empty = use the global `host` setting.
     pub host: String,
+    /// TLS SNI override (mainly Hysteria2: cert CN may differ from host IP).
+    pub sni: String,
+    /// Skip TLS verification in client link (Hysteria2 self-signed cert).
+    /// Defaults to true for hysteria2 (self-signed is the default core
+    /// cert); set proto_hysteria2_insecure=0 when a real cert is used.
+    pub insecure: bool,
 }
 
 pub fn protocol_settings(map: &HashMap<String, String>, p: &str) -> ProtocolSettings {
@@ -47,6 +53,12 @@ pub fn protocol_settings(map: &HashMap<String, String>, p: &str) -> ProtocolSett
         },
         path: get(format!("proto_{p}_path")),
         host: get(format!("proto_{p}_host")),
+        sni: get(format!("proto_{p}_sni")),
+        insecure: match map.get(&format!("proto_{p}_insecure")).map(|v| v.as_str()) {
+            Some("1") | Some("true") => true,
+            Some(_) => false,
+            None => p == "hysteria2",
+        },
     }
 }
 
@@ -67,6 +79,8 @@ pub fn protocol_json(map: &HashMap<String, String>, p: &str) -> serde_json::Valu
             "security": s.security,
             "path": s.path,
             "host": s.host,
+            "sni": s.sni,
+            "insecure": s.insecure,
         },
     })
 }
@@ -153,6 +167,13 @@ pub fn public_view(map: &HashMap<String, String>, fallback_panel_port: u16) -> s
         "telegram_chat_id": map.get("telegram_chat_id").cloned().unwrap_or_default(),
     });
     for (k, v) in flat { view[k] = v; }
+    let geo = crate::geo::from_map(map);
+    view["geo"] = geo.to_json();
+    view["geo_country_code"] = serde_json::json!(geo.country_code);
+    view["geo_country_name"] = serde_json::json!(geo.display_country());
+    view["geo_city"] = serde_json::json!(geo.city);
+    view["geo_flag"] = serde_json::json!(geo.flag());
+    view["geo_manual"] = serde_json::json!(geo.manual);
     view
 }
 
@@ -180,6 +201,13 @@ pub struct UpdateSettings {
     pub telegram_token: Option<String>,
     pub telegram_bot_token: Option<String>,
     pub telegram_chat_id: Option<String>,
+    /// Manual GeoIP override (admin-corrected country). Setting a valid
+    /// code+name marks geo_manual=1; geo_manual=false clears the override
+    /// so detection can run again.
+    pub geo_country_code: Option<String>,
+    pub geo_country_name: Option<String>,
+    pub geo_city: Option<String>,
+    pub geo_manual: Option<bool>,
 }
 
 pub async fn update_settings(
@@ -230,6 +258,33 @@ pub async fn update_settings(
         if !t.starts_with('•') { set(&pool, "telegram_token", t.trim()).await?; }
     }
     if let Some(c) = &body.telegram_chat_id { set(&pool, "telegram_chat_id", c.trim()).await?; }
+    if body.geo_country_code.is_some() || body.geo_country_name.is_some()
+        || body.geo_city.is_some() || body.geo_manual.is_some() {
+        let code = body.geo_country_code.as_deref().unwrap_or("").trim().to_ascii_uppercase();
+        let name = body.geo_country_name.as_deref().unwrap_or("").trim().to_string();
+        let city = body.geo_city.as_deref().unwrap_or("").trim().to_string();
+        if body.geo_manual == Some(false) && code.is_empty() && name.is_empty() {
+            // Clear override + cached value: back to Unknown until detected.
+            for k in ["geo_country_code", "geo_country_name", "geo_city", "geo_source", "geo_ip"] {
+                set(&pool, k, "").await?;
+            }
+            set(&pool, "geo_manual", "0").await?;
+            set(&pool, "geo_checked_at", "0").await?;
+        } else {
+            if code.len() != 2 || !code.chars().all(|c| c.is_ascii_alphabetic()) {
+                return Err(ApiError::bad("geo_country_code must be a 2-letter ISO code"));
+            }
+            if name.is_empty() || name.len() > 64 || city.len() > 64 {
+                return Err(ApiError::bad("geo_country_name is required (max 64 chars)"));
+            }
+            set(&pool, "geo_country_code", &code).await?;
+            set(&pool, "geo_country_name", &name).await?;
+            set(&pool, "geo_city", &city).await?;
+            set(&pool, "geo_source", "manual").await?;
+            set(&pool, "geo_manual", "1").await?;
+            set(&pool, "geo_checked_at", &crate::now().to_string()).await?;
+        }
+    }
     audit::log(&pool, Some(ctx.admin_id), "settings.update", "settings", "").await;
     Ok(Json(public_view(&get_all(&pool).await, state.panel_port)))
 }

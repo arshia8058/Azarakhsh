@@ -32,6 +32,10 @@ pub fn generate_credentials(user_id: i64) -> Vec<(String, String, Value)> {
     let wg_secret = x25519_dalek::StaticSecret::from(
         crate::random_bytes(32).try_into().unwrap_or([0u8; 32]));
     let wg_public = x25519_dalek::PublicKey::from(&wg_secret);
+    // Peer addresses live in 10.66.0.0/16; the server endpoint is
+    // 10.66.0.1/16 (see server_config). First 250 users are 10.66.0.x.
+    // A mismatched endpoint subnet (e.g. /24 on a different third octet)
+    // breaks WireGuard return routing — keep these consistent.
     let addr = format!("10.66.{}.{}/32", (user_id / 250).min(250), (user_id % 250) + 2);
     vec![
         ("vless".into(), uuid::Uuid::new_v4().to_string(), json!({})),
@@ -56,6 +60,10 @@ pub struct LinkCtx<'a> {
     pub transport: &'a str,
     pub security: &'a str,
     pub path: &'a str,
+    /// TLS SNI override (Hysteria2); empty = derive from host.
+    pub sni: &'a str,
+    /// Hysteria2: insecure=1 for self-signed core certs.
+    pub insecure: bool,
 }
 
 /// Build a client config link for one protocol.
@@ -81,9 +89,23 @@ pub fn client_link(protocol: &str, credential: &str, extra: &Value, ctx: &LinkCt
             let userinfo = URL_SAFE_NO_PAD.encode(format!("{method}:{credential}"));
             format!("ss://{userinfo}@{h}:{p}#{name}")
         }
-        "hysteria2" => format!("hysteria2://{}@{h}:{p}/?sni={h}&insecure=0#{name}", urlencode(credential)),
+        "hysteria2" => {
+            // Root cause of the Altare failure: insecure=0 + sni=<IP> made
+            // clients reject the core's self-signed cert (CN=panel domain)
+            // before any packet reached the server. SNI comes from the
+            // proto_hysteria2_sni setting when set; otherwise the host is
+            // used only when it is a hostname (an IP is never a valid SNI
+            // for the self-signed cert). insecure defaults to 1 in
+            // self-signed mode (see settings::protocol_settings).
+            let sni = if !ctx.sni.is_empty() { ctx.sni }
+                else if h.parse::<std::net::IpAddr>().is_err() { h } else { "" };
+            let sni_q = if sni.is_empty() { String::new() }
+                else { format!("sni={}&", urlencode(sni)) };
+            format!("hysteria2://{}@{h}:{p}/?{sni_q}insecure={}#{name}",
+                urlencode(credential), if ctx.insecure { 1 } else { 0 })
+        }
         "wireguard" => {
-            let address = extra.get("address").and_then(|v| v.as_str()).unwrap_or("10.66.66.2/32");
+            let address = extra.get("address").and_then(|v| v.as_str()).unwrap_or("10.66.0.2/32");
             format!("wireguard://{}@{h}:{p}?publickey={}&address={}&mtu=1280#{name}",
                 urlencode(credential), urlencode(ctx.wg_server_public), urlencode(address))
         }
@@ -94,7 +116,7 @@ pub fn client_link(protocol: &str, credential: &str, extra: &Value, ctx: &LinkCt
 
 /// WireGuard client config file text (in addition to the link form).
 pub fn wireguard_client_config(credential: &str, extra: &Value, ctx: &LinkCtx) -> String {
-    let address = extra.get("address").and_then(|v| v.as_str()).unwrap_or("10.66.66.2/32");
+    let address = extra.get("address").and_then(|v| v.as_str()).unwrap_or("10.66.0.2/32");
     format!("[Interface]\nPrivateKey = {credential}\nAddress = {address}\nDNS = 1.1.1.1\nMTU = 1280\n\n\
              [Peer]\nPublicKey = {}\nEndpoint = {}:{}\nAllowedIPs = 0.0.0.0/0, ::/0\nPersistentKeepalive = 25\n",
         ctx.wg_server_public, ctx.host, ctx.port)
@@ -139,7 +161,7 @@ pub fn server_config(protocol: &str, port: i64, users: &[ServerUser], wg_server_
             "address": ["10.66.0.1/16"], "private_key": wg_server_private, "mtu": 1280,
             "peers": users.iter().map(|u| json!({
                 "public_key": u.extra.get("public_key").and_then(|v| v.as_str()).unwrap_or(""),
-                "allowed_ips": [u.extra.get("address").and_then(|v| v.as_str()).unwrap_or("10.66.66.2/32")],
+                "allowed_ips": [u.extra.get("address").and_then(|v| v.as_str()).unwrap_or("10.66.0.2/32")],
             })).collect::<Vec<_>>() }),
         "mtproto" => json!({"type": "mtproto", "tag": "mtproto-in", "listen": "::", "listen_port": port,
             "users": users.iter().map(|u| json!({"name": u.username, "secret": u.credential})).collect::<Vec<_>>() }),
@@ -262,6 +284,8 @@ pub struct ProtocolSettingsBody {
     pub security: Option<String>,
     pub path: Option<String>,
     pub host: Option<String>,
+    pub sni: Option<String>,
+    pub insecure: Option<bool>,
     pub enabled: Option<bool>,
 }
 
@@ -290,6 +314,8 @@ pub async fn update_protocol(
     let security = pick(nested.security, body.flat.security);
     let path = pick(nested.path, body.flat.path);
     let host = pick(nested.host, body.flat.host);
+    let sni = pick(nested.sni, body.flat.sni);
+    let insecure = nested.insecure.or(body.flat.insecure);
 
     let pool = state.pool().await;
     if let Some(en) = enabled {
@@ -321,6 +347,17 @@ pub async fn update_protocol(
             return Err(ApiError::bad("invalid host"));
         }
         settings::set(&pool, &format!("proto_{protocol}_host"), v).await?;
+    }
+    if let Some(v) = sni {
+        let v = v.trim();
+        if !v.is_empty() && !settings::valid_host(v) {
+            return Err(ApiError::bad("invalid sni"));
+        }
+        settings::set(&pool, &format!("proto_{protocol}_sni"), v).await?;
+    }
+    if let Some(v) = insecure {
+        settings::set(&pool, &format!("proto_{protocol}_insecure"),
+            if v { "1" } else { "0" }).await?;
     }
     audit::log(&pool, Some(ctx.admin_id), "protocol.update", &protocol, "").await;
     let map = settings::get_all(&pool).await;
@@ -405,7 +442,7 @@ mod tests {
         for (proto, cred, extra) in &creds {
             let ctx = LinkCtx { host: "example.com", port: settings::default_port(proto),
                 name: "alice", wg_server_public: "c2VydmVycHVia2V5AAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-                transport: "", security: "", path: "" };
+                transport: "", security: "", path: "", sni: "", insecure: true };
             let link = client_link(proto, cred, extra, &ctx).unwrap();
             validate_link(proto, &link).unwrap_or_else(|e| panic!("{proto} link invalid: {e} ({link})"));
             let cfg = server_config(proto, ctx.port,
@@ -420,7 +457,7 @@ mod tests {
         let expect = ["vless://", "vmess://", "trojan://", "ss://", "hysteria2://", "wireguard://", "tg://proxy?"];
         for ((proto, cred, extra), pre) in creds.iter().zip(expect) {
             let ctx = LinkCtx { host: "h.example.com", port: 443, name: "bob", wg_server_public: "AAAA",
-                transport: "", security: "", path: "" };
+                transport: "", security: "", path: "", sni: "", insecure: true };
             assert!(client_link(proto, cred, extra, &ctx).unwrap().starts_with(pre), "{proto}");
         }
     }
@@ -433,6 +470,55 @@ mod tests {
         assert!(singbox_check_argv("/etc/vireon/config.json").is_ok());
         assert!(singbox_check_argv("/etc/passwd").is_err());
         assert!(singbox_check_argv("/etc/vireon/../passwd").is_err());
+    }
+    #[test]
+    fn hysteria2_link_insecure_and_sni() {
+        // Altare case: host is an IP, core cert is self-signed with
+        // CN=panel domain. Link must carry insecure=1 and that SNI,
+        // never insecure=0 + sni=<IP> (clients reject before sending).
+        let ctx = LinkCtx { host: "195.63.225.54", port: 25167,
+            name: "🇨🇿 Czechia | Hysteria2", wg_server_public: "",
+            transport: "", security: "", path: "",
+            sni: "vireon-panel.go.altare.global", insecure: true };
+        let link = client_link("hysteria2", "secretpw", &json!({}), &ctx).unwrap();
+        assert!(link.contains("insecure=1"), "{link}");
+        assert!(link.contains("sni=vireon-panel.go.altare.global"), "{link}");
+        assert!(!link.contains("sni=195.63.225.54"), "{link}");
+        validate_link("hysteria2", &link).unwrap();
+        // IP host without SNI setting: no bogus IP SNI is emitted.
+        let ctx = LinkCtx { sni: "", ..ctx };
+        let link = client_link("hysteria2", "secretpw", &json!({}), &ctx).unwrap();
+        assert!(!link.contains("sni="), "{link}");
+        assert!(link.contains("insecure=1"), "{link}");
+        // Real cert mode: hostname host + insecure off.
+        let ctx = LinkCtx { host: "vpn.example.com", sni: "", insecure: false, ..ctx };
+        let link = client_link("hysteria2", "secretpw", &json!({}), &ctx).unwrap();
+        assert!(link.contains("sni=vpn.example.com"), "{link}");
+        assert!(link.contains("insecure=0"), "{link}");
+    }
+    #[test]
+    fn wireguard_subnet_consistent() {
+        // Peer address, fallback address and server endpoint must share
+        // the 10.66.0.0/16 subnet (10.66.0.x for the first 250 users).
+        let creds = generate_credentials(1);
+        let (_, _, extra) = creds.iter().find(|(p, _, _)| p == "wireguard").unwrap();
+        assert_eq!(extra["address"], "10.66.0.3/32");
+        let cfg = server_config("wireguard", 51820,
+            &[ServerUser { username: "a".into(), credential: "k".into(), extra: json!({}) }],
+            "c2VydmVycHJpdmF0ZQ==").unwrap();
+        assert_eq!(cfg["address"][0], "10.66.0.1/16");
+        assert_eq!(cfg["peers"][0]["allowed_ips"][0], "10.66.0.2/32");
+    }
+    #[test]
+    fn config_names_url_encoded_safely() {
+        // Flag/country names must survive as a percent-encoded fragment.
+        let ctx = LinkCtx { host: "example.com", port: 443,
+            name: "🇨🇿 Czechia | VLESS", wg_server_public: "",
+            transport: "", security: "", path: "", sni: "", insecure: false };
+        let cred = uuid::Uuid::new_v4().to_string();
+        let link = client_link("vless", &cred, &json!({}), &ctx).unwrap();
+        assert!(link.contains("#%F0%9F%87%A8%F0%9F%87%BF%20Czechia%20%7C%20VLESS"), "{link}");
+        validate_link("vless", &link).unwrap();
     }
     #[test]
     fn validation_rejects_garbage() {

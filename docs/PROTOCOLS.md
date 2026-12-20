@@ -54,3 +54,41 @@ On an owner-approved test server, per protocol:
 
 Only after a protocol passes all of the above may its row change from
 "pending" to a dated "E2E tested" entry.
+
+## Fundamental-fix mission (2026-12-20)
+
+Root causes found on the Altare test deployment and fixed in code:
+
+- **Hysteria2 never reached the server**: the generated link hard-coded
+  `insecure=0&sni=<host>`; with an IP host and the core's self-signed cert
+  (CN = panel domain) clients rejected TLS before sending any packet.
+  Fix: per-protocol `sni` + `insecure` settings
+  (`proto_hysteria2_sni`, `proto_hysteria2_insecure`, default insecure=1
+  for self-signed mode, set 0 with a real cert). An IP host never becomes
+  the SNI. On Altare set host=195.63.225.54, port=25167,
+  sni=vireon-panel.go.altare.global, insecure=true.
+- **WireGuard subnet mismatch**: peer addresses are 10.66.0.x (first 250
+  users, 10.66.0.0/16 overall) and the server endpoint is 10.66.0.1/16;
+  stale 10.66.66.2 fallbacks were removed. A core configured with a
+  different endpoint subnet (e.g. 10.66.66.1/24) breaks return routing.
+- **Subscription page**: `GET /sub/:token` negotiates content — browsers
+  (`Accept: text/html`) get a Premium Dark RTL per-user page (status,
+  volume used/remaining + progress, start/expiry/days left, active config
+  count, server/location list with flag); clients keep base64 +
+  `Subscription-Userinfo`. `?format=html|raw` overrides.
+- **GeoIP + naming**: country is detected from the server public IP
+  (`POST /api/server/geo/detect`, ipwho.is → ipapi.co fallback, 5s
+  timeouts, cached in `geo_*` settings, manual override wins, Unknown —
+  never guessed from hostname). All config names are
+  `<flag> <Country> | <PROTOCOL>` (VMess `ps` included; MTProto `tg://`
+  links have no standard remark field).
+- **Health check**: `GET /api/server/health-check` runs concurrent
+  TCP-connect probes (3s timeout, independent, error reason per
+  protocol). It is not ICMP ping and does not prove the protocol
+  handshake; UDP protocols (Hysteria2/WireGuard) are only TCP-probed, so
+  treat their result as reachability of the port, not UDP health.
+
+Real E2E status after this fix is still **pending redeploy + client test
+on Altare**: VLESS/VMess/Trojan WS were client-verified working before
+this fix; Hysteria2/WireGuard/MTProto must be re-tested with the new
+links. Traffic accounting from the core is still not wired.

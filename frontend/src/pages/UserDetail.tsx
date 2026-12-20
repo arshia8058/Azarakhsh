@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { api, unwrap, listOf, pick, num, fmtBytes, fmtDate } from '../lib/api';
+import { api, absUrl, unwrap, listOf, pick, num, fmtBytes, fmtDate } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 import { protoName } from '../lib/protocols';
 import { Badge, btnGhost, Card, CopyBtn, Empty, ErrorBox, Modal, Progress, Qr, Spinner, useFetch } from '../lib/ui';
@@ -8,13 +8,25 @@ import { userStatus, usedBytes, limitBytes } from './Users';
 export default function UserDetail({ id, back }: { id: string | number; back: () => void }) {
   const { t, locale } = useI18n();
   const [qr, setQr] = useState<string | null>(null);
+  const [revealedLink, setRevealedLink] = useState<string | null>(null);
+  const [rotating, setRotating] = useState(false);
   const { data, error, loading, reload } = useFetch(async () => unwrap(await api.get(`/users/${id}`)), [id]);
   if (loading) return <Spinner />;
   if (error) return <div className="space-y-3"><button className={btnGhost} onClick={back}>← {t('back')}</button><ErrorBox error={error} onRetry={reload} /></div>;
   const d = data ?? {};
   const u = d.user ?? d;
   const sub = d.subscription ?? u.subscription ?? {};
-  const subLink = pick(sub, 'url', 'link', 'subscription_url') ?? pick(u, 'subscription_url', 'sub_url', 'subscription_link');
+  const rawSubLink = revealedLink ?? pick(sub, 'url', 'link', 'subscription_url') ?? pick(u, 'subscription_url', 'sub_url', 'subscription_link');
+  const subLink = rawSubLink ? absUrl(String(rawSubLink)) : undefined;
+  const rotateLink = async () => {
+    setRotating(true);
+    try {
+      const r: any = await api.post(`/users/${id}/subscription/rotate`);
+      const url = pick(r?.data ?? r, 'url', 'link', 'subscription_url');
+      if (url) setRevealedLink(absUrl(String(url)));
+      reload();
+    } catch { /* surfaced by reload error state */ } finally { setRotating(false); }
+  };
   const configsRaw = d.configs ?? u.configs ?? d.user_protocols ?? u.user_protocols ?? [];
   const configs: any[] = Array.isArray(configsRaw) ? configsRaw
     : Object.entries(configsRaw).map(([protocol, v]: any) => ({ protocol, ...(typeof v === 'string' ? { config: v } : v) }));
@@ -45,9 +57,14 @@ export default function UserDetail({ id, back }: { id: string | number; back: ()
               <p className="text-xs text-muted mb-1">{t('link')}</p>
               <p className="text-xs break-all" dir="ltr">{subLink}</p>
               <div className="flex gap-2 mt-3"><CopyBtn text={String(subLink)} small />
-                <button className={`${btnGhost} !px-2.5 !py-1.5 text-xs`} onClick={() => setQr(String(subLink))}>{t('qr')}</button></div>
+                <button className={`${btnGhost} !px-2.5 !py-1.5 text-xs`} onClick={() => setQr(String(subLink))}>{t('qr')}</button>
+                <button className={`${btnGhost} !px-2.5 !py-1.5 text-xs`} onClick={rotateLink} disabled={rotating}>{t('rotate')}</button></div>
             </div>
-          : <p className="text-muted text-sm mt-4">{t('empty')}</p>}
+          : <div className="mt-4">
+              <p className="text-muted text-sm mb-3">{t('subLinkHint')}</p>
+              <button className={btnGhost} onClick={rotateLink} disabled={rotating}>
+                {rotating ? '…' : t('revealLink')}</button>
+            </div>}
       </Card>
       <Card>
         <h3 className="font-bold mb-3">{t('activity')}</h3>

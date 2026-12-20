@@ -4,7 +4,7 @@ import { useI18n } from '../lib/i18n';
 import { PROTOCOLS, protoName } from '../lib/protocols';
 import { Badge, btnPrimary, Card, Empty, ErrorBox, input, label, Spinner, useFetch, errMsg } from '../lib/ui';
 
-function ProtocolCard({ proto, onSaved }: { proto: any; onSaved: () => void }) {
+function ProtocolCard({ proto, health, onSaved }: { proto: any; health?: any; onSaved: () => void }) {
   const { t } = useI18n();
   const id = String(pick(proto, 'id', 'protocol', 'name') ?? '').toLowerCase();
   const s = proto.settings ?? proto.config ?? proto;
@@ -13,7 +13,9 @@ function ProtocolCard({ proto, onSaved }: { proto: any; onSaved: () => void }) {
   const [transport, setTransport] = useState(String(pick(s, 'transport', 'network') ?? ''));
   const [security, setSecurity] = useState(String(pick(s, 'security', 'tls') ?? ''));
   const [path, setPath] = useState(String(pick(s, 'path', 'ws_path') ?? ''));
-  const [host, setHost] = useState(String(pick(s, 'host', 'sni', 'server_name') ?? ''));
+  const [host, setHost] = useState(String(pick(s, 'host', 'server_name') ?? ''));
+  const [sni, setSni] = useState(String(pick(s, 'sni') ?? ''));
+  const [insecure, setInsecure] = useState<boolean>(Boolean(s.insecure));
   const [msg, setMsg] = useState(''); const [busy, setBusy] = useState(false);
   useEffect(() => { setEnabled(proto.enabled ?? s.enabled ?? false); }, [proto]); // eslint-disable-line
   const save = async () => {
@@ -24,6 +26,7 @@ function ProtocolCard({ proto, onSaved }: { proto: any; onSaved: () => void }) {
     if (security) settings.security = security;
     if (path) settings.path = path;
     if (host) settings.host = host;
+    if (id === 'hysteria2') { settings.sni = sni; settings.insecure = insecure; }
     try { await api.put(`/protocols/${id}`, { enabled, settings, ...settings }); setMsg('✓ ' + t('saved')); onSaved(); }
     catch (e) { setMsg(errMsg(e)); } finally { setBusy(false); }
   };
@@ -48,7 +51,23 @@ function ProtocolCard({ proto, onSaved }: { proto: any; onSaved: () => void }) {
       {field(t('security'), security, setSecurity)}
       {field(t('path'), path, setPath)}
       <div className="col-span-2">{field(t('host'), host, setHost)}</div>
+      {id === 'hysteria2' && <>
+        <div className="col-span-2">{field(t('sni'), sni, setSni)}</div>
+        <label className="col-span-2 flex items-center justify-between bg-panel2 border border-line rounded-xl px-3 py-2.5 cursor-pointer text-sm">
+          {t('insecure')}
+          <button type="button" role="switch" aria-checked={insecure} onClick={() => setInsecure(!insecure)}
+            className={`w-11 h-6 rounded-full transition relative ${insecure ? 'bg-neon' : 'bg-zinc-700'}`}>
+            <span className={`absolute top-0.5 w-5 h-5 rounded-full bg-white transition-all ${insecure ? 'start-[22px]' : 'start-0.5'}`} />
+          </button>
+        </label>
+      </>}
     </div>
+    {health && <p className="text-xs text-muted mt-3 flex flex-wrap gap-x-3">
+      <Badge value={String(health.status ?? 'unknown')} />
+      {health.latency_ms != null && <span dir="ltr">{health.latency_ms} ms</span>}
+      <span dir="ltr">{health.test_type}</span>
+      {health.error && <span dir="ltr">{health.error}</span>}
+    </p>}
     <div className="flex items-center gap-3 mt-4">
       <button className={btnPrimary} onClick={save} disabled={busy}>{busy ? '…' : t('saveProtocol')}</button>
       {msg && <span className="text-xs text-muted">{msg}</span>}
@@ -57,7 +76,19 @@ function ProtocolCard({ proto, onSaved }: { proto: any; onSaved: () => void }) {
 }
 
 export default function Protocols() {
+  const { t } = useI18n();
   const { data, error, loading, reload } = useFetch(async () => listOf(await api.get('/protocols')));
+  const [health, setHealth] = useState<Record<string, any>>({});
+  const [checking, setChecking] = useState(false);
+  const runHealth = async () => {
+    setChecking(true);
+    try {
+      const r: any = await api.get('/server/health-check');
+      const map: Record<string, any> = {};
+      for (const item of r?.items ?? []) map[String(item.protocol)] = item;
+      setHealth(map);
+    } catch { /* keep previous results */ } finally { setChecking(false); }
+  };
   if (loading) return <Spinner />;
   if (error) return <ErrorBox error={error} onRetry={reload} />;
   // Always show the 7 known protocols; merge API state over placeholders so
@@ -65,8 +96,19 @@ export default function Protocols() {
   const byId = new Map((data ?? []).map((p: any) => [String(pick(p, 'id', 'protocol', 'name') ?? '').toLowerCase(), p]));
   const merged = PROTOCOLS.map(p => byId.get(p.id) ?? { id: p.id, enabled: false, status: 'disabled' });
   const extras = (data ?? []).filter((p: any) => !PROTOCOLS.some(k => k.id === String(pick(p, 'id', 'protocol', 'name') ?? '').toLowerCase()));
-  return <div className="grid md:grid-cols-2 xl:grid-cols-3 gap-4">
-    {[...merged, ...extras].map((p: any, i: number) => <ProtocolCard key={pick(p, 'id', 'protocol', 'name') ?? i} proto={p} onSaved={reload} />)}
-    {(data ?? []).length === 0 && <div className="md:col-span-2 xl:col-span-3"><Empty /></div>}
+  return <div className="space-y-4">
+    <div className="flex items-center gap-3">
+      <button className={btnPrimary} onClick={runHealth} disabled={checking}>
+        {checking ? '…' : t('healthCheck')}</button>
+      {Object.keys(health).length > 0 &&
+        <span className="text-xs text-muted">{t('latency')}: TCP connect</span>}
+    </div>
+    <div className="grid md:grid-cols-2 xl:grid-cols-3 gap-4">
+      {[...merged, ...extras].map((p: any, i: number) => {
+        const pid = String(pick(p, 'id', 'protocol', 'name') ?? '').toLowerCase();
+        return <ProtocolCard key={pid || i} proto={p} health={health[pid]} onSaved={reload} />;
+      })}
+      {(data ?? []).length === 0 && <div className="md:col-span-2 xl:col-span-3"><Empty /></div>}
+    </div>
   </div>;
 }

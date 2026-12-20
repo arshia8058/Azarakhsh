@@ -1,7 +1,8 @@
-use crate::{audit, auth::AdminCtx, now, protocols, random_hex, settings, sha256_hex,
-            users, ApiError, ApiResult, AppState};
-use axum::{extract::{Path, State}, http::{header, StatusCode}, response::{IntoResponse, Response},
-           Extension, Json};
+use crate::{audit, auth::AdminCtx, dashboard, geo, now, protocols, random_hex, settings,
+            sha256_hex, users, ApiError, ApiResult, AppState};
+use axum::{extract::{Path, Query, State}, http::{header, HeaderMap, StatusCode},
+           response::{IntoResponse, Response}, Extension, Json};
+use serde::Deserialize;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde_json::{json, Value};
 use sqlx::{Row, SqlitePool};
@@ -128,18 +129,22 @@ pub async fn build_links(pool: &SqlitePool, user: &Value) -> ApiResult<Vec<(Stri
     let rows = sqlx::query(
         "SELECT protocol,credential,extra_json FROM user_protocols WHERE user_id=? AND enabled=1")
         .bind(user["id"].as_i64().unwrap_or(0)).fetch_all(pool).await?;
-    let username = user["username"].as_str().unwrap_or("user");
+    let geo = geo::from_map(&map);
     let mut out = vec![];
     // Stable protocol order; globally disabled protocols are excluded.
+    // Every config name is "<flag> <Country> | <PROTOCOL>" from the
+    // detected/manual server location (🌐 Unknown until detected).
     for proto in protocols::PROTOCOLS {
         let ps = settings::protocol_settings(&map, proto);
         if !ps.enabled { continue; }
         if let Some(r) = rows.iter().find(|r| r.get::<String, _>("protocol") == proto) {
             let proto_host = if ps.host.is_empty() { host.clone() } else { ps.host.clone() };
             let extra: Value = serde_json::from_str(&r.get::<String, _>("extra_json")).unwrap_or(json!({}));
+            let name = geo::config_name(&geo, proto);
             let ctx = protocols::LinkCtx { host: &proto_host, port: ps.port,
-                name: &format!("{username}-{proto}"), wg_server_public: &wg_pub,
-                transport: &ps.transport, security: &ps.security, path: &ps.path };
+                name: &name, wg_server_public: &wg_pub,
+                transport: &ps.transport, security: &ps.security, path: &ps.path,
+                sni: &ps.sni, insecure: ps.insecure };
             if let Ok(link) = protocols::client_link(proto, &r.get::<String, _>("credential"), &extra, &ctx) {
                 out.push((proto.to_string(), link));
             }
@@ -169,13 +174,226 @@ fn userinfo_header(user: &Value) -> String {
         user["expires_at"].as_i64().unwrap_or(0))
 }
 
-/// GET /sub/:token — base64 config lines + Subscription-Userinfo header.
-pub async fn public_sub(State(state): State<AppState>, Path(token): Path<String>)
-    -> Result<Response, ApiError>
+#[derive(Deserialize, Default)]
+pub struct SubQuery {
+    /// Explicit override: `html` = subscription page, `raw` = base64.
+    pub format: Option<String>,
+}
+
+/// Browsers send `Accept: text/html,...`; proxy clients send `*/*` or a
+/// plain-text accept. Only an explicit text/html accept (or ?format=html)
+/// gets the page, so client imports keep receiving base64.
+pub fn wants_html(accept: Option<&str>, format: Option<&str>) -> bool {
+    match format {
+        Some("html") => true,
+        Some("raw") | Some("base64") | Some("text") => false,
+        _ => accept.map(|a| a.contains("text/html")).unwrap_or(false),
+    }
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+        .replace('"', "&quot;").replace('\'', "&#39;")
+}
+
+fn fmt_bytes(n: i64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = n.max(0) as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < UNITS.len() - 1 { v /= 1024.0; i += 1; }
+    if i == 0 { format!("{} B", n.max(0)) } else { format!("{v:.2} {}", UNITS[i]) }
+}
+
+fn fmt_date(epoch: Option<i64>) -> String {
+    match epoch {
+        Some(e) if e > 0 => dashboard::date_string(e),
+        _ => "بدون انقضا".to_string(),
+    }
+}
+
+/// Inline SVG QR for one config link, generated in-process (no external
+/// assets). Empty string if the link is too long to encode.
+fn qr_svg(link: &str) -> String {
+    use qrcode::render::svg;
+    match qrcode::QrCode::new(link.as_bytes()) {
+        Ok(code) => code.render::<svg::Color>()
+            .min_dimensions(180, 180)
+            .dark_color(svg::Color("#04120a"))
+            .light_color(svg::Color("#ffffff"))
+            .build(),
+        Err(_) => String::new(),
+    }
+}
+
+/// Premium Dark, RTL, responsive per-user subscription page. Embedded in
+/// the binary (no external assets), data straight from the DB. Shows no
+/// admin information; configs shown are exactly this user's own links
+/// (same generation as the base64 form), each copyable one by one with
+/// its own QR code, like Arshia-Panel.
+pub fn render_sub_page(user: &Value, links: &[(String, String)], geo: &geo::GeoInfo) -> String {
+    let username = html_escape(user["username"].as_str().unwrap_or(""));
+    let status = user["status"].as_str().unwrap_or("active");
+    let (status_fa, status_cls) = match status {
+        "active" => ("فعال", "ok"),
+        "expired" => ("منقضی", "bad"),
+        "volume_exceeded" => ("اتمام حجم", "bad"),
+        _ => ("غیرفعال", "bad"),
+    };
+    let used = user["used_bytes"].as_i64().unwrap_or(0);
+    let total = user["volume_limit_bytes"].as_i64().unwrap_or(0);
+    let unlimited = total == 0;
+    let remaining = if unlimited { 0 } else { (total - used).max(0) };
+    let percent = if unlimited { 0.0 }
+        else { (used as f64 / total as f64 * 100.0).clamp(0.0, 100.0) };
+    let expires = user["expires_at"].as_i64();
+    let days_left = expires.filter(|e| *e > 0)
+        .map(|e| ((e - now()).max(0) as f64 / 86_400.0).ceil() as i64);
+    let location = if geo.known() {
+        let city = if geo.city.is_empty() { String::new() }
+            else { format!(" — {}", html_escape(&geo.city)) };
+        format!("{} {}{}", geo.flag(), html_escape(&geo.country_name), city)
+    } else {
+        "🌐 Unknown".to_string()
+    };
+    let servers: String = if links.is_empty() {
+        "<p class=\"muted\">کانفیگ فعالی وجود ندارد.</p>".to_string()
+    } else {
+        links.iter().enumerate().map(|(i, (proto, link))| {
+            let qr = qr_svg(link);
+            let qr_block = if qr.is_empty() { String::new() } else {
+                format!(r#"<button type="button" class="ghost" onclick="toggleQr({i})">QR</button>
+<div class="qr" id="qr-{i}" hidden>{qr}</div>"#)
+            };
+            format!(r#"<div class="cfg">
+<div class="cfg-head"><span class="cfg-name">{name}</span><span class="muted" dir="ltr">{proto}</span></div>
+<textarea class="cfg-link" dir="ltr" readonly rows="2" id="cfg-{i}">{link}</textarea>
+<div class="cfg-actions">
+<button type="button" class="copy" data-copy-target="cfg-{i}" onclick="copyCfg(this)">کپی کانفیگ</button>
+{qr_block}
+</div></div>"#,
+                name = html_escape(&geo::config_name(geo, proto)),
+                proto = html_escape(proto),
+                link = html_escape(link))
+        }).collect()
+    };
+    let all_links = html_escape(
+        &links.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>().join("\n"));
+    let total_s = if unlimited { "نامحدود".to_string() } else { fmt_bytes(total) };
+    let remaining_s = if unlimited { "نامحدود".to_string() } else { fmt_bytes(remaining) };
+    let days_s = days_left.map(|d| d.to_string()).unwrap_or_else(|| "—".into());
+    format!(r#"<!DOCTYPE html>
+<html lang="fa" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>Vireon — اشتراک {username}</title>
+<style>
+*{{box-sizing:border-box}}body{{margin:0;background:#050807;color:#e8f5ee;
+font-family:system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif;padding:20px 14px}}
+.wrap{{max-width:560px;margin:0 auto}}
+.card{{background:#0b100e;border:1px solid #1c2b22;border-radius:20px;padding:22px;margin-bottom:14px}}
+h1{{font-size:22px;margin:0 0 4px}}.muted{{color:#8aa598;font-size:13px}}
+.badge{{display:inline-block;padding:3px 12px;border-radius:999px;font-size:13px;font-weight:700}}
+.ok{{background:rgba(0,255,140,.14);color:#00ff8c}}.bad{{background:rgba(255,80,80,.14);color:#ff7b7b}}
+.bar{{height:12px;background:#16211a;border-radius:999px;overflow:hidden;margin:12px 0 6px}}
+.fill{{height:100%;background:linear-gradient(90deg,#00c853,#00ff8c);border-radius:999px;width:{percent:.1}%}}
+.grid{{display:grid;grid-template-columns:1fr 1fr;gap:12px}}
+.kv{{background:#0e1511;border:1px solid #1c2b22;border-radius:14px;padding:12px}}
+.kv .k{{color:#8aa598;font-size:12px;margin-bottom:4px}}.kv .v{{font-weight:700;font-size:16px}}
+button{{width:100%;padding:14px;border:none;border-radius:14px;background:#00e676;color:#04120a;
+font-size:16px;font-weight:800;cursor:pointer;font-family:inherit}}button:active{{transform:scale(.99)}}
+h2{{font-size:16px;margin:0 0 10px}}
+.cfg{{background:#0e1511;border:1px solid #1c2b22;border-radius:16px;padding:14px;margin-bottom:12px}}
+.cfg:last-child{{margin-bottom:0}}
+.cfg-head{{display:flex;justify-content:space-between;gap:10px;margin-bottom:10px}}
+.cfg-name{{font-weight:800}}
+.cfg-link{{width:100%;background:#050807;color:#9fd8b8;border:1px solid #1c2b22;border-radius:10px;
+padding:10px;font-size:12px;resize:none;word-break:break-all;font-family:ui-monospace,monospace}}
+.cfg-actions{{display:flex;gap:8px;margin-top:10px}}
+.cfg-actions .copy{{flex:1;padding:12px;font-size:15px}}
+.cfg-actions .ghost{{width:auto;padding:12px 18px;background:#16211a;color:#00ff8c;
+border:1px solid #1c2b22;font-size:15px}}
+.qr{{margin-top:12px;background:#fff;border-radius:12px;padding:10px;text-align:center}}
+.qr svg{{max-width:200px;height:auto}}
+.actions{{display:grid;gap:10px}}
+.actions .ghost{{background:#16211a;color:#00ff8c;border:1px solid #1c2b22}}
+</style></head><body><div class="wrap">
+<div class="card">
+<h1 dir="ltr">{username}</h1>
+<p class="muted">اشتراک Vireon</p>
+<span class="badge {status_cls}">{status_fa}</span>
+<div class="bar"><div class="fill"></div></div>
+<p class="muted">{used_s} از {total_s} مصرف شده ({percent:.1}٪)</p>
+</div>
+<div class="card"><div class="grid">
+<div class="kv"><div class="k">حجم کل</div><div class="v">{total_s}</div></div>
+<div class="kv"><div class="k">مصرف‌شده</div><div class="v">{used_s}</div></div>
+<div class="kv"><div class="k">باقی‌مانده</div><div class="v">{remaining_s}</div></div>
+<div class="kv"><div class="k">کانفیگ فعال</div><div class="v">{config_count}</div></div>
+<div class="kv"><div class="k">تاریخ شروع</div><div class="v" dir="ltr">{start_date}</div></div>
+<div class="kv"><div class="k">تاریخ انقضا</div><div class="v" dir="ltr">{expiry_date}</div></div>
+<div class="kv"><div class="k">روز باقی‌مانده</div><div class="v">{days_s}</div></div>
+<div class="kv"><div class="k">موقعیت سرور</div><div class="v">{location}</div></div>
+</div></div>
+<div class="card"><h2>کانفیگ‌ها</h2>
+{servers}</div>
+<div class="actions">
+<button type="button" id="copy-all" onclick="copyAll(this)">کپی همه کانفیگ‌ها</button>
+<button type="button" class="ghost" onclick="copyText(location.origin+location.pathname,this)">کپی لینک اشتراک</button>
+</div>
+<textarea id="all-links" hidden>{all_links}</textarea>
+<p class="muted" style="text-align:center;margin-top:14px">لینک اشتراک را در برنامه کلاینت وارد کنید تا کانفیگ‌ها خودکار دریافت شوند، یا هر کانفیگ را جدا کپی کنید.</p>
+</div>
+<script>
+function done(btn){{var o=btn.textContent;btn.textContent='کپی شد ✓';
+setTimeout(function(){{btn.textContent=o}},1600)}}
+function fallbackCopy(text){{var ta=document.createElement('textarea');
+ta.value=text;ta.style.position='fixed';ta.style.opacity='0';
+document.body.appendChild(ta);ta.focus();ta.select();
+try{{document.execCommand('copy')}}catch(e){{}}document.body.removeChild(ta)}}
+function copyText(text,btn){{
+if(navigator.clipboard&&window.isSecureContext){{
+navigator.clipboard.writeText(text).then(function(){{done(btn)}},
+function(){{fallbackCopy(text);done(btn)}});
+}}else{{fallbackCopy(text);done(btn)}}}}
+function copyCfg(btn){{var el=document.getElementById(btn.getAttribute('data-copy-target'));
+copyText(el.value,btn)}}
+function copyAll(btn){{copyText(document.getElementById('all-links').value,btn)}}
+function toggleQr(i){{var el=document.getElementById('qr-'+i);
+if(el)el.hidden=!el.hidden}}
+</script>
+</body></html>"#,
+        used_s = fmt_bytes(used),
+        config_count = links.len(),
+        start_date = fmt_date(user["created_at"].as_i64()),
+        expiry_date = fmt_date(expires),
+    )
+}
+
+/// GET /sub/:token — content negotiation: browsers (Accept: text/html)
+/// get the per-user subscription page; proxy clients keep the standard
+/// base64 config lines + Subscription-Userinfo header.
+pub async fn public_sub(
+    State(state): State<AppState>, Path(token): Path<String>,
+    Query(q): Query<SubQuery>, headers: HeaderMap,
+) -> Result<Response, ApiError>
 {
     let pool = state.pool().await;
     let user = user_by_token(&pool, &token).await?;
     let status = user["status"].as_str().unwrap_or("active");
+    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
+    if wants_html(accept, q.format.as_deref()) {
+        // The page renders for every status so the user sees why.
+        let links = if status == "active" {
+            build_links(&pool, &user).await?
+        } else { vec![] };
+        let map = settings::get_all(&pool).await;
+        let geo = geo::from_map(&map);
+        let mut resp = render_sub_page(&user, &links, &geo).into_response();
+        resp.headers_mut().insert(header::CONTENT_TYPE,
+            "text/html; charset=utf-8".parse().unwrap());
+        resp.headers_mut().insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+        return Ok(resp);
+    }
     if status != "active" {
         let mut resp = (StatusCode::FORBIDDEN,
             format!("subscription {status}")).into_response();
@@ -201,12 +419,23 @@ pub async fn public_info(State(state): State<AppState>, Path(token): Path<String
     let user = user_by_token(&pool, &token).await?;
     let used = user["used_bytes"].as_i64().unwrap_or(0);
     let total = user["volume_limit_bytes"].as_i64().unwrap_or(0);
+    let map = settings::get_all(&pool).await;
+    let geo = geo::from_map(&map);
+    let active_configs = if user["status"].as_str() == Some("active") {
+        build_links(&pool, &user).await.map(|l| l.len()).unwrap_or(0)
+    } else { 0 };
+    let expires = user["expires_at"].as_i64();
     Ok(Json(json!({
         "username": user["username"], "status": user["status"], "enabled": user["enabled"],
         "upload_bytes": user["upload_bytes"], "download_bytes": user["download_bytes"],
         "used_bytes": used, "total_bytes": total,
         "remaining_bytes": if total > 0 { (total - used).max(0) } else { 0 },
         "unlimited": total == 0,
+        "created_at": user["created_at"],
         "expires_at": user["expires_at"],
+        "days_left": expires.filter(|e| *e > 0)
+            .map(|e| ((e - now()).max(0) as f64 / 86_400.0).ceil() as i64),
+        "active_configs": active_configs,
+        "geo": geo.to_json(),
     })))
 }

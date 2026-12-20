@@ -1,4 +1,4 @@
-use crate::{audit, auth, backup, dashboard, protocols, servers, settings, subscriptions,
+use crate::{audit, auth, backup, dashboard, geo, protocols, servers, settings, subscriptions,
             telegram, users, AppState};
 use axum::{middleware, routing::{delete, get, post, put}, Router};
 
@@ -35,6 +35,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/protocols/{protocol}/service", post(protocols::service_action))
         .route("/api/server", get(servers::server_info))
         .route("/api/server/health", get(servers::health))
+        .route("/api/server/health-check", get(servers::health_check))
+        .route("/api/server/geo/detect", post(geo::detect))
         .route("/api/server/logs", get(servers::logs))
         .route("/api/servers", get(servers::list_servers))
         .route("/api/servers/stats", get(servers::stats))

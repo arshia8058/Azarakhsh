@@ -13,7 +13,7 @@ const fa = {
   host:'آدرس سرور (Host)', ports:'پورت‌ها', telegramToken:'توکن ربات تلگرام', telegramChat:'شناسه چت تلگرام', language:'زبان', saved:'ذخیره شد', general:'عمومی', telegram:'تلگرام',
   event:'رویداد', actor:'انجام‌دهنده', time:'زمان', details:'جزئیات', enabled:'فعال', port:'پورت', transport:'ترابری', security:'امنیت', path:'مسیر', saveProtocol:'ذخیره پروتکل',
   passwordMismatch:'رمزها یکسان نیستند.', required:'این فیلد لازم است.', loginFailed:'ورود ناموفق بود.', unlimitedHint:'۰ یا خالی = نامحدود', expiryHint:'خالی = بدون انقضا',
-  remaining:'باقی‌مانده', limit:'سقف', online:'آنلاین', offline:'آفلاین', unknown:'نامشخص', healthy:'سالم', unhealthy:'ناسالم', back:'بازگشت', subscriptionInfo:'اطلاعات اشتراک', configs:'کانفیگ‌ها',
+  remaining:'باقی‌مانده', limit:'سقف', country:'کشور سرور', city:'شهر', detectCountry:'تشخیص خودکار کشور', manualCountry:'اصلاح دستی کشور', countryCode:'کد کشور (مثل CZ)', countryName:'نام کشور', geoUnknown:'نامشخص — هنوز تشخیص داده نشده', subLinkHint:'لینک اشتراک برای امنیت فقط هنگام ساخت یا چرخش توکن نمایش داده می‌شود؛ برای دیدن لینک جدید «چرخش توکن» را بزنید.', revealLink:'نمایش لینک جدید', healthCheck:'بررسی سلامت', latency:'تأخیر', lastChecked:'آخرین بررسی', sni:'SNI', insecure:'بدون بررسی گواهی (insecure)', online:'آنلاین', offline:'آفلاین', unknown:'نامشخص', healthy:'سالم', unhealthy:'ناسالم', back:'بازگشت', subscriptionInfo:'اطلاعات اشتراک', configs:'کانفیگ‌ها',
 } as const;
 export type Key = keyof typeof fa;
 const en: Record<Key,string> = {
@@ -29,7 +29,7 @@ const en: Record<Key,string> = {
   host:'Server host', ports:'Ports', telegramToken:'Telegram bot token', telegramChat:'Telegram chat ID', language:'Language', saved:'Saved', general:'General', telegram:'Telegram',
   event:'Event', actor:'Actor', time:'Time', details:'Details', enabled:'Enabled', port:'Port', transport:'Transport', security:'Security', path:'Path', saveProtocol:'Save protocol',
   passwordMismatch:'Passwords do not match.', required:'This field is required.', loginFailed:'Login failed.', unlimitedHint:'0 or empty = unlimited', expiryHint:'Empty = no expiry',
-  remaining:'Remaining', limit:'Limit', online:'Online', offline:'Offline', unknown:'Unknown', healthy:'Healthy', unhealthy:'Unhealthy', back:'Back', subscriptionInfo:'Subscription info', configs:'Configs',
+  remaining:'Remaining', limit:'Limit', country:'Server country', city:'City', detectCountry:'Auto-detect country', manualCountry:'Manual country override', countryCode:'Country code (e.g. CZ)', countryName:'Country name', geoUnknown:'Unknown — not detected yet', subLinkHint:'For security the subscription link is shown only when created or rotated; use Rotate to reveal a new link.', revealLink:'Reveal new link', healthCheck:'Health check', latency:'Latency', lastChecked:'Last checked', sni:'SNI', insecure:'Skip cert check (insecure)', online:'Online', offline:'Offline', unknown:'Unknown', healthy:'Healthy', unhealthy:'Unhealthy', back:'Back', subscriptionInfo:'Subscription info', configs:'Configs',
 };
 const dict = { fa, en };
 interface Ctx { lang: Lang; setLang:(l:Lang)=>void; t:(k:Key)=>string; dir:'rtl'|'ltr'; locale:string }

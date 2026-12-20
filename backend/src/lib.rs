@@ -4,6 +4,7 @@ pub mod audit;
 pub mod auth;
 pub mod backup;
 pub mod dashboard;
+pub mod geo;
 pub mod protocols;
 pub mod servers;
 pub mod settings;

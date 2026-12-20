@@ -40,6 +40,18 @@ async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>,
     Resp { status, body, text, headers }
 }
 
+async fn call_accept(app: &Router, uri: &str, accept: &str) -> Resp {
+    let req = Request::builder().method("GET").uri(uri)
+        .header("accept", accept).body(Body::empty()).unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = axum::body::to_bytes(resp.into_body(), 4_000_000).await.unwrap();
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    let body = serde_json::from_str(&text).unwrap_or(Value::Null);
+    Resp { status, body, text, headers }
+}
+
 fn session_cookie(r: &Resp) -> String {
     let raw = r.headers.get("set-cookie").unwrap().to_str().unwrap();
     assert!(raw.contains("HttpOnly"), "cookie must be HttpOnly: {raw}");
@@ -802,4 +814,162 @@ async fn cli_backup_restore_and_create_admin() {
     // Missing password on a fresh DB is an error, not a silent default.
     let fresh2 = vireon::connect_db(&t.dir.join("fresh2.db")).await.unwrap();
     assert!(vireon::auth::create_admin_cli(&fresh2, "root", None).await.is_err());
+}
+
+// ---------- fundamental-fix mission: sub page, geo, hy2, health ----------
+
+#[tokio::test]
+async fn subscription_page_negotiation_and_geo_naming() {
+    let t = test_app().await;
+    let (cookie, csrf) = setup_admin(&t.app).await;
+    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "sara", "days": 30, "volume_gb": 10})), c, s).await;
+    let token = r.body["subscription_token"].as_str().unwrap().to_string();
+
+    // Browser Accept -> Premium Dark HTML page with real DB data.
+    let r = call_accept(&t.app, &format!("/sub/{token}"),
+        "text/html,application/xhtml+xml").await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.headers.get("content-type").unwrap().to_str().unwrap().contains("text/html"));
+    for needle in ["sara", "فعال", "10.00 GB", "کانفیگ فعال", "کانفیگ‌ها",
+                   "🌐 Unknown", "dir=\"rtl\""] {
+        assert!(r.text.contains(needle), "sub page missing {needle}");
+    }
+    // Per-config cards: own configs copyable one by one (like
+    // Arshia-Panel), each with copy button + QR, plus copy-all.
+    for needle in ["vless://", "vmess://", "trojan://", "hysteria2://",
+                   "wireguard://", "کپی کانفیگ", "کپی همه کانفیگ‌ها",
+                   "کپی لینک اشتراک", "data-copy-target=\"cfg-0\"",
+                   "id=\"all-links\"", "<svg", "🌐 Unknown | VLESS"] {
+        assert!(r.text.contains(needle), "sub page missing {needle}");
+    }
+    // One copy button per active config (7 protocols).
+    assert_eq!(r.text.matches("data-copy-target=").count(), 7);
+    assert_eq!(r.text.matches("class=\"cfg\"").count(), 7);
+
+    // Client Accept -> base64 (unchanged), names carry flag+country.
+    let r = call_accept(&t.app, &format!("/sub/{token}"), "*/*").await;
+    assert_eq!(r.status, StatusCode::OK);
+    let decoded = String::from_utf8(B64.decode(r.text.trim()).unwrap()).unwrap();
+    assert!(decoded.contains("vless://"), "{decoded}");
+    // Unknown geo until detected: 🌐 Unknown | VLESS, percent-encoded.
+    assert!(decoded.contains("%F0%9F%8C%90%20Unknown%20%7C%20VLESS"), "{decoded}");
+    // HY2 default: insecure=1, and no sni=<IP>/insecure=0 regression.
+    let hy2 = decoded.lines().find(|l| l.starts_with("hysteria2://")).unwrap();
+    assert!(hy2.contains("insecure=1"), "{hy2}");
+
+    // ?format overrides negotiation both ways.
+    let r = call_accept(&t.app, &format!("/sub/{token}?format=raw"), "text/html").await;
+    assert!(B64.decode(r.text.trim()).is_ok(), "format=raw must stay base64");
+    let r = call_accept(&t.app, &format!("/sub/{token}?format=html"), "*/*").await;
+    assert!(r.text.contains("<!DOCTYPE html>"));
+
+    // Manual geo override via settings -> flag/country in names + page.
+    let r = call(&t.app, "PUT", "/api/settings",
+        Some(json!({"geo_country_code": "CZ", "geo_country_name": "Czechia",
+                    "geo_city": "Prague"})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["geo"]["flag"], "🇨🇿");
+    assert_eq!(r.body["geo"]["country_name"], "Czechia");
+    assert_eq!(r.body["geo"]["manual"], true);
+    let r = call_accept(&t.app, &format!("/sub/{token}"), "*/*").await;
+    let decoded = String::from_utf8(B64.decode(r.text.trim()).unwrap()).unwrap();
+    assert!(decoded.contains("Czechia%20%7C%20VLESS"), "{decoded}");
+    assert!(decoded.contains("Czechia%20%7C%20Hysteria2"), "{decoded}");
+    // VMess ps field carries the same name (inside base64 JSON).
+    let vmess = decoded.lines().find(|l| l.starts_with("vmess://")).unwrap();
+    let vmess_json: Value = serde_json::from_slice(
+        &B64.decode(vmess.trim_start_matches("vmess://")).unwrap()).unwrap();
+    assert_eq!(vmess_json["ps"], "🇨🇿 Czechia | VMess");
+    let r = call_accept(&t.app, &format!("/sub/{token}"), "text/html").await;
+    assert!(r.text.contains("🇨🇿 Czechia — Prague"), "page location");
+    assert!(r.text.contains("🇨🇿 Czechia | VLESS"), "page server list");
+
+    // Detect must not overwrite a manual override (no network call made).
+    let r = call(&t.app, "POST", "/api/server/geo/detect", Some(json!({})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["skipped"], "manual_override");
+    assert_eq!(r.body["geo"]["country_code"], "CZ");
+
+    // Invalid manual code rejected; clearing returns to Unknown.
+    let r = call(&t.app, "PUT", "/api/settings",
+        Some(json!({"geo_country_code": "CZE", "geo_country_name": "Czechia"})), c, s).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = call(&t.app, "PUT", "/api/settings",
+        Some(json!({"geo_manual": false})), c, s).await;
+    assert_eq!(r.body["geo"]["status"], "unknown");
+    assert_eq!(r.body["geo"]["flag"], "🌐");
+
+    // Public info carries geo + counts.
+    let r = call(&t.app, "GET", &format!("/api/sub/{token}/info"), None, None, None).await;
+    assert_eq!(r.body["active_configs"], 7);
+    assert_eq!(r.body["geo"]["status"], "unknown");
+    assert!(r.body["days_left"].as_i64().unwrap() >= 29);
+}
+
+#[tokio::test]
+async fn hysteria2_sni_insecure_settings_drive_link() {
+    let t = test_app().await;
+    let (cookie, csrf) = setup_admin(&t.app).await;
+    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
+    let r = call(&t.app, "POST", "/api/users", Some(json!({"username": "omid"})), c, s).await;
+    let id = r.body["id"].as_i64().unwrap();
+
+    // Altare shape: IP host + panel-domain SNI + self-signed insecure.
+    let r = call(&t.app, "PUT", "/api/protocols/hysteria2",
+        Some(json!({"settings": {"host": "195.63.225.54", "port": 25167,
+                    "sni": "vireon-panel.go.altare.global", "insecure": true}})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["settings"]["sni"], "vireon-panel.go.altare.global");
+    assert_eq!(r.body["settings"]["insecure"], true);
+    let r = call(&t.app, "GET", &format!("/api/users/{id}/links"), None, c, None).await;
+    let hy2 = r.body["links"]["hysteria2"].as_str().unwrap().to_string();
+    assert!(hy2.contains("@195.63.225.54:25167"), "{hy2}");
+    assert!(hy2.contains("sni=vireon-panel.go.altare.global"), "{hy2}");
+    assert!(hy2.contains("insecure=1"), "{hy2}");
+
+    // Real-cert mode can turn insecure off explicitly.
+    call(&t.app, "PUT", "/api/protocols/hysteria2",
+        Some(json!({"settings": {"insecure": false}})), c, s).await;
+    let r = call(&t.app, "GET", &format!("/api/users/{id}/links"), None, c, None).await;
+    assert!(r.body["links"]["hysteria2"].as_str().unwrap().contains("insecure=0"));
+}
+
+#[tokio::test]
+async fn health_check_shape_and_auth() {
+    let t = test_app().await;
+    let r = call(&t.app, "GET", "/api/server/health-check", None, None, None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let (cookie, csrf) = setup_admin(&t.app).await;
+    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
+    // Point protocols at a closed localhost port: probes fail fast with a
+    // reason, independently, without listening on anything.
+    call(&t.app, "PUT", "/api/settings",
+        Some(json!({"host": "127.0.0.1"})), c, s).await;
+    call(&t.app, "PUT", "/api/protocols/mtproto",
+        Some(json!({"enabled": false})), c, s).await;
+    let r = call(&t.app, "GET", "/api/server/health-check", None, c, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["test_type"], "tcp_connect");
+    assert_eq!(r.body["timeout_seconds"], 3);
+    let items = r.body["items"].as_array().unwrap();
+    assert_eq!(items.len(), 7);
+    for item in items {
+        assert_eq!(item["test_type"], "tcp_connect");
+        assert!(item["last_checked"].as_i64().unwrap() > 0);
+        assert!(item["host"].is_string() && item["port"].as_i64().unwrap() > 0);
+        if item["protocol"] == "mtproto" {
+            assert_eq!(item["status"], "disabled");
+        } else {
+            assert_eq!(item["online"], false, "{item}");
+            assert!(item["error"].as_str().unwrap().len() > 3, "{item}");
+            assert!(item["latency_ms"].is_null());
+        }
+    }
+    // Geo detect without a real host is a clear error, never a guess.
+    call(&t.app, "PUT", "/api/settings",
+        Some(json!({"host": "example.com"})), c, s).await;
+    let r = call(&t.app, "POST", "/api/server/geo/detect", Some(json!({})), c, s).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
 }

@@ -88,3 +88,9 @@ export function fmtUptime(v: any): string {
   const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
   return `${d}d ${h}h ${m}m`;
 }
+
+/** Absolute URL for a panel-relative path (e.g. /sub/<token>). */
+export function absUrl(path: string): string {
+  if (/^https?:\/\//.test(path)) return path;
+  return `${window.location.origin}${path.startsWith('/') ? '' : '/'}${path}`;
+}
