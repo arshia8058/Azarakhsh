@@ -213,8 +213,10 @@ pub struct Config {
     pub backup_dir: PathBuf,
     pub log_dir: Option<PathBuf>,
     pub log_file: Option<PathBuf>,
-    /// Reserved: parsed for installer compatibility; nothing reads the
-    /// secret file yet (session/subscription tokens are random + hashed).
+    /// Server key file for DB secret encryption at rest (installer:
+    /// /etc/vireon/secret.key). The CLI wires it into
+    /// VIREON_SECRET_FILE unless the environment sets a key itself;
+    /// see secrets.rs. Session/subscription tokens stay random+hashed.
     pub secret_file: Option<PathBuf>,
     pub config_path: Option<PathBuf>,
 }

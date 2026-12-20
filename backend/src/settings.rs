@@ -5,18 +5,29 @@ use serde::Deserialize;
 use sqlx::{Row, SqlitePool};
 use std::collections::HashMap;
 
+/// Telegram notification event toggles (Stage 6). Stored as
+/// `notify_<event>` = "1"/"0" in settings; default on.
+pub const NOTIFY_EVENTS: [&str; 9] = [
+    "expiry", "volume", "core", "disk", "ram",
+    "backup", "operator", "user_created", "login_failed",
+];
+
+pub fn notify_enabled(map: &HashMap<String, String>, event: &str) -> bool {
+    map.get(&format!("notify_{event}")).map(|v| v != "0").unwrap_or(true)
+}
+
 pub fn default_port(p: &str) -> i64 {
     match p {
         "vless" => 443, "vmess" => 8443, "trojan" => 8444, "shadowsocks" => 8388,
         "hysteria2" => 8445, "wireguard" => 51820, "mtproto" => 8446,
-        "openvpn" => 1194, _ => 443,
+        _ => 443,
     }
 }
 pub fn default_transport(p: &str) -> &'static str {
     match p { "hysteria2" | "wireguard" => "udp", _ => "tcp" }
 }
 pub fn default_security(p: &str) -> &'static str {
-    match p { "vless" | "vmess" | "trojan" | "hysteria2" | "openvpn" => "tls", _ => "none" }
+    match p { "vless" | "vmess" | "trojan" | "hysteria2" => "tls", _ => "none" }
 }
 
 /// Per-protocol panel settings, persisted in the `settings` table:
@@ -61,13 +72,6 @@ pub struct ProtocolSettings {
     /// WG packets ride a WSS tunnel (wstunnel/udp2raw style) to the
     /// panel domain. Requires the matching server-side WS endpoint.
     pub wg_ws: bool,
-    /// OpenVPN CA certificate PEM (public cert, embedded in .ovpn).
-    /// Empty = .ovpn download unavailable; diagnostics warns.
-    pub ca_cert: String,
-    /// OpenVPN data cipher (default AES-256-GCM).
-    pub cipher: String,
-    /// OpenVPN auth digest (default SHA256).
-    pub auth_digest: String,
 }
 
 /// Normalize a cert SHA256 fingerprint to 64 lowercase hex chars.
@@ -114,14 +118,21 @@ pub fn protocol_settings(map: &HashMap<String, String>, p: &str) -> ProtocolSett
             .filter(|v| (0..=10000).contains(v)).unwrap_or(0),
         down_mbps: map.get(&format!("proto_{p}_down_mbps")).and_then(|s| s.parse().ok())
             .filter(|v| (0..=10000).contains(v)).unwrap_or(0),
-        obfs_password: get(format!("proto_{p}_obfs_password")),
+        // Stored encrypted at rest when a server key is configured;
+        // plaintext passes through. Startup verifies decryptability,
+        // so a failure here means the key changed/was removed or the
+        // row was tampered with after startup — log loudly and treat
+        // as unset rather than emitting ciphertext as the password.
+        obfs_password: match crate::secrets::decrypt_secret(
+            &get(format!("proto_{p}_obfs_password"))) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::error!("obfs password for {p} unavailable: {e}");
+                String::new()
+            }
+        },
         wg_ws: matches!(map.get(&format!("proto_{p}_wg_ws")).map(|v| v.as_str()),
             Some("1") | Some("true")),
-        ca_cert: get(format!("proto_{p}_ca_cert")),
-        cipher: { let v = get(format!("proto_{p}_cipher"));
-            if v.is_empty() { "AES-256-GCM".to_string() } else { v } },
-        auth_digest: { let v = get(format!("proto_{p}_auth_digest"));
-            if v.is_empty() { "SHA256".to_string() } else { v } },
     }
 }
 
@@ -135,7 +146,7 @@ pub fn protocol_json(map: &HashMap<String, String>, p: &str) -> serde_json::Valu
         "status": if s.enabled { "enabled" } else { "disabled" },
         "port": s.port,
         "service": service_for(p),
-        "engine": match p { "mtproto" => "mtproto", "openvpn" => "openvpn", _ => "sing-box" },
+        "engine": match p { "mtproto" => "mtproto", _ => "sing-box" },
         "settings": {
             "port": s.port,
             "transport": s.transport,
@@ -152,9 +163,6 @@ pub fn protocol_json(map: &HashMap<String, String>, p: &str) -> serde_json::Valu
             "down_mbps": s.down_mbps,
             "obfs_password": s.obfs_password,
             "wg_ws": s.wg_ws,
-            "ca_cert": s.ca_cert,
-            "cipher": s.cipher,
-            "auth_digest": s.auth_digest,
         },
     })
 }
@@ -165,29 +173,61 @@ pub async fn ensure_defaults(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         ("telegram_token".into(), "".into()),
         ("telegram_chat_id".into(), "".into()),
         ("language".into(), "fa".into()),
+        ("tls_cert_path".into(), "".into()),
+        ("timezone".into(), "Asia/Tehran".into()),
+        ("panel_https".into(), "0".into()),
+        ("backup_schedule_enabled".into(), "0".into()),
+        ("backup_interval_hours".into(), "24".into()),
+        ("backup_retention_count".into(), "7".into()),
+        ("backup_last_run_at".into(), "0".into()),
+        ("data_retention_days".into(), "90".into()),
+        ("update_url".into(), "".into()),
     ];
+    for e in NOTIFY_EVENTS {
+        defaults.push((format!("notify_{e}"), "1".into()));
+    }
     for p in PROTOCOLS { defaults.push((format!("port_{p}"), default_port(p).to_string())); }
     for (k, v) in defaults {
         sqlx::query("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)")
             .bind(k).bind(v).execute(pool).await?;
     }
-    // WireGuard server keypair (private key stays server-side, never via API)
+    // WireGuard server keypair (private key stays server-side, never
+    // via API; encrypted at rest when a server key is configured).
     let exists: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key='wg_server_private'")
         .fetch_optional(pool).await?;
     if exists.is_none() {
         let secret = x25519_dalek::StaticSecret::from(crate::random_bytes(32).try_into().unwrap_or([0u8;32]));
+        let stored = crate::secrets::encrypt_secret(&B64.encode(secret.to_bytes()))
+            .map_err(|e| sqlx::Error::Configuration(e.into()))?;
         sqlx::query("INSERT OR IGNORE INTO settings(key,value) VALUES('wg_server_private',?)")
-            .bind(B64.encode(secret.to_bytes())).execute(pool).await?;
+            .bind(stored).execute(pool).await?;
     }
-    // Backfill OpenVPN credentials for users created before OpenVPN
-    // support existed (new users get one from generate_credentials).
-    let user_ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM users")
-        .fetch_all(pool).await.unwrap_or_default();
-    for uid in user_ids {
-        sqlx::query("INSERT OR IGNORE INTO user_protocols(user_id,protocol,credential,extra_json,enabled) VALUES(?,'openvpn',?,'{\"auth\":\"username-password\"}',1)")
-            .bind(uid).bind(crate::random_hex(16)).execute(pool).await?;
-    }
+    // Pre-existing plaintext secret rows (telegram token, WG server
+    // key, user credentials, ...) are encrypted in place by
+    // secrets::encrypt_existing_secrets on startup (connect_db).
     Ok(())
+}
+
+/// Telegram token, decrypted when stored encrypted. Empty on decrypt
+/// failure (logged) so notifications become a no-op instead of sending
+/// ciphertext to the Bot API.
+pub async fn telegram_token(pool: &SqlitePool) -> String {
+    let stored = get(pool, "telegram_token").await;
+    match crate::secrets::decrypt_secret(&stored) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!("telegram token unavailable: {e}");
+            String::new()
+        }
+    }
+}
+
+/// WireGuard server private key (base64), decrypted when stored
+/// encrypted. Error is clear (wrong/missing key, tamper) — callers
+/// generating configs must surface it, not emit an empty key.
+pub async fn wg_server_private(pool: &SqlitePool) -> Result<String, String> {
+    crate::secrets::decrypt_secret(&get(pool, "wg_server_private").await)
+        .map_err(|e| format!("wg_server_private: {e}"))
 }
 
 pub async fn get_all(pool: &SqlitePool) -> HashMap<String, String> {
@@ -234,7 +274,9 @@ pub fn public_view(map: &HashMap<String, String>, fallback_panel_port: u16) -> s
         flat.insert(format!("{p}_port"), serde_json::json!(v));
     }
     let host = map.get("host").cloned().unwrap_or_else(|| "example.com".into());
-    let token_set = !map.get("telegram_token").map(|s| s.is_empty()).unwrap_or(true);
+    let stored_token = map.get("telegram_token").cloned().unwrap_or_default();
+    let token_set = !stored_token.is_empty();
+    let plain_token = crate::secrets::decrypt_secret(&stored_token).unwrap_or_default();
     let panel_port = map.get("panel_port").and_then(|s| s.parse::<i64>().ok())
         .filter(|p| (1..=65535).contains(p)).unwrap_or(fallback_panel_port as i64);
     let mut view = serde_json::json!({
@@ -243,10 +285,33 @@ pub fn public_view(map: &HashMap<String, String>, fallback_panel_port: u16) -> s
         "panel_port": panel_port,
         "language": map.get("language").cloned().unwrap_or_else(|| "fa".into()),
         "ports": ports,
-        "telegram_token": mask(map.get("telegram_token").map(|s| s.as_str()).unwrap_or("")),
+        "telegram_token": mask(&plain_token),
         "telegram_token_set": token_set,
         "telegram_token_configured": token_set,
         "telegram_chat_id": map.get("telegram_chat_id").cloned().unwrap_or_default(),
+        "tls_cert_path": map.get("tls_cert_path").cloned().unwrap_or_default(),
+        // Only whether an ingest token exists — never the token/hash.
+        "telemetry_token_configured": map.get("telemetry_ingest_token_hash")
+            .is_some_and(|v| !v.is_empty()),
+        "timezone": map.get("timezone").cloned().unwrap_or_else(|| "Asia/Tehran".into()),
+        "panel_https": map.get("panel_https").map(|v| v == "1" || v == "true").unwrap_or(false),
+        "backup_schedule_enabled": map.get("backup_schedule_enabled")
+            .map(|v| v == "1" || v == "true").unwrap_or(false),
+        "backup_interval_hours": map.get("backup_interval_hours")
+            .and_then(|v| v.parse::<i64>().ok()).filter(|v| (1..=720).contains(v)).unwrap_or(24),
+        "backup_retention_count": map.get("backup_retention_count")
+            .and_then(|v| v.parse::<i64>().ok()).filter(|v| (1..=100).contains(v)).unwrap_or(7),
+        "backup_last_run_at": map.get("backup_last_run_at")
+            .and_then(|v| v.parse::<i64>().ok()).unwrap_or(0),
+        "backup_encryption_configured": crate::secrets::backup_encryption_configured(),
+        "secret_encryption_configured": crate::secrets::secret_encryption_configured(),
+        "data_retention_days": map.get("data_retention_days")
+            .and_then(|v| v.parse::<i64>().ok()).filter(|v| (0..=3650).contains(v)).unwrap_or(90),
+        "update_url": map.get("update_url").cloned().unwrap_or_default(),
+        "version": crate::VERSION,
+        "notifications": NOTIFY_EVENTS.iter()
+            .map(|e| (e.to_string(), serde_json::json!(notify_enabled(map, e))))
+            .collect::<serde_json::Map<String, serde_json::Value>>(),
     });
     for (k, v) in flat { view[k] = v; }
     let geo = crate::geo::from_map(map);
@@ -279,7 +344,6 @@ pub struct UpdateSettings {
     pub hysteria2_port: Option<i64>,
     pub wireguard_port: Option<i64>,
     pub mtproto_port: Option<i64>,
-    pub openvpn_port: Option<i64>,
     /// omit = keep, "" = clear, non-empty = set
     pub telegram_token: Option<String>,
     pub telegram_bot_token: Option<String>,
@@ -291,6 +355,19 @@ pub struct UpdateSettings {
     pub geo_country_name: Option<String>,
     pub geo_city: Option<String>,
     pub geo_manual: Option<bool>,
+    /// Optional TLS certificate path for expiry monitoring ("" clears).
+    pub tls_cert_path: Option<String>,
+    pub timezone: Option<String>,
+    pub panel_https: Option<bool>,
+    pub backup_schedule_enabled: Option<bool>,
+    pub backup_interval_hours: Option<i64>,
+    pub backup_retention_count: Option<i64>,
+    pub data_retention_days: Option<i64>,
+    /// Optional HTTPS URL returning {"version": "x.y.z"} (or plain text)
+    /// for the update check; "" clears. No default — never guessed.
+    pub update_url: Option<String>,
+    /// Notification toggles by event name (see NOTIFY_EVENTS).
+    pub notifications: Option<HashMap<String, bool>>,
 }
 
 pub async fn update_settings(
@@ -328,7 +405,7 @@ pub async fn update_settings(
         ("vless", body.vless_port), ("vmess", body.vmess_port),
         ("trojan", body.trojan_port), ("shadowsocks", body.shadowsocks_port),
         ("hysteria2", body.hysteria2_port), ("wireguard", body.wireguard_port),
-        ("mtproto", body.mtproto_port), ("openvpn", body.openvpn_port),
+        ("mtproto", body.mtproto_port),
     ] {
         if let Some(port) = port { port_updates.push((proto, port)); }
     }
@@ -340,7 +417,11 @@ pub async fn update_settings(
     }
     if let Some(t) = body.telegram_bot_token.as_ref().or(body.telegram_token.as_ref()) {
         // Ignore masked echo-backs from the UI
-        if !t.starts_with('•') { set(&pool, "telegram_token", t.trim()).await?; }
+        if !t.starts_with('•') {
+            let stored = crate::secrets::encrypt_secret(t.trim())
+                .map_err(ApiError::internal)?;
+            set(&pool, "telegram_token", &stored).await?;
+        }
     }
     if let Some(c) = &body.telegram_chat_id { set(&pool, "telegram_chat_id", c.trim()).await?; }
     if body.geo_country_code.is_some() || body.geo_country_name.is_some()
@@ -370,8 +451,124 @@ pub async fn update_settings(
             set(&pool, "geo_checked_at", &crate::now().to_string()).await?;
         }
     }
+    if let Some(path) = &body.tls_cert_path {
+        let path = path.trim();
+        if path.len() > 512 || path.contains(['\n', '\r', '\0']) {
+            return Err(ApiError::bad("invalid tls_cert_path"));
+        }
+        set(&pool, "tls_cert_path", path).await?;
+    }
+    if let Some(tz) = &body.timezone {
+        let tz = tz.trim();
+        if tz.is_empty() || tz.len() > 64
+            || !tz.chars().all(|c| c.is_ascii_alphanumeric() || "/_+-".contains(c)) {
+            return Err(ApiError::bad("invalid timezone"));
+        }
+        set(&pool, "timezone", tz).await?;
+    }
+    if let Some(v) = body.panel_https {
+        set(&pool, "panel_https", if v { "1" } else { "0" }).await?;
+    }
+    if let Some(v) = body.backup_schedule_enabled {
+        set(&pool, "backup_schedule_enabled", if v { "1" } else { "0" }).await?;
+    }
+    if let Some(v) = body.backup_interval_hours {
+        if !(1..=720).contains(&v) {
+            return Err(ApiError::bad("backup_interval_hours out of range (1..=720)"));
+        }
+        set(&pool, "backup_interval_hours", &v.to_string()).await?;
+    }
+    if let Some(v) = body.backup_retention_count {
+        if !(1..=100).contains(&v) {
+            return Err(ApiError::bad("backup_retention_count out of range (1..=100)"));
+        }
+        set(&pool, "backup_retention_count", &v.to_string()).await?;
+    }
+    if let Some(v) = body.data_retention_days {
+        if !(0..=3650).contains(&v) {
+            return Err(ApiError::bad("data_retention_days out of range (0=keep forever)"));
+        }
+        set(&pool, "data_retention_days", &v.to_string()).await?;
+    }
+    if let Some(url) = &body.update_url {
+        let url = url.trim();
+        if !url.is_empty() && (!url.starts_with("https://") || url.len() > 512
+            || url.contains(char::is_whitespace)) {
+            return Err(ApiError::bad("update_url must be an https:// URL or empty"));
+        }
+        set(&pool, "update_url", url).await?;
+    }
+    if let Some(notifications) = &body.notifications {
+        for (event, enabled) in notifications {
+            if !NOTIFY_EVENTS.contains(&event.as_str()) {
+                return Err(ApiError::bad(format!("unknown notification event {event}")));
+            }
+            set(&pool, &format!("notify_{event}"), if *enabled { "1" } else { "0" }).await?;
+        }
+    }
     audit::log(&pool, Some(ctx.admin_id), "settings.update", "settings", "").await;
     Ok(Json(public_view(&get_all(&pool).await, state.panel_port)))
+}
+
+/// Compare dotted numeric versions ("1.2.3" vs "1.10.0"); leading "v"
+/// and suffixes ("-beta") are ignored. None when unparseable.
+pub fn compare_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    let parse = |v: &str| -> Option<Vec<i64>> {
+        let v = v.trim().trim_start_matches('v');
+        let core = v.split(['-', '+']).next().unwrap_or("");
+        if core.is_empty() { return None; }
+        core.split('.').map(|part| part.parse::<i64>().ok()).collect()
+    };
+    let (a, b) = (parse(a)?, parse(b)?);
+    for i in 0..a.len().max(b.len()) {
+        let ord = a.get(i).copied().unwrap_or(0).cmp(&b.get(i).copied().unwrap_or(0));
+        if ord != std::cmp::Ordering::Equal { return Some(ord); }
+    }
+    Some(std::cmp::Ordering::Equal)
+}
+
+/// GET /api/version — local version always; latest only when the
+/// operator configured `update_url` (https, returns {"version":...}
+/// or plain text). Without a URL nothing is guessed: latest=null.
+pub async fn version_check(State(state): State<crate::AppState>)
+    -> ApiResult<Json<serde_json::Value>>
+{
+    let pool = state.pool().await;
+    let url = get(&pool, "update_url").await;
+    if url.is_empty() {
+        return Ok(Json(serde_json::json!({
+            "version": crate::VERSION, "update_configured": false,
+            "latest_version": null, "update_available": null,
+            "note": "set update_url in settings to enable update checks",
+        })));
+    }
+    let fetched = async {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5)).build()
+            .map_err(|e| e.to_string())?;
+        let resp = client.get(&url).send().await.map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("update URL returned HTTP {}", resp.status()));
+        }
+        resp.text().await.map_err(|e| e.to_string())
+    }.await;
+    match fetched {
+        Ok(text) => {
+            let latest = serde_json::from_str::<serde_json::Value>(&text).ok()
+                .and_then(|v| v["version"].as_str().map(|s| s.to_string()))
+                .unwrap_or_else(|| text.trim().to_string());
+            let available = compare_versions(&latest, crate::VERSION)
+                .map(|o| o == std::cmp::Ordering::Greater);
+            Ok(Json(serde_json::json!({
+                "version": crate::VERSION, "update_configured": true,
+                "latest_version": latest, "update_available": available,
+            })))
+        }
+        Err(e) => Ok(Json(serde_json::json!({
+            "version": crate::VERSION, "update_configured": true,
+            "latest_version": null, "update_available": null, "error": e,
+        }))),
+    }
 }
 
 #[cfg(test)]
@@ -427,4 +624,30 @@ mod tests {
         assert_eq!(j["status"], "disabled");
         assert_eq!(j["settings"]["host"], "cdn.example.com");
     }
+    #[test]
+    fn public_view_stage6_fields_and_notifications() {
+        let mut map = HashMap::new();
+        map.insert("notify_disk".to_string(), "0".to_string());
+        map.insert("backup_schedule_enabled".to_string(), "1".to_string());
+        map.insert("backup_interval_hours".to_string(), "12".to_string());
+        let v = public_view(&map, 8080);
+        assert_eq!(v["timezone"], "Asia/Tehran");
+        assert_eq!(v["backup_schedule_enabled"], true);
+        assert_eq!(v["backup_interval_hours"], 12);
+        assert_eq!(v["backup_retention_count"], 7);
+        assert_eq!(v["data_retention_days"], 90);
+        assert_eq!(v["notifications"]["disk"], false);
+        assert_eq!(v["notifications"]["expiry"], true);
+        assert_eq!(v["version"], crate::VERSION);
+    }
+    #[test]
+    fn version_comparison() {
+        use std::cmp::Ordering::*;
+        assert_eq!(compare_versions("0.2.0", "0.1.0"), Some(Greater));
+        assert_eq!(compare_versions("v1.0.0", "1.0.0"), Some(Equal));
+        assert_eq!(compare_versions("1.10.0", "1.9.9"), Some(Greater));
+        assert_eq!(compare_versions("0.1", "0.1.0"), Some(Equal));
+        assert_eq!(compare_versions("junk", "1.0.0"), None);
+    }
+
 }

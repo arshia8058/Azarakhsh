@@ -13,7 +13,11 @@ pub fn manifest_path(backup_file: &FsPath) -> PathBuf {
 }
 
 pub fn new_backup_filename() -> String {
-    format!("vireon-backup-{}-{}.db", now(), crate::random_hex(3))
+    if crate::secrets::backup_encryption_configured() {
+        format!("vireon-backup-{}-{}.db.enc", now(), crate::random_hex(3))
+    } else {
+        format!("vireon-backup-{}-{}.db", now(), crate::random_hex(3))
+    }
 }
 
 pub async fn create_backup(pool: &SqlitePool, db_path: &FsPath, backup_dir: &FsPath)
@@ -31,11 +35,22 @@ pub async fn create_backup_named(pool: &SqlitePool, db_path: &FsPath, backup_dir
     let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)").execute(pool).await;
     let filename = filename.to_string();
     let dest = backup_dir.join(&filename);
-    std::fs::copy(db_path, &dest).map_err(|e| ApiError::internal(format!("backup copy: {e}")))?;
-    let bytes = std::fs::read(&dest).map_err(|e| ApiError::internal(e.to_string()))?;
+    let db_bytes = std::fs::read(db_path)
+        .map_err(|e| ApiError::internal(format!("backup read: {e}")))?;
+    // Stage 6: real AEAD encryption when VIREON_BACKUP_PASSPHRASE is set;
+    // plaintext + sha256 integrity manifest otherwise (never fake crypto).
+    let (bytes, encrypted) = crate::secrets::maybe_encrypt_backup(&db_bytes)
+        .map_err(ApiError::internal)?;
+    std::fs::write(&dest, &bytes).map_err(|e| ApiError::internal(format!("backup write: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600));
+    }
     let sha = sha256_hex(&bytes);
     let manifest = json!({"app": "vireon", "version": 1, "filename": filename,
-        "created_at": now(), "size_bytes": bytes.len(), "sha256": sha});
+        "created_at": now(), "size_bytes": bytes.len(), "sha256": sha,
+        "db_sha256": sha256_hex(&db_bytes), "encrypted": encrypted});
     std::fs::write(manifest_path(&dest), manifest.to_string())
         .map_err(|e| ApiError::internal(e.to_string()))?;
     Ok((filename, bytes.len() as i64, sha))
@@ -44,6 +59,26 @@ pub async fn create_backup_named(pool: &SqlitePool, db_path: &FsPath, backup_dir
 /// Validate a backup file (raw .db or .tar.gz bundle): manifest hash +
 /// integrity_check + required tables present. Returns manifest JSON.
 pub async fn validate_backup_file(file: &FsPath) -> ApiResult<Value> {
+    if !file.exists() { return Err(ApiError::not_found("backup file missing")); }
+    let head = std::fs::read(file).map_err(|e| ApiError::internal(e.to_string()))?;
+    if crate::secrets::is_encrypted_backup(&head) {
+        // Manifest (when present) hashes the encrypted file bytes.
+        let mp = manifest_path(file);
+        let mut manifest = json!({"filename": file.file_name().unwrap_or_default().to_string_lossy(),
+            "size_bytes": head.len(), "sha256": sha256_hex(&head), "encrypted": true});
+        if mp.exists() {
+            let text = std::fs::read_to_string(&mp).map_err(|e| ApiError::internal(e.to_string()))?;
+            let m: Value = serde_json::from_str(&text).map_err(|_| ApiError::bad("bad manifest"))?;
+            if m["sha256"].as_str() != Some(sha256_hex(&head).as_str()) {
+                return Err(ApiError::bad("backup hash mismatch (corrupt or tampered)"));
+            }
+            manifest = m;
+        }
+        let (db_bytes, _) = extract_db(file)?;
+        let dir = file.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+        validate_db_bytes(&db_bytes, &dir).await?;
+        return Ok(manifest);
+    }
     if is_bundle_file(file) {
         let (db_bytes, manifest) = extract_db(file)?;
         let dir = file.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
@@ -85,6 +120,15 @@ async fn validate_raw_db_file(file: &FsPath) -> ApiResult<Value> {
             .bind(table).fetch_one(&pool).await.unwrap_or(0);
         if n == 0 { pool.close().await; return Err(ApiError::bad(format!("backup missing table {table}"))); }
     }
+    // Encrypted-at-rest secrets must decrypt with the configured
+    // server key; reject here, before any live DB is replaced, so
+    // restoring an encrypted backup without its key fails cleanly
+    // instead of bricking the panel on next startup.
+    if let Err(e) = crate::secrets::verify_encrypted_secrets(&pool).await {
+        pool.close().await;
+        return Err(ApiError::bad(format!(
+            "backup secrets cannot be decrypted with the configured              server key (restore the matching secret key file first): {e}")));
+    }
     pool.close().await;
     Ok(manifest)
 }
@@ -119,6 +163,8 @@ fn row_json(r: &sqlx::sqlite::SqliteRow) -> Value {
     json!({"id": id, "filename": filename, "name": filename,
         "size_bytes": size, "sha256": r.get::<String,_>("sha256"),
         "note": r.get::<String,_>("note"), "created_at": r.get::<i64,_>("created_at"),
+        "kind": r.try_get::<String,_>("kind").unwrap_or_else(|_| "manual".into()),
+        "encrypted": r.try_get::<i64,_>("encrypted").unwrap_or(0) != 0,
         "status": if size > 0 { "ok" } else { "pending" },
         "download_url": format!("/api/backups/{id}/download")})
 }
@@ -131,16 +177,18 @@ pub async fn create(State(state): State<AppState>, Extension(ctx): Extension<Adm
     // record (otherwise restoring it would erase the backup history).
     let filename = new_backup_filename();
     let created_at = now();
-    let id = sqlx::query("INSERT INTO backups(filename,created_at) VALUES(?,?)")
+    let id = sqlx::query("INSERT INTO backups(filename,created_at,kind) VALUES(?,?,'manual')")
         .bind(&filename).bind(created_at).execute(&pool).await?.last_insert_rowid();
     let (filename, size, sha) =
         create_backup_named(&pool, &state.db_path, &state.backup_dir, &filename).await?;
-    sqlx::query("UPDATE backups SET size_bytes=?,sha256=? WHERE id=?")
-        .bind(size).bind(&sha).bind(id).execute(&pool).await?;
+    let encrypted = crate::secrets::backup_encryption_configured();
+    sqlx::query("UPDATE backups SET size_bytes=?,sha256=?,encrypted=? WHERE id=?")
+        .bind(size).bind(&sha).bind(encrypted as i64).bind(id).execute(&pool).await?;
     audit::log(&pool, Some(ctx.admin_id), "backup.create", &filename, "").await;
     telegram::notify(&state, format!("💾 بکاپ ساخته شد: {filename}")).await;
     Ok(Json(json!({"id": id, "filename": filename, "name": filename,
         "size_bytes": size, "sha256": sha, "created_at": created_at, "status": "ok",
+        "kind": "manual", "encrypted": encrypted,
         "download_url": format!("/api/backups/{id}/download")})))
 }
 
@@ -219,6 +267,30 @@ pub async fn delete(
     let _ = std::fs::remove_file(manifest_path(&file));
     audit::log(&pool, Some(ctx.admin_id), "backup.delete", &filename, "").await;
     Ok(Json(json!({"ok": true})))
+}
+
+/// Retention pruning for scheduled backups: keep the newest
+/// `retention` scheduled backups (at least 1 — the last scheduled
+/// backup is never deleted), remove older scheduled rows + files.
+/// Manual/CLI backups are never pruned by the scheduler.
+pub async fn prune_scheduled_backups(pool: &SqlitePool, backup_dir: &FsPath,
+                                     retention: i64) -> ApiResult<i64> {
+    let keep = retention.max(1);
+    let rows = sqlx::query(
+        "SELECT id,filename FROM backups WHERE kind='scheduled'          ORDER BY created_at DESC, id DESC")
+        .fetch_all(pool).await?;
+    let mut pruned = 0i64;
+    for r in rows.iter().skip(keep as usize) {
+        let filename: String = r.get("filename");
+        if filename.contains('/') || filename.contains("..") { continue; }
+        let file = backup_dir.join(&filename);
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_file(manifest_path(&file));
+        sqlx::query("DELETE FROM backups WHERE id=?")
+            .bind(r.get::<i64, _>("id")).execute(pool).await?;
+        pruned += 1;
+    }
+    Ok(pruned)
 }
 
 // ---------- CLI backup bundle: tar.gz (manifest.json + vireon.db + config.toml) ----------
@@ -403,7 +475,9 @@ fn is_bundle_file(file: &FsPath) -> bool {
 /// bundle. Manifest sha256 (when present) is verified against the DB bytes.
 pub fn extract_db(file: &FsPath) -> ApiResult<(Vec<u8>, Value)> {
     if !file.exists() { return Err(ApiError::not_found("backup file missing")); }
-    let bytes = std::fs::read(file).map_err(|e| ApiError::internal(e.to_string()))?;
+    let raw = std::fs::read(file).map_err(|e| ApiError::internal(e.to_string()))?;
+    let (bytes, was_encrypted) = crate::secrets::maybe_decrypt_backup(&raw)
+        .map_err(ApiError::bad)?;
     if is_gzip(&bytes) || is_tar(&bytes) {
         let tar = if is_gzip(&bytes) {
             gunzip_stored(&bytes).map_err(ApiError::bad)?
@@ -432,13 +506,19 @@ pub fn extract_db(file: &FsPath) -> ApiResult<(Vec<u8>, Value)> {
     let manifest = if mp.exists() {
         let text = std::fs::read_to_string(&mp).map_err(|e| ApiError::internal(e.to_string()))?;
         let m: Value = serde_json::from_str(&text).map_err(|_| ApiError::bad("bad manifest"))?;
-        if m["sha256"].as_str() != Some(sha.as_str()) {
+        if was_encrypted {
+            if let Some(db_sha) = m["db_sha256"].as_str() {
+                if db_sha != sha {
+                    return Err(ApiError::bad("backup hash mismatch (corrupt or tampered)"));
+                }
+            }
+        } else if m["sha256"].as_str() != Some(sha.as_str()) {
             return Err(ApiError::bad("backup hash mismatch (corrupt or tampered)"));
         }
         m
     } else {
         json!({"filename": file.file_name().unwrap_or_default().to_string_lossy(),
-               "size_bytes": bytes.len(), "sha256": sha})
+               "size_bytes": bytes.len(), "sha256": sha, "encrypted": was_encrypted})
     };
     Ok((bytes, manifest))
 }
@@ -526,15 +606,18 @@ pub async fn cli_backup(cfg: &Config, output: &FsPath) -> ApiResult<PathBuf> {
     if let Some(cb) = config_bytes {
         entries.push(("config.toml".to_string(), cb));
     }
-    let bundle = gzip_stored(&tar_bytes(&entries, now()).map_err(ApiError::internal)?);
+    let bundle_plain = gzip_stored(&tar_bytes(&entries, now()).map_err(ApiError::internal)?);
+    let (bundle, bundle_encrypted) = crate::secrets::maybe_encrypt_backup(&bundle_plain)
+        .map_err(ApiError::internal)?;
     write_atomic(output, &bundle)?;
     // Read back and verify hash + structure before declaring success.
     let (check_bytes, _) = extract_db(output)?;
     validate_db_bytes(&check_bytes, &cfg.backup_dir).await?;
 
     if let Some(id) = row_id {
-        let _ = sqlx::query("UPDATE backups SET size_bytes=?,sha256=? WHERE id=?")
-            .bind(bundle.len() as i64).bind(sha256_hex(&bundle)).bind(id)
+        let _ = sqlx::query("UPDATE backups SET size_bytes=?,sha256=?,encrypted=? WHERE id=?")
+            .bind(bundle.len() as i64).bind(sha256_hex(&bundle))
+            .bind(bundle_encrypted as i64).bind(id)
             .execute(&pool).await;
     }
     audit::log(&pool, None, "backup.create", &filename, "cli").await;
@@ -648,6 +731,35 @@ mod bundle_tests {
         assert_eq!(back[1].0, "vireon.db");
         assert_eq!(back[1].1, big);
         assert_eq!(back[2].1, b"[panel]\nport = 8080\n");
+    }
+
+    #[tokio::test]
+    async fn encrypted_backup_roundtrip_via_env() {
+        // Env is process-global; this is the only lib test using it.
+        std::env::set_var("VIREON_BACKUP_PASSPHRASE", "test-passphrase-123");
+        let dir = std::env::temp_dir().join(format!(
+            "vireon-enc-test-{}-{}", std::process::id(), crate::random_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("vireon.db");
+        let pool = crate::connect_db(&db).await.unwrap();
+        let (filename, _size, _sha) =
+            create_backup(&pool, &db, &dir.join("backups")).await.unwrap();
+        assert!(filename.ends_with(".db.enc"), "{filename}");
+        let file = dir.join("backups").join(&filename);
+        let raw = std::fs::read(&file).unwrap();
+        assert!(crate::secrets::is_encrypted_backup(&raw));
+        assert!(!raw.windows(6).any(|w| w == b"SQLite"), "no plaintext header");
+        // Validate + extract work with the passphrase set.
+        let manifest = validate_backup_file(&file).await.unwrap();
+        assert_eq!(manifest["encrypted"], true);
+        let (db_bytes, _) = extract_db(&file).unwrap();
+        assert!(db_bytes.starts_with(b"SQLite format 3"));
+        // Without the passphrase it is a clear error, not plaintext.
+        std::env::remove_var("VIREON_BACKUP_PASSPHRASE");
+        let err = extract_db(&file).unwrap_err();
+        assert!(err.1.contains("VIREON_BACKUP_PASSPHRASE"), "{}", err.1);
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

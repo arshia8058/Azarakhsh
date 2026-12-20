@@ -31,7 +31,6 @@ may be read as "this protocol works end to end".
 | Hysteria2 | config generation | validated (unit/structural) | **pending** owner-approved server | No |
 | WireGuard | config generation | validated (unit/structural) | **pending** owner-approved server | No |
 | MTProto | config generation | validated (unit/structural) | **pending** owner-approved server | No |
-| OpenVPN (TCP) | .ovpn profile generation | validated (unit/structural) | **pending** owner-approved server | No |
 
 ## What "validated" means here
 
@@ -126,39 +125,6 @@ healthy (HY2 server-side E2E 179-197ms while the phone client got -1).
   server-side WS endpoint this option alone does not connect.
 - WS/TLS protocols (VLESS/VMess/Trojan on 443) remain the most reliable
   on Iranian networks; UDP protocols are best-effort per ISP.
-
-## OpenVPN (TCP) (2026-12-20)
-
-Panel support added: OpenVPN is the 8th protocol, TCP transport only
-(UDP is blocked/throttled on the target networks; TCP can share the
-allocated TCP port path like the other TCP protocols).
-
-- **Credential**: per-user password generated at user creation
-  (backfilled for existing users on startup); username is the panel
-  username, auth is `auth-user-pass`.
-- **Settings** (Protocols page / `PUT /api/protocols/openvpn`):
-  host, port (default 1194), transport `tcp`, `ca_cert` (CA PEM,
-  embedded in the profile), `cipher` (default `AES-256-GCM`),
-  `auth_digest` (default `SHA256`).
-- **Delivery**: file-based, no share link. The subscription page shows
-  a «دانلود فایل OpenVPN» card and `GET /sub/:token/openvpn.ovpn`
-  returns the profile (`proto tcp-client`, `remote-cert-tls server`,
-  embedded `<ca>` + inline `<auth-user-pass>`) — only for the token's
-  own active user, and only once a CA is configured (no broken
-  download without one; diagnostics warns while `ca_cert` is empty).
-  The base64 subscription stays link-only (7 lines) so proxy clients
-  are not broken by a non-link entry.
-- **Server side**: generated server config shape is available at
-  `GET /api/protocols/openvpn/server-config` (type `openvpn`,
-  `proto tcp-server`, users with panel passwords, CA/cert/key paths
-  under `/etc/vireon/`). The installer does **not** install an OpenVPN
-  core; the operator must run one with the same CA/cipher/auth and a
-  user-pass verifier matching panel credentials, service name
-  `vireon-openvpn`.
-- **Honest status**: config generation + structural validation only.
-  Real E2E (core accepts config, client connects over TCP, traffic +
-  expiry/volume enforcement) is **pending** an owner-approved server
-  test, same as the other protocols.
 
 ## Inbounds (professional panels) / Hysteria2 removed
 

@@ -40,6 +40,56 @@ Protocol-level status is in `docs/PROTOCOLS.md`; install steps in
   `--purge-data` plus a second typed confirmation, `PURGE`. Non-interactive
   use requires the matching `VIREON_CONFIRM_*` environment variables.
 
+## Panel security (Stages 6-7)
+
+- **Login lockout is persistent.** Failed logins are recorded in the
+  `login_attempts` table; 5 failures in 5 minutes for the same
+  username+IP lock further attempts (HTTP 429) across restarts.
+  Failed/locked logins are audit-logged, and lockout can notify via
+  Telegram (`login_failed` toggle). Client IP comes from the first
+  `X-Forwarded-For` hop — only trustworthy if your reverse proxy
+  sets/overwrites that header; otherwise lockout is per-username.
+- **Sessions are manageable.** Owner sees all admin sessions, admin
+  only their own; one session can be revoked, and force-logout kills
+  all sessions of an account (owner for others, admin only self).
+- **Secure cookie** is set when the request arrives with
+  `X-Forwarded-Proto: https` or the `panel_https` setting is on.
+- **Security headers** on every response: `X-Content-Type-Options:
+  nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, a same-origin
+  CSP (inline script/style allowed for the subscription page), and
+  `Permissions-Policy` disabling camera/microphone/geolocation.
+- **General API rate limit** per session/IP (default 600/min,
+  `VIREON_API_RATE_LIMIT_PER_MIN`), in-memory.
+- **DB secrets encryption at rest**: user protocol credentials
+  (WireGuard client private keys, trojan/shadowsocks/mtproto
+  passwords, vless/vmess UUIDs), the WireGuard server private key,
+  the telegram token, per-protocol obfs passwords and reality
+  private keys are stored as ChaCha20-Poly1305 AEAD ciphertext
+  (`enc:v1:…`) when a server key is configured, and existing
+  plaintext rows are encrypted in place on startup (idempotent;
+  the DB file is then rewritten so plaintext does not linger in
+  WAL/freelist pages). Key source: `VIREON_SECRET_KEY` env (prefer
+  64 hex chars = 32 random bytes), else `VIREON_SECRET_FILE`, else
+  the config file's `secret_file` — the installer-generated
+  `/etc/vireon/secret.key`, so installer deployments encrypt by
+  default. A configured-but-unreadable key file, a wrong key, a
+  missing key with encrypted rows present, or a tampered
+  ciphertext aborts startup with a clear error — never a silent
+  plaintext fallback. With no key configured at all, secrets stay
+  plaintext in the DB (masked in the API) and a startup warning is
+  logged — then DB file permissions (data dir 0750, backups 0600)
+  are the only protection. **Losing the key makes encrypted
+  credentials unrecoverable** (users would need new credentials):
+  keep a copy of the key file separate from DB backups. Backups
+  never include the key file, and restoring an encrypted DB
+  without its key is rejected before the live DB is replaced.
+  Backups taken before encryption was enabled still contain
+  plaintext secrets — rotate/delete them.
+- **Encrypted backups**: with `VIREON_BACKUP_PASSPHRASE` set, panel,
+  scheduled and CLI backups are Argon2id + ChaCha20-Poly1305
+  encrypted; restoring needs the same passphrase. Without it, backups
+  carry a SHA-256 integrity manifest only — integrity, not secrecy.
+
 ## Operator responsibilities
 
 - **HTTPS.** The panel serves plain HTTP on its port. Before exposing it to
@@ -58,9 +108,10 @@ Protocol-level status is in `docs/PROTOCOLS.md`; install steps in
   `docs/ARCHITECTURE.md`).
 - **Backups.** `vireonctl backup` produces a local file under
   `/var/lib/vireon/backups`. Copy backups off the server and protect them
-  like credentials — they contain user data and protocol secrets. Encrypt
-  backups before storing them anywhere shared. Test restores before you
-  need them.
+  like credentials — they contain user data and protocol secrets. Set
+  `VIREON_BACKUP_PASSPHRASE` for encrypted backups (or encrypt before
+  storing anywhere shared), keep the passphrase separate, and test
+  restores before you need them.
 - **Updates.** Keep Ubuntu patched (`apt-get upgrade`), and update Vireon
   with `vireonctl update` from a checksum-verified source.
 - **Logs.** `vireonctl logs` reads the journal. Audit logs of admin actions

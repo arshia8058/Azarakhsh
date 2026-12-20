@@ -24,7 +24,7 @@ Field aliases (snake/camel, several synonyms) are normalised in `src/lib/api.ts`
 - `GET /users/:id` → user fields (or `{user}`) + `subscription:{url}`/`subscription_url`,
   `configs:[{protocol,config|link,status|enabled}]`, `activity:[{type,message,created_at}]`
 - `GET /protocols` → `[{id,enabled,status,settings:{port,transport,security,path,host}}]`
-  (7 known protocols always rendered; missing ones show disabled)
+  (6 known protocols always rendered; missing ones show disabled)
 - `PUT /protocols/:id` `{enabled, settings:{…}, …settings}` (flattened copy included for tolerance)
 - `GET /subscriptions` → `[{id,user_name|user_id,status|revoked,url?,updated_at}]`
 - `POST /subscriptions/:id/rotate` → may return new `{url}` (shown once, kept in UI state)

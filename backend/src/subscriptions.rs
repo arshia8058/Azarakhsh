@@ -1,4 +1,4 @@
-use crate::{audit, auth::AdminCtx, dashboard, geo, now, protocols, random_hex, settings,
+use crate::{audit, auth::AdminCtx, dashboard, geo, now, protocols, random_hex, secrets, settings,
             sha256_hex, users, ApiError, ApiResult, AppState};
 use axum::{extract::{Path, Query, State}, http::{header, HeaderMap, StatusCode},
            response::{IntoResponse, Response}, Extension, Json};
@@ -33,22 +33,36 @@ pub async fn rotate(
     State(state): State<AppState>, Extension(ctx): Extension<AdminCtx>, Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
     let pool = state.pool().await;
-    users::fetch_user(&pool, id).await?;
+    let user = users::fetch_user_scoped(&pool, &ctx, id).await?;
     let token = issue_token(&pool, id).await?;
     audit::log(&pool, Some(ctx.admin_id), "subscription.rotate", &id.to_string(), "").await;
+    users::log_event(&pool, Some(id), user["username"].as_str().unwrap_or(""), Some(&ctx),
+        "subscription_rotate", "").await;
     Ok(Json(json!({"token": token, "url": format!("/sub/{token}"),
                    "subscription_url": format!("/sub/{token}")})))
 }
 
 /// GET /api/subscriptions — admin list. Tokens are stored hashed, so no
 /// token/url is (or can be) included; rotate returns the new url once.
-pub async fn list_subscriptions(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+pub async fn list_subscriptions(State(state): State<AppState>, Extension(ctx): Extension<AdminCtx>)
+    -> ApiResult<Json<Value>>
+{
+    if ctx.is_viewer() { return Err(ApiError::forbidden("viewers cannot access subscriptions")); }
     let pool = state.pool().await;
-    let rows = sqlx::query(
-        "SELECT s.id AS id, s.user_id AS user_id, u.username AS user_name, \
-                s.revoked AS revoked, s.created_at AS created_at, s.rotated_at AS rotated_at \
-         FROM subscriptions s JOIN users u ON u.id = s.user_id ORDER BY s.id")
-        .fetch_all(&pool).await?;
+    let rows = if ctx.is_operator() {
+        sqlx::query(
+            "SELECT s.id AS id, s.user_id AS user_id, u.username AS user_name, \
+                    s.revoked AS revoked, s.created_at AS created_at, s.rotated_at AS rotated_at \
+             FROM subscriptions s JOIN users u ON u.id = s.user_id \
+             WHERE u.owner_admin_id=? ORDER BY s.id")
+            .bind(ctx.admin_id).fetch_all(&pool).await?
+    } else {
+        sqlx::query(
+            "SELECT s.id AS id, s.user_id AS user_id, u.username AS user_name, \
+                    s.revoked AS revoked, s.created_at AS created_at, s.rotated_at AS rotated_at \
+             FROM subscriptions s JOIN users u ON u.id = s.user_id ORDER BY s.id")
+            .fetch_all(&pool).await?
+    };
     let items: Vec<Value> = rows.iter().map(|r| {
         let revoked = r.get::<i64, _>("revoked") != 0;
         let created: i64 = r.get("created_at");
@@ -79,7 +93,10 @@ pub async fn rotate_by_id(
 ) -> ApiResult<Json<Value>> {
     let pool = state.pool().await;
     let user_id = subscription_user_id(&pool, id).await?;
+    let user = users::fetch_user_scoped(&pool, &ctx, user_id).await?;
     let token = issue_token(&pool, user_id).await?;
+    users::log_event(&pool, Some(user_id), user["username"].as_str().unwrap_or(""), Some(&ctx),
+        "subscription_rotate", "").await;
     audit::log(&pool, Some(ctx.admin_id), "subscription.rotate", &user_id.to_string(), "").await;
     Ok(Json(json!({"id": id, "user_id": user_id, "token": token,
                    "url": format!("/sub/{token}"),
@@ -92,7 +109,10 @@ pub async fn revoke_by_id(
 ) -> ApiResult<Json<Value>> {
     let pool = state.pool().await;
     let user_id = subscription_user_id(&pool, id).await?;
+    let user = users::fetch_user_scoped(&pool, &ctx, user_id).await?;
     sqlx::query("UPDATE subscriptions SET revoked=1 WHERE id=?").bind(id).execute(&pool).await?;
+    users::log_event(&pool, Some(user_id), user["username"].as_str().unwrap_or(""), Some(&ctx),
+        "subscription_revoke", "").await;
     audit::log(&pool, Some(ctx.admin_id), "subscription.revoke", &user_id.to_string(), "").await;
     Ok(Json(json!({"ok": true, "id": id, "user_id": user_id, "status": "revoked"})))
 }
@@ -101,34 +121,51 @@ pub async fn revoke(
     State(state): State<AppState>, Extension(ctx): Extension<AdminCtx>, Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
     let pool = state.pool().await;
-    users::fetch_user(&pool, id).await?;
+    let user = users::fetch_user_scoped(&pool, &ctx, id).await?;
     sqlx::query("UPDATE subscriptions SET revoked=1 WHERE user_id=?").bind(id).execute(&pool).await?;
     audit::log(&pool, Some(ctx.admin_id), "subscription.revoke", &id.to_string(), "").await;
+    users::log_event(&pool, Some(id), user["username"].as_str().unwrap_or(""), Some(&ctx),
+        "subscription_revoke", "").await;
     Ok(Json(json!({"ok": true})))
 }
 
-pub async fn get_status(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+pub async fn get_status(State(state): State<AppState>, Extension(ctx): Extension<AdminCtx>,
+                        Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+    if ctx.is_viewer() { return Err(ApiError::forbidden("viewers cannot access subscriptions")); }
     let pool = state.pool().await;
-    users::fetch_user(&pool, id).await?;
+    users::fetch_user_scoped(&pool, &ctx, id).await?;
     Ok(Json(status_json(&pool, id).await))
 }
 
-async fn wg_server_public(pool: &SqlitePool) -> String {
-    let priv_b64 = settings::get(pool, "wg_server_private").await;
+async fn wg_server_public(pool: &SqlitePool) -> ApiResult<String> {
+    let priv_b64 = settings::wg_server_private(pool).await
+        .map_err(ApiError::internal)?;
     let bytes = B64.decode(&priv_b64).unwrap_or_default();
-    if bytes.len() != 32 { return String::new(); }
+    if bytes.len() != 32 { return Ok(String::new()); }
     let secret = x25519_dalek::StaticSecret::from(<[u8; 32]>::try_from(bytes.as_slice()).unwrap());
-    B64.encode(x25519_dalek::PublicKey::from(&secret).as_bytes())
+    Ok(B64.encode(x25519_dalek::PublicKey::from(&secret).as_bytes()))
 }
 
 /// Build all enabled client links for a user from stored credentials + settings.
 pub async fn build_links(pool: &SqlitePool, user: &Value) -> ApiResult<Vec<(String, String)>> {
     let map = settings::get_all(pool).await;
     let host = map.get("host").cloned().unwrap_or_else(|| "example.com".into());
-    let wg_pub = wg_server_public(pool).await;
+    let wg_pub = wg_server_public(pool).await?;
     let rows = sqlx::query(
         "SELECT protocol,credential,extra_json FROM user_protocols WHERE user_id=? AND enabled=1")
         .bind(user["id"].as_i64().unwrap_or(0)).fetch_all(pool).await?;
+    // Decrypt credentials only here, where links are built. A
+    // decrypt failure (wrong/missing key, tamper) is a clear error,
+    // never a silently missing/broken config.
+    let mut credentials: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for r in &rows {
+        let proto: String = r.get("protocol");
+        let cred = secrets::decrypt_secret(&r.get::<String, _>("credential"))
+            .map_err(|e| ApiError::internal(
+                format!("credential for {proto}: {e}")))?;
+        credentials.insert(proto, cred);
+    }
     let geo = geo::from_map(&map);
     let mut out = vec![];
     // Stable protocol order; globally disabled protocols are excluded.
@@ -139,14 +176,14 @@ pub async fn build_links(pool: &SqlitePool, user: &Value) -> ApiResult<Vec<(Stri
         if let Some(r) = rows.iter().find(|r| r.get::<String, _>("protocol") == ib.protocol) {
             let extra: Value = serde_json::from_str(&r.get::<String, _>("extra_json")).unwrap_or(json!({}));
             if let Ok(link) = crate::inbounds::inbound_link(ib,
-                &r.get::<String, _>("credential"), &extra, &host, &geo) {
+                &credentials[&ib.protocol], &extra, &host, &geo) {
                 out.push((ib.protocol.clone(), link));
             }
         }
     }
     for proto in protocols::PROTOCOLS {
-        // OpenVPN is file-based; inbound protocols handled above.
-        if proto == "openvpn" || crate::inbounds::INBOUND_PROTOCOLS.contains(&proto) { continue; }
+        // Inbound protocols handled above.
+        if crate::inbounds::INBOUND_PROTOCOLS.contains(&proto) { continue; }
         let ps = settings::protocol_settings(&map, proto);
         if !ps.enabled { continue; }
         if let Some(r) = rows.iter().find(|r| r.get::<String, _>("protocol") == proto) {
@@ -160,7 +197,7 @@ pub async fn build_links(pool: &SqlitePool, user: &Value) -> ApiResult<Vec<(Stri
                 keepalive: ps.keepalive, dns: &ps.dns,
                 up_mbps: ps.up_mbps, down_mbps: ps.down_mbps,
                 obfs_password: &ps.obfs_password, wg_ws: ps.wg_ws, reality_public_key: "", reality_short_id: "" };
-            if let Ok(link) = protocols::client_link(proto, &r.get::<String, _>("credential"), &extra, &ctx) {
+            if let Ok(link) = protocols::client_link(proto, &credentials[proto], &extra, &ctx) {
                 out.push((proto.to_string(), link));
             }
         }
@@ -245,28 +282,28 @@ fn qr_svg(link: &str) -> String {
 /// admin information; configs shown are exactly this user's own links
 /// (same generation as the base64 form), each copyable one by one with
 /// its own QR code, like Arshia-Panel.
-/// OpenVPN .ovpn available for this user: protocol enabled, user
-/// credential present+enabled, and CA configured (without a CA the
-/// profile cannot verify the server, so no broken download is shown).
-pub async fn openvpn_available(pool: &SqlitePool, user: &Value) -> bool {
-    let map = settings::get_all(pool).await;
-    let ps = settings::protocol_settings(&map, "openvpn");
-    if !ps.enabled || ps.ca_cert.is_empty() { return false; }
-    sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM user_protocols WHERE user_id=? AND protocol='openvpn' AND enabled=1")
-        .bind(user["id"].as_i64().unwrap_or(0))
-        .fetch_one(pool).await.map(|n| n > 0).unwrap_or(false)
-}
-
-pub fn render_sub_page(user: &Value, links: &[(String, String)], geo: &geo::GeoInfo, token: &str, openvpn: bool) -> String {
+pub fn render_sub_page(user: &Value, links: &[(String, String)], geo: &geo::GeoInfo, token: &str) -> String {
     let username = html_escape(user["username"].as_str().unwrap_or(""));
     let status = user["status"].as_str().unwrap_or("active");
     let (status_fa, status_cls) = match status {
         "active" => ("فعال", "ok"),
         "expired" => ("منقضی", "bad"),
         "volume_exceeded" => ("اتمام حجم", "bad"),
+        "not_started" => ("هنوز شروع نشده", "bad"),
         _ => ("غیرفعال", "bad"),
     };
+    let expiry_message = user["expiry_message"].as_str().unwrap_or("");
+    let default_message = match status {
+        "expired" => "اشتراک شما منقضی شده است. برای تمدید با پشتیبانی در تماس باشید.",
+        "volume_exceeded" => "حجم اشتراک شما تمام شده است. برای افزایش حجم با پشتیبانی در تماس باشید.",
+        "not_started" => "اشتراک شما هنوز شروع نشده است؛ کانفیگ‌ها از تاریخ شروع فعال می‌شوند.",
+        "disabled" => "اشتراک شما غیرفعال است. برای فعال‌سازی با پشتیبانی در تماس باشید.",
+        _ => "",
+    };
+    let shown_message = if expiry_message.is_empty() { default_message } else { expiry_message };
+    let expiry_block = if status != "active" && !shown_message.is_empty() {
+        format!("<p class=\"muted\">{}</p>", html_escape(shown_message))
+    } else { String::new() };
     let used = user["used_bytes"].as_i64().unwrap_or(0);
     let total = user["volume_limit_bytes"].as_i64().unwrap_or(0);
     let unlimited = total == 0;
@@ -312,18 +349,26 @@ pub fn render_sub_page(user: &Value, links: &[(String, String)], geo: &geo::GeoI
                 link = html_escape(link))
         }).collect()
     };
-    let servers = if openvpn && !token.is_empty() {
-        format!(r#"{servers}<div class="cfg">
-<div class="cfg-head"><span class="cfg-name">{name}</span><span class="muted" dir="ltr">openvpn</span></div>
-<p class="muted">فایل کانفیگ OpenVPN (TCP) — در برنامه OpenVPN وارد کنید.</p>
-<div class="cfg-actions">
-<a class="ghost dl" href="/sub/{token}/openvpn.ovpn" download>دانلود فایل OpenVPN</a>
-</div></div>"#,
-            name = html_escape(&geo::config_name(geo, "openvpn")),
-            token = html_escape(token))
-    } else { servers };
     let all_links = html_escape(
         &links.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>().join("\n"));
+    // Subscription-link QR (relative path; scanners on the same origin
+    // resolve it, and the copy button gives the absolute URL).
+    let sub_qr = if token.is_empty() { String::new() } else {
+        qr_svg(&format!("/sub/{token}"))
+    };
+    let sub_qr_block = if sub_qr.is_empty() { String::new() } else {
+        format!(r#"<button type="button" class="ghost" onclick="toggleQr('sub')">QR لینک اشتراک</button>
+<div class="qr" id="qr-sub" hidden>{sub_qr}</div>"#)
+    };
+    let guides = r#"<div class="card"><h2>راهنمای نصب برنامه</h2>
+<div class="guide"><h3>📱 اندروید (Android)</h3>
+<p class="muted">برنامه <b dir="ltr">v2rayNG</b> یا <b dir="ltr">Hiddify</b> را نصب کنید، بعد «کپی لینک اشتراک» را بزنید و در برنامه از بخش افزودن اشتراک (Subscription) لینک را وارد کنید؛ یا هر کانفیگ را جدا کپی و وارد کنید.</p></div>
+<div class="guide"><h3>🍎 آیفون (iOS)</h3>
+<p class="muted">برنامه <b dir="ltr">Streisand</b> یا <b dir="ltr">Shadowrocket</b> را نصب کنید، لینک اشتراک را کپی کنید و در برنامه گزینه افزودن از کلیپ‌بورد/اشتراک را بزنید؛ یا QR هر کانفیگ را اسکن کنید.</p></div>
+<div class="guide"><h3>💻 ویندوز (Windows)</h3>
+<p class="muted">برنامه <b dir="ltr">v2rayN</b> یا <b dir="ltr">Hiddify</b> را نصب کنید، لینک اشتراک را در بخش Subscription اضافه کنید و به‌روزرسانی اشتراک را بزنید تا همه کانفیگ‌ها بیایند.</p></div>
+<p class="muted">بعد از وارد کردن اشتراک، یک کانفیگ را انتخاب و اتصال را روشن کنید. اگر کانفیگی وصل نشد، کانفیگ دیگری را امتحان کنید.</p>
+</div>"#;
     let total_s = if unlimited { "نامحدود".to_string() } else { fmt_bytes(total) };
     let remaining_s = if unlimited { "نامحدود".to_string() } else { fmt_bytes(remaining) };
     let days_s = days_left.map(|d| d.to_string()).unwrap_or_else(|| "—".into());
@@ -365,6 +410,10 @@ border-radius:14px;font-weight:800}}
 .qr svg{{max-width:200px;height:auto}}
 .actions{{display:grid;gap:10px}}
 .actions .ghost{{background:#16211a;color:#00ff8c;border:1px solid #1c2b22}}
+.guide{{background:#0e1511;border:1px solid #1c2b22;border-radius:14px;padding:12px;margin-bottom:10px}}
+.guide h3{{margin:0 0 6px;font-size:15px}}.guide p{{margin:0;line-height:1.9}}
+@media (max-width:420px){{.grid{{grid-template-columns:1fr 1fr;gap:8px}}
+.cfg-actions{{flex-wrap:wrap}}body{{padding:14px 10px}}}}
 </style></head><body><div class="wrap">
 <div style="display:flex;align-items:center;gap:12px;margin-bottom:16px">
 <svg width="48" height="48" viewBox="0 0 64 64" role="img" aria-label="Vireon"><defs><linearGradient id="vg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="rgb(0,230,118)"/><stop offset="1" stop-color="rgb(0,191,165)"/></linearGradient></defs><rect width="64" height="64" rx="16" fill="rgb(5,8,7)"/><path d="M32 7l17 6v15c0 12-7.5 21.5-17 29C22.5 49.5 15 40 15 28V13z" fill="none" stroke="url(#vg)" stroke-width="3.5" stroke-linejoin="round"/><path d="M22 22l10 19 10-19" fill="none" stroke="url(#vg)" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/><circle cx="32" cy="17" r="2.6" fill="rgb(0,230,118)"/></svg>
@@ -373,11 +422,12 @@ border-radius:14px;font-weight:800}}
 <h1 dir="ltr">{username}</h1>
 <p class="muted">اشتراک Vireon</p>
 <span class="badge {status_cls}">{status_fa}</span>
+{expiry_block}
 <div class="bar"><div class="fill"></div></div>
 <p class="muted">{used_s} از {total_s} مصرف شده ({percent:.1}٪)</p>
 </div>
 <div class="card"><div class="grid">
-<div class="kv"><div class="k">حجم کل</div><div class="v">{total_s}</div></div>
+<div class="kv"><div class="k">حجم اولیه (کل)</div><div class="v">{total_s}</div></div>
 <div class="kv"><div class="k">مصرف‌شده</div><div class="v">{used_s}</div></div>
 <div class="kv"><div class="k">باقی‌مانده</div><div class="v">{remaining_s}</div></div>
 <div class="kv"><div class="k">کانفیگ فعال</div><div class="v">{config_count}</div></div>
@@ -385,13 +435,17 @@ border-radius:14px;font-weight:800}}
 <div class="kv"><div class="k">تاریخ انقضا</div><div class="v" dir="ltr">{expiry_date}</div></div>
 <div class="kv"><div class="k">روز باقی‌مانده</div><div class="v">{days_s}</div></div>
 <div class="kv"><div class="k">موقعیت سرور</div><div class="v">{location}</div></div>
+<div class="kv"><div class="k">آپلود</div><div class="v">{upload_s}</div></div>
+<div class="kv"><div class="k">دانلود</div><div class="v">{download_s}</div></div>
 </div></div>
 <div class="card"><h2>کانفیگ‌ها</h2>
 {servers}</div>
 <div class="actions">
 <button type="button" id="copy-all" onclick="copyAll(this)">کپی همه کانفیگ‌ها</button>
 <button type="button" class="ghost" onclick="copyText(location.origin+location.pathname,this)">کپی لینک اشتراک</button>
+{sub_qr_block}
 </div>
+{guides}
 <textarea id="all-links" hidden>{all_links}</textarea>
 <p class="muted" style="text-align:center;margin-top:14px">لینک اشتراک را در برنامه کلاینت وارد کنید تا کانفیگ‌ها خودکار دریافت شوند، یا هر کانفیگ را جدا کپی کنید.</p>
 </div>
@@ -415,8 +469,10 @@ if(el)el.hidden=!el.hidden}}
 </script>
 </body></html>"#,
         used_s = fmt_bytes(used),
-        config_count = links.len() + if openvpn { 1 } else { 0 },
-        start_date = fmt_date(user["created_at"].as_i64()),
+        upload_s = fmt_bytes(user["upload_bytes"].as_i64().unwrap_or(0)),
+        download_s = fmt_bytes(user["download_bytes"].as_i64().unwrap_or(0)),
+        config_count = links.len(),
+        start_date = fmt_date(user["start_at"].as_i64().or_else(|| user["created_at"].as_i64())),
         expiry_date = fmt_date(expires),
     )
 }
@@ -438,10 +494,9 @@ pub async fn public_sub(
         let links = if status == "active" {
             build_links(&pool, &user).await?
         } else { vec![] };
-        let openvpn = status == "active" && openvpn_available(&pool, &user).await;
         let map = settings::get_all(&pool).await;
         let geo = geo::from_map(&map);
-        let mut resp = render_sub_page(&user, &links, &geo, &token, openvpn).into_response();
+        let mut resp = render_sub_page(&user, &links, &geo, &token).into_response();
         resp.headers_mut().insert(header::CONTENT_TYPE,
             "text/html; charset=utf-8".parse().unwrap());
         resp.headers_mut().insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
@@ -490,15 +545,16 @@ pub async fn public_wireguard_conf(
     let host = if ps.host.is_empty() {
         map.get("host").cloned().unwrap_or_else(|| "example.com".into())
     } else { ps.host.clone() };
-    let wg_pub = wg_server_public(&pool).await;
+    let wg_pub = wg_server_public(&pool).await?;
+    let credential = secrets::decrypt_secret(&row.get::<String, _>("credential"))
+        .map_err(|e| ApiError::internal(format!("wireguard credential: {e}")))?;
     let extra: Value = serde_json::from_str(&row.get::<String, _>("extra_json"))
         .unwrap_or(json!({}));
     let ctx = protocols::LinkCtx { host: &host, port: ps.port, name: "",
         wg_server_public: &wg_pub, transport: "", security: "", path: &ps.path,
         sni: "", insecure: false, pinned_ca256: "", mtu: ps.mtu, keepalive: ps.keepalive,
         dns: &ps.dns, up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: ps.wg_ws, reality_public_key: "", reality_short_id: "" };
-    let conf = protocols::wireguard_client_config(
-        &row.get::<String, _>("credential"), &extra, &ctx);
+    let conf = protocols::wireguard_client_config(&credential, &extra, &ctx);
     let safe_name: String = user["username"].as_str().unwrap_or("user").chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
         .collect();
@@ -512,53 +568,6 @@ pub async fn public_wireguard_conf(
 }
 
 
-/// GET /sub/:token/openvpn.ovpn — OpenVPN TCP client profile for this
-/// user. Same token auth as the subscription page; only this user's
-/// own credential, only while active, only with a configured CA.
-pub async fn public_openvpn_ovpn(
-    State(state): State<AppState>, Path(token): Path<String>,
-) -> Result<Response, ApiError> {
-    let pool = state.pool().await;
-    let user = user_by_token(&pool, &token).await?;
-    if user["status"].as_str() != Some("active") {
-        return Err(ApiError::not_found("subscription not found"));
-    }
-    let map = settings::get_all(&pool).await;
-    let ps = settings::protocol_settings(&map, "openvpn");
-    if !ps.enabled || ps.ca_cert.is_empty() {
-        return Err(ApiError::not_found("openvpn not configured"));
-    }
-    let credential: String = sqlx::query_scalar(
-        "SELECT credential FROM user_protocols \
-         WHERE user_id=? AND protocol='openvpn' AND enabled=1")
-        .bind(user["id"].as_i64().unwrap_or(0))
-        .fetch_optional(&pool).await?
-        .ok_or_else(|| ApiError::not_found("openvpn not enabled"))?;
-    let host = if ps.host.is_empty() {
-        map.get("host").cloned().unwrap_or_else(|| "example.com".into())
-    } else { ps.host.clone() };
-    let geo = geo::from_map(&map);
-    let name = geo::config_name(&geo, "openvpn");
-    let ctx = protocols::LinkCtx { host: &host, port: ps.port, name: &name,
-        wg_server_public: "", transport: "tcp", security: "tls", path: "",
-        sni: "", insecure: false, pinned_ca256: "", mtu: 0, keepalive: 0,
-        dns: "", up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: false, reality_public_key: "", reality_short_id: "" };
-    let username = user["username"].as_str().unwrap_or("user");
-    let ovpn = protocols::openvpn_client_config(
-        username, &credential, &ctx, &ps.ca_cert, &ps.cipher, &ps.auth_digest)
-        .map_err(|_| ApiError::not_found("openvpn not configured"))?;
-    let safe_name: String = username.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
-        .collect();
-    let mut resp = ovpn.into_response();
-    resp.headers_mut().insert(header::CONTENT_TYPE,
-        "application/x-openvpn-profile; charset=utf-8".parse().unwrap());
-    resp.headers_mut().insert(header::CONTENT_DISPOSITION,
-        format!("attachment; filename=\"vireon-{safe_name}.ovpn\"").parse().unwrap());
-    resp.headers_mut().insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
-    Ok(resp)
-}
-
 /// GET /api/sub/:token/info — public JSON usage/status info.
 pub async fn public_info(State(state): State<AppState>, Path(token): Path<String>)
     -> ApiResult<Json<Value>>
@@ -571,7 +580,6 @@ pub async fn public_info(State(state): State<AppState>, Path(token): Path<String
     let geo = geo::from_map(&map);
     let active_configs = if user["status"].as_str() == Some("active") {
         build_links(&pool, &user).await.map(|l| l.len()).unwrap_or(0)
-            + if openvpn_available(&pool, &user).await { 1 } else { 0 }
     } else { 0 };
     let expires = user["expires_at"].as_i64();
     Ok(Json(json!({
@@ -581,10 +589,17 @@ pub async fn public_info(State(state): State<AppState>, Path(token): Path<String
         "remaining_bytes": if total > 0 { (total - used).max(0) } else { 0 },
         "unlimited": total == 0,
         "created_at": user["created_at"],
+        "start_at": user["start_at"],
+        "device_limit": user["device_limit"],
+        "expiry_message": user["expiry_message"],
         "expires_at": user["expires_at"],
         "days_left": expires.filter(|e| *e > 0)
             .map(|e| ((e - now()).max(0) as f64 / 86_400.0).ceil() as i64),
         "active_configs": active_configs,
+        "initial_bytes": total,
+        "server_country": geo.display_country(),
+        "server_country_code": geo.country_code,
+        "server_flag": geo.flag(),
         "geo": geo.to_json(),
     })))
 }

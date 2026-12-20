@@ -52,6 +52,29 @@ async fn call_accept(app: &Router, uri: &str, accept: &str) -> Resp {
     Resp { status, body, text, headers }
 }
 
+
+/// Telemetry ingest/ack call with the agent token header (no session).
+async fn call_ingest(app: &Router, uri: &str, body: Value, token: Option<&str>) -> Resp {
+    let mut builder = Request::builder().method("POST").uri(uri)
+        .header("content-type", "application/json");
+    if let Some(t) = token { builder = builder.header("x-vireon-ingest-token", t); }
+    let req = builder.body(Body::from(body.to_string())).unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = axum::body::to_bytes(resp.into_body(), 4_000_000).await.unwrap();
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    let body = serde_json::from_str(&text).unwrap_or(Value::Null);
+    Resp { status, body, text, headers }
+}
+
+async fn rotate_telemetry_token(app: &Router, c: Option<&str>, s: Option<&str>) -> String {
+    let r = call(app, "POST", "/api/telemetry/token/rotate", None, c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "rotate: {}", r.text);
+    assert_eq!(r.body["shown_once"], true);
+    r.body["token"].as_str().unwrap().to_string()
+}
+
 fn session_cookie(r: &Resp) -> String {
     let raw = r.headers.get("set-cookie").unwrap().to_str().unwrap();
     assert!(raw.contains("HttpOnly"), "cookie must be HttpOnly: {raw}");
@@ -174,10 +197,10 @@ async fn user_crud_bulk_search_extend_volume() {
     let r = call(&t.app, "POST", &format!("/api/users/{alice}/enable"), None, c, s).await;
     assert_eq!(r.body["status"], "active");
     let r = call(&t.app, "GET", &format!("/api/users/{alice}"), None, c, None).await;
-    assert_eq!(r.body["protocols"].as_array().unwrap().len(), 7);
+    assert_eq!(r.body["protocols"].as_array().unwrap().len(), 6);
     assert_eq!(r.body["subscription"]["exists"], true);
 
-    // Links for the 7 link-based protocols (OpenVPN is .ovpn file)
+    // Links for the 6 link-based protocols
     let r = call(&t.app, "GET", &format!("/api/users/{alice}/links"), None, c, None).await;
     let links = r.body["links"].as_object().unwrap();
     assert_eq!(links.len(), 6, "{links:?}");
@@ -254,10 +277,10 @@ async fn protocols_settings_dashboard_backup_restore() {
     call(&t.app, "POST", "/api/users", Some(json!({"username": "erin", "days": 5})), c, s).await;
     call(&t.app, "POST", "/api/users", Some(json!({"username": "frank"})), c, s).await;
 
-    // Protocol list + server configs for all 8
+    // Protocol list + server configs for all 6
     let r = call(&t.app, "GET", "/api/protocols", None, c, None).await;
-    assert_eq!(r.body["items"].as_array().unwrap().len(), 7);
-    for proto in ["vless", "vmess", "trojan", "shadowsocks", "wireguard", "mtproto", "openvpn"] {
+    assert_eq!(r.body["items"].as_array().unwrap().len(), 6);
+    for proto in ["vless", "vmess", "trojan", "shadowsocks", "wireguard", "mtproto"] {
         let r = call(&t.app, "GET", &format!("/api/protocols/{proto}/server-config"), None, c, None).await;
         assert_eq!(r.status, StatusCode::OK, "{proto}: {}", r.text);
         assert_eq!(r.body["config"]["type"], proto);
@@ -432,7 +455,7 @@ async fn healthz_and_frontend_aliases() {
     assert!(r.body["tx_bytes"].as_u64().is_some());
     assert!(r.body["system"]["memory_total_bytes"].as_u64().unwrap() > 0);
     let services = r.body["services"].as_array().unwrap();
-    assert_eq!(services.len(), 7);
+    assert_eq!(services.len(), 6);
     assert_eq!(services[0]["name"], "vless");
     assert_eq!(services[0]["status"], "enabled");
 
@@ -576,8 +599,8 @@ async fn dashboard_frontend_shape_and_alerts() {
     assert!(r.body["system"]["cpu_percent"].is_number());
     assert!(r.body["system"]["memory_total_bytes"].as_u64().unwrap() > 0);
     assert!(r.body["system"]["disk_total_bytes"].as_u64().unwrap() > 0);
-    assert_eq!(r.body["services"].as_array().unwrap().len(), 7);
-    assert_eq!(r.body["protocols"].as_array().unwrap().len(), 7);
+    assert_eq!(r.body["services"].as_array().unwrap().len(), 6);
+    assert_eq!(r.body["protocols"].as_array().unwrap().len(), 6);
     assert_eq!(r.body["services"][0]["name"], "vless");
     assert_eq!(r.body["services"][0]["enabled"], true);
 
@@ -672,7 +695,7 @@ async fn user_create_frontend_aliases() {
     // Detail: configs + activity in frontend shape.
     let r = call(&t.app, "GET", &format!("/api/users/{gina}"), None, c, None).await;
     let configs = r.body["configs"].as_array().unwrap();
-    assert_eq!(configs.len(), 7);
+    assert_eq!(configs.len(), 6);
     let vless_cfg = configs.iter().find(|x| x["protocol"] == "vless").unwrap();
     assert!(vless_cfg["config"].as_str().unwrap().starts_with("vless://"));
     assert_eq!(vless_cfg["status"], "enabled");
@@ -844,7 +867,7 @@ async fn subscription_page_negotiation_and_geo_naming() {
                    "id=\"all-links\"", "<svg", "🌐 Unknown | VLESS"] {
         assert!(r.text.contains(needle), "sub page missing {needle}");
     }
-    // One copy button per active config (7 protocols).
+    // One copy button per active config (6 protocols).
     assert_eq!(r.text.matches("data-copy-target=").count(), 6);
     assert_eq!(r.text.matches("class=\"cfg\"").count(), 6);
 
@@ -948,7 +971,7 @@ async fn health_check_shape_and_auth() {
     assert_eq!(r.body["test_type"], "tcp_connect");
     assert_eq!(r.body["timeout_seconds"], 3);
     let items = r.body["items"].as_array().unwrap();
-    assert_eq!(items.len(), 7);
+    assert_eq!(items.len(), 6);
     for item in items {
         // UDP protocols must not be TCP-probed (false offline).
         if matches!(item["protocol"].as_str(), Some("wireguard")) {
@@ -971,7 +994,7 @@ async fn health_check_shape_and_auth() {
     let r = call(&t.app, "GET", "/api/protocols/diagnostics", None, c, None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     let ditems = r.body["items"].as_array().unwrap();
-    assert_eq!(ditems.len(), 7);
+    assert_eq!(ditems.len(), 6);
     let hy2 = ditems.iter().find(|i| i["protocol"] == "wireguard").unwrap();
     assert!(hy2["last_checked"].as_i64().unwrap() > 0);
     assert_eq!(hy2["test_type"], "udp_icmp");
@@ -985,73 +1008,6 @@ async fn health_check_shape_and_auth() {
         Some(json!({"host": "example.com"})), c, s).await;
     let r = call(&t.app, "POST", "/api/server/geo/detect", Some(json!({})), c, s).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
-}
-
-#[tokio::test]
-async fn openvpn_tcp_settings_and_ovpn_download() {
-    let t = test_app().await;
-    let (cookie, csrf) = setup_admin(&t.app).await;
-    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
-    let r = call(&t.app, "POST", "/api/users",
-        Some(json!({"username": "ovpnuser", "days": 30})), c, s).await;
-    let token = r.body["subscription_token"].as_str().unwrap().to_string();
-
-    // No CA yet: download unavailable, diagnostics warns, no sub card.
-    let r = call(&t.app, "GET", &format!("/sub/{token}/openvpn.ovpn"), None, None, None).await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
-    let r = call(&t.app, "GET", "/api/protocols/diagnostics", None, c, None).await;
-    let ov = r.body["items"].as_array().unwrap().iter()
-        .find(|i| i["protocol"] == "openvpn").unwrap().clone();
-    assert_eq!(ov["transport"], "tcp");
-    assert_eq!(ov["ca_configured"], false);
-    assert!(ov["warnings"].to_string().contains("CA certificate"), "{ov}");
-
-    // Invalid CA / cipher rejected.
-    let r = call(&t.app, "PUT", "/api/protocols/openvpn",
-        Some(json!({"settings": {"ca_cert": "not a pem"}})), c, s).await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST);
-    let r = call(&t.app, "PUT", "/api/protocols/openvpn",
-        Some(json!({"settings": {"cipher": "BF-CBC"}})), c, s).await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST);
-
-    // Configure TCP OpenVPN with CA.
-    let ca = "-----BEGIN CERTIFICATE-----\nMIIBtestca\n-----END CERTIFICATE-----";
-    let r = call(&t.app, "PUT", "/api/protocols/openvpn",
-        Some(json!({"settings": {"host": "195.63.225.54", "port": 25167,
-            "transport": "tcp", "ca_cert": ca,
-            "cipher": "AES-256-GCM", "auth_digest": "SHA256"}})), c, s).await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-    assert_eq!(r.body["settings"]["cipher"], "AES-256-GCM");
-
-    // .ovpn download: TCP profile, embedded CA + user credential.
-    let r = call(&t.app, "GET", &format!("/sub/{token}/openvpn.ovpn"), None, None, None).await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-    assert!(r.headers.get("content-disposition").unwrap().to_str().unwrap()
-        .contains("vireon-ovpnuser.ovpn"));
-    for needle in ["client", "dev tun", "proto tcp-client",
-                   "remote 195.63.225.54 25167", "remote-cert-tls server",
-                   "cipher AES-256-GCM", "auth SHA256", "<ca>", "MIIBtestca",
-                   "<auth-user-pass>", "ovpnuser"] {
-        assert!(r.text.contains(needle), "ovpn missing {needle}: {}", r.text);
-    }
-    // Bad token gets nothing; sub page shows the download card;
-    // base64 sub stays link-only (no ovpn line breaking clients).
-    let r = call(&t.app, "GET", "/sub/00000000000000000000000000000000/openvpn.ovpn",
-        None, None, None).await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
-    let r = call_accept(&t.app, &format!("/sub/{token}"), "text/html").await;
-    assert!(r.text.contains(&format!("/sub/{token}/openvpn.ovpn")), "ovpn card");
-    assert!(r.text.contains("دانلود فایل OpenVPN"), "ovpn label");
-    let r = call_accept(&t.app, &format!("/sub/{token}"), "*/*").await;
-    let decoded = String::from_utf8(B64.decode(r.text.trim()).unwrap()).unwrap();
-    assert!(!decoded.contains("openvpn"), "{decoded}");
-    assert_eq!(decoded.lines().count(), 6);
-    // Diagnostics warning cleared once CA configured.
-    let r = call(&t.app, "GET", "/api/protocols/diagnostics", None, c, None).await;
-    let ov = r.body["items"].as_array().unwrap().iter()
-        .find(|i| i["protocol"] == "openvpn").unwrap().clone();
-    assert_eq!(ov["ca_configured"], true);
-    assert!(!ov["warnings"].to_string().contains("CA certificate"), "{ov}");
 }
 
 #[tokio::test]
@@ -1107,4 +1063,889 @@ async fn inbounds_crud_config_and_sub_links() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     let r = call(&t.app, "DELETE", &format!("/api/inbounds/{xid}"), None, c, s).await;
     assert_eq!(r.status, StatusCode::OK);
+}
+
+// ---------- Stage 1+2: RBAC, operators, quota, lifecycle ----------
+
+async fn login_as(app: &Router, username: &str, password: &str) -> (String, String) {
+    let r = call(app, "POST", "/api/auth/login",
+        Some(json!({"username": username, "password": password})), None, None).await;
+    assert_eq!(r.status, StatusCode::OK, "login {username}: {}", r.text);
+    (session_cookie(&r), r.body["csrf_token"].as_str().unwrap().to_string())
+}
+
+async fn make_operator(app: &Router, c: Option<&str>, s: Option<&str>, body: Value) -> Value {
+    let r = call(app, "POST", "/api/operators", Some(body), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "create operator: {}", r.text);
+    r.body
+}
+
+#[tokio::test]
+async fn rbac_operator_isolation_and_viewer_readonly() {
+    let t = test_app().await;
+    let (cookie, csrf) = setup_admin(&t.app).await;
+    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
+    // Setup admin is owner.
+    let r = call(&t.app, "GET", "/api/auth/me", None, c, None).await;
+    assert_eq!(r.body["admin"]["role"], "owner");
+
+    make_operator(&t.app, c, s, json!({"username": "op1", "password": "password123", "role": "operator"})).await;
+    make_operator(&t.app, c, s, json!({"username": "op2", "password": "password123", "role": "operator"})).await;
+    make_operator(&t.app, c, s, json!({"username": "look", "password": "password123", "role": "viewer"})).await;
+    make_operator(&t.app, c, s, json!({"username": "boss2", "password": "password123", "role": "admin"})).await;
+
+    let (c1, s1) = login_as(&t.app, "op1", "password123").await;
+    let (c2, s2) = login_as(&t.app, "op2", "password123").await;
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "alice", "volume_limit_bytes": 1000})), Some(&c1), Some(&s1)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let alice = r.body["id"].as_i64().unwrap();
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "bob", "volume_limit_bytes": 1000})), Some(&c2), Some(&s2)).await;
+    let bob = r.body["id"].as_i64().unwrap();
+
+    // List isolation + dashboard counts scoped.
+    let r = call(&t.app, "GET", "/api/users", None, Some(&c1), None).await;
+    assert_eq!(r.body["total"], 1);
+    assert_eq!(r.body["items"][0]["username"], "alice");
+    let r = call(&t.app, "GET", "/api/dashboard", None, Some(&c1), None).await;
+    assert_eq!(r.body["users"]["total"], 1);
+    assert_eq!(r.body["role"], "operator");
+    // Cross-operator detail/update/delete/links/subscription denied.
+    for (m, uri, body) in [
+        ("GET", format!("/api/users/{bob}"), None),
+        ("PUT", format!("/api/users/{bob}"), Some(json!({"note": "x"}))),
+        ("DELETE", format!("/api/users/{bob}"), None),
+        ("GET", format!("/api/users/{bob}/links"), None),
+        ("GET", format!("/api/users/{bob}/subscription"), None),
+        ("POST", format!("/api/users/{bob}/subscription/rotate"), None),
+        ("POST", format!("/api/users/{bob}/disable"), None),
+        ("GET", format!("/api/users/{bob}/events"), None),
+    ] {
+        let r = call(&t.app, m, &uri, body, Some(&c1), Some(&s1)).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{m} {uri}: {}", r.text);
+    }
+    // Bulk touching another operator's user changes nothing.
+    let r = call(&t.app, "POST", "/api/users/bulk",
+        Some(json!({"action": "disable", "ids": [alice, bob]})), Some(&c1), Some(&s1)).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let r = call(&t.app, "GET", &format!("/api/users/{alice}"), None, Some(&c1), None).await;
+    assert_eq!(r.body["status"], "active", "bulk must be all-or-nothing");
+    // Subscriptions list scoped; operator barred from sensitive areas.
+    let r = call(&t.app, "GET", "/api/subscriptions", None, Some(&c1), None).await;
+    assert_eq!(r.body["items"].as_array().unwrap().len(), 1);
+    assert_eq!(r.body["items"][0]["user_name"], "alice");
+    for uri in ["/api/settings", "/api/backup", "/api/audit", "/api/protocols",
+                "/api/inbounds", "/api/server", "/api/operators", "/api/telegram/status"] {
+        let r = call(&t.app, "GET", uri, None, Some(&c1), None).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "operator {uri}");
+    }
+
+    // Viewer: read-only, no credentials/settings/backup/audit/operators.
+    let (cv, sv) = login_as(&t.app, "look", "password123").await;
+    let r = call(&t.app, "GET", "/api/users", None, Some(&cv), None).await;
+    assert_eq!(r.body["total"], 2);
+    let r = call(&t.app, "GET", &format!("/api/users/{alice}"), None, Some(&cv), None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["configs"].as_array().unwrap().len(), 0, "viewer must not get configs");
+    for (m, uri, body) in [
+        ("POST", "/api/users".to_string(), Some(json!({"username": "mallory"}))),
+        ("PUT", format!("/api/users/{alice}"), Some(json!({"note": "x"}))),
+        ("DELETE", format!("/api/users/{alice}"), None),
+        ("POST", format!("/api/users/{alice}/extend"), Some(json!({"days": 5}))),
+        ("POST", "/api/users/bulk".to_string(), Some(json!({"action": "disable", "ids": [alice]}))),
+        ("POST", "/api/users/maintenance".to_string(), None),
+        ("GET", format!("/api/users/{alice}/links"), None),
+        ("GET", format!("/api/users/{alice}/subscription"), None),
+        ("GET", "/api/subscriptions".to_string(), None),
+        ("GET", "/api/settings".to_string(), None),
+        ("GET", "/api/backup".to_string(), None),
+        ("GET", "/api/audit".to_string(), None),
+        ("GET", "/api/operators".to_string(), None),
+        ("GET", "/api/protocols".to_string(), None),
+    ] {
+        let r = call(&t.app, m, &uri, body, Some(&cv), Some(&sv)).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "viewer {m} {uri}: {}", r.text);
+    }
+
+    // Admin: full except operator management.
+    let (ca, sa) = login_as(&t.app, "boss2", "password123").await;
+    let r = call(&t.app, "GET", "/api/users", None, Some(&ca), None).await;
+    assert_eq!(r.body["total"], 2);
+    let r = call(&t.app, "GET", "/api/settings", None, Some(&ca), None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = call(&t.app, "GET", "/api/operators", None, Some(&ca), None).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = call(&t.app, "POST", "/api/operators",
+        Some(json!({"username": "sneaky", "password": "password123", "role": "operator"})),
+        Some(&ca), Some(&sa)).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn operator_quota_credit_and_management() {
+    let t = test_app().await;
+    let (cookie, csrf) = setup_admin(&t.app).await;
+    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
+    let op = make_operator(&t.app, c, s, json!({
+        "username": "opr", "password": "password123", "role": "operator",
+        "quota_volume_bytes": 1000, "quota_users": 2})).await;
+    let op_id = op["id"].as_i64().unwrap();
+    assert_eq!(op["allocated_volume_bytes"], 0);
+    assert_eq!(op["remaining_volume_bytes"], 1000);
+
+    let (co, so) = login_as(&t.app, "opr", "password123").await;
+    let (co, so) = (Some(co.as_str()), Some(so.as_str()));
+    // Unlimited user under finite quota refused.
+    let r = call(&t.app, "POST", "/api/users", Some(json!({"username": "u0"})), co, so).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text);
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "u1", "volume_limit_bytes": 600})), co, so).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let u1 = r.body["id"].as_i64().unwrap();
+    // 600 + 500 > 1000 quota.
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "u2", "volume_limit_bytes": 500})), co, so).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "u2", "volume_limit_bytes": 400})), co, so).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let u2 = r.body["id"].as_i64().unwrap();
+    // User-count quota (2) now full.
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "u3", "volume_limit_bytes": 1})), co, so).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    // Update volume beyond quota refused; add-volume beyond refused.
+    let r = call(&t.app, "PUT", &format!("/api/users/{u1}"),
+        Some(json!({"volume_limit_bytes": 700})), co, so).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = call(&t.app, "POST", &format!("/api/users/{u1}/add-volume"),
+        Some(json!({"volume_bytes": 1})), co, so).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    // Bulk add-volume beyond quota refused as a whole.
+    let r = call(&t.app, "POST", "/api/users/bulk",
+        Some(json!({"action": "add_volume", "ids": [u1, u2], "volume_bytes": 10})), co, so).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    // Report: allocated/used/count.
+    let r = call(&t.app, "GET", &format!("/api/operators/{op_id}"), None, c, None).await;
+    assert_eq!(r.body["allocated_volume_bytes"], 1000);
+    assert_eq!(r.body["user_count"], 2);
+    assert_eq!(r.body["remaining_volume_bytes"], 0);
+    // Deleting a user refunds allocation; then create fits again.
+    let r = call(&t.app, "DELETE", &format!("/api/users/{u2}"), None, co, so).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = call(&t.app, "GET", &format!("/api/operators/{op_id}"), None, c, None).await;
+    assert_eq!(r.body["allocated_volume_bytes"], 600);
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "u3", "volume_limit_bytes": 400})), co, so).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+
+    // Operator with users cannot be deleted.
+    let r = call(&t.app, "DELETE", &format!("/api/operators/{op_id}"), None, c, s).await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+
+    // Credit expiry blocks create/extend/add-volume.
+    let past = vireon::now() - 3600;
+    let op2 = make_operator(&t.app, c, s, json!({
+        "username": "broke", "password": "password123", "role": "operator",
+        "credit_expires_at": past})).await;
+    let op2_id = op2["id"].as_i64().unwrap();
+    let (cb, sb) = login_as(&t.app, "broke", "password123").await;
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "x1", "volume_limit_bytes": 10})), Some(&cb), Some(&sb)).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "credit-expired create: {}", r.text);
+    // Owner creates a user owned by the credit-expired operator.
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "x1", "volume_limit_bytes": 10, "owner_admin_id": op2_id})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let x1 = r.body["id"].as_i64().unwrap();
+    assert_eq!(r.body["owner_admin_id"], op2_id);
+    let r = call(&t.app, "POST", &format!("/api/users/{x1}/extend"),
+        Some(json!({"days": 5})), Some(&cb), Some(&sb)).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "credit-expired extend");
+    let r = call(&t.app, "POST", &format!("/api/users/{x1}/add-volume"),
+        Some(json!({"volume_bytes": 10})), Some(&cb), Some(&sb)).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "credit-expired add-volume");
+
+    // Reset password forces re-login; disable blocks login + session.
+    let r = call(&t.app, "POST", &format!("/api/operators/{op2_id}/reset-password"),
+        Some(json!({"password": "newpassword1"})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = call(&t.app, "GET", "/api/auth/me", None, Some(&cb), None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "old session killed on reset");
+    let (cb2, _sb2) = login_as(&t.app, "broke", "newpassword1").await;
+    let r = call(&t.app, "POST", &format!("/api/operators/{op2_id}/disable"), None, c, s).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["enabled"], false);
+    let r = call(&t.app, "GET", "/api/auth/me", None, Some(&cb2), None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "session killed on disable");
+    let r = call(&t.app, "POST", "/api/auth/login",
+        Some(json!({"username": "broke", "password": "newpassword1"})), None, None).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "disabled account cannot log in");
+}
+
+#[tokio::test]
+async fn user_lifecycle_events_csv_maintenance() {
+    let t = test_app().await;
+    let (cookie, csrf) = setup_admin(&t.app).await;
+    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
+    let future = vireon::now() + 7 * 86400;
+    let r = call(&t.app, "POST", "/api/users", Some(json!({
+        "username": "later", "volume_limit_bytes": 1000, "start_at": future,
+        "device_limit": 3, "expiry_message": "تمدید کنید"})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["status"], "not_started");
+    assert_eq!(r.body["device_limit"], 3);
+    assert_eq!(r.body["expiry_message"], "تمدید کنید");
+    let later = r.body["id"].as_i64().unwrap();
+    let token = r.body["subscription_token"].as_str().unwrap().to_string();
+    // Not-started subscription serves no configs.
+    let r = call(&t.app, "GET", &format!("/sub/{token}"), None, None, None).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = call(&t.app, "GET", &format!("/api/sub/{token}/info"), None, None, None).await;
+    assert_eq!(r.body["status"], "not_started");
+    assert_eq!(r.body["device_limit"], 3);
+    // Status filter.
+    let r = call(&t.app, "GET", "/api/users?status=not_started", None, c, None).await;
+    assert_eq!(r.body["total"], 1);
+    let r = call(&t.app, "GET", "/api/users?status=active", None, c, None).await;
+    assert_eq!(r.body["total"], 0);
+
+    // Start now -> active; lifecycle ops logged as events.
+    let r = call(&t.app, "PUT", &format!("/api/users/{later}"),
+        Some(json!({"start_at": vireon::now() - 60, "device_limit": 2})), c, s).await;
+    assert_eq!(r.body["status"], "active");
+    assert_eq!(r.body["device_limit"], 2);
+    call(&t.app, "POST", &format!("/api/users/{later}/extend"), Some(json!({"days": 10})), c, s).await;
+    call(&t.app, "POST", &format!("/api/users/{later}/add-volume"), Some(json!({"volume_bytes": 500})), c, s).await;
+    call(&t.app, "POST", &format!("/api/users/{later}/reset-usage"), None, c, s).await;
+    call(&t.app, "POST", &format!("/api/users/{later}/disable"), None, c, s).await;
+    call(&t.app, "POST", &format!("/api/users/{later}/enable"), None, c, s).await;
+    let r = call(&t.app, "GET", &format!("/api/users/{later}"), None, c, None).await;
+    let actions: Vec<&str> = r.body["events"].as_array().unwrap()
+        .iter().map(|e| e["action"].as_str().unwrap()).collect();
+    for want in ["create", "update", "extend", "add_volume", "reset_usage", "disable", "enable"] {
+        assert!(actions.contains(&want), "missing event {want}: {actions:?}");
+    }
+    assert_eq!(r.body["events"][0]["actor"], "admin");
+
+    // CSV export (owner: all; operator: own only).
+    make_operator(&t.app, c, s, json!({"username": "opx", "password": "password123", "role": "operator"})).await;
+    let (cox, sox) = login_as(&t.app, "opx", "password123").await;
+    call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "opuser", "volume_limit_bytes": 5})), Some(&cox), Some(&sox)).await;
+    let r = call(&t.app, "GET", "/api/users/export.csv", None, c, None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.headers.get("content-type").unwrap().to_str().unwrap().contains("text/csv"));
+    assert!(r.text.starts_with("id,username,"), "{}", r.text);
+    assert!(r.text.contains("later") && r.text.contains("opuser"));
+    let r = call(&t.app, "GET", "/api/users/export.csv", None, Some(&cox), None).await;
+    assert!(r.text.contains("opuser") && !r.text.contains("later"), "operator CSV scoped: {}", r.text);
+
+    // Maintenance disables expired + volume-exceeded, logs events, idempotent.
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "gone", "expires_at": vireon::now() - 60})), c, s).await;
+    let gone = r.body["id"].as_i64().unwrap();
+    assert_eq!(r.body["status"], "expired");
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "full", "volume_limit_bytes": 100})), c, s).await;
+    let full = r.body["id"].as_i64().unwrap();
+    {
+        let pool = t.state.pool().await;
+        sqlx::query("UPDATE users SET upload_bytes=100 WHERE id=?").bind(full)
+            .execute(&pool).await.unwrap();
+    }
+    // Operator cannot run maintenance.
+    let r = call(&t.app, "POST", "/api/users/maintenance", None, Some(&cox), Some(&sox)).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = call(&t.app, "POST", "/api/users/maintenance", None, c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["disabled"], 2);
+    assert_eq!(r.body["expired"], 1);
+    assert_eq!(r.body["volume_exceeded"], 1);
+    for id in [gone, full] {
+        let r = call(&t.app, "GET", &format!("/api/users/{id}"), None, c, None).await;
+        assert_eq!(r.body["status"], "disabled");
+        let acts: Vec<&str> = r.body["events"].as_array().unwrap()
+            .iter().map(|e| e["action"].as_str().unwrap()).collect();
+        assert!(acts.contains(&"maintenance_disable"), "{acts:?}");
+    }
+    let r = call(&t.app, "POST", "/api/users/maintenance", None, c, s).await;
+    assert_eq!(r.body["disabled"], 0, "maintenance idempotent");
+}
+
+// ---------- Stage 3: telemetry ingest / connections ----------
+
+#[tokio::test]
+async fn telemetry_ingest_auth_usage_device_limit_expired_ack() {
+    let t = test_app().await;
+    let (cookie, csrf) = setup_admin(&t.app).await;
+    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "alice", "device_limit": 1})), c, s).await;
+    let alice = r.body["id"].as_i64().unwrap();
+    assert_eq!(r.body["online"], false);
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "gone", "expires_at": vireon::now() - 60})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK);
+
+    // No token configured yet: ingest refused; status says so.
+    let snap = json!({"connections": []});
+    let r = call_ingest(&t.app, "/api/telemetry/ingest", snap.clone(), Some("whatever")).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let r = call(&t.app, "GET", "/api/telemetry/status", None, c, None).await;
+    assert_eq!(r.body["token_configured"], false);
+    let r = call(&t.app, "GET", "/api/settings", None, c, None).await;
+    assert_eq!(r.body["telemetry_token_configured"], false);
+
+    let token = rotate_telemetry_token(&t.app, c, s).await;
+    // Settings/status never leak the token.
+    let r = call(&t.app, "GET", "/api/settings", None, c, None).await;
+    assert_eq!(r.body["telemetry_token_configured"], true);
+    assert!(!r.text.contains(&token), "settings must not leak ingest token");
+    // Wrong / missing token -> 401.
+    let r = call_ingest(&t.app, "/api/telemetry/ingest", snap.clone(), Some("wrong-token")).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let r = call_ingest(&t.app, "/api/telemetry/ingest", snap.clone(), None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+
+    let now = vireon::now();
+    let r = call_ingest(&t.app, "/api/telemetry/ingest", json!({"connections": [
+        {"external_id": "a1", "username": "alice", "ip": "203.0.113.7",
+         "protocol": "vless", "app": "v2rayNG", "device": "phone-1",
+         "started_at": now - 300, "last_seen_at": now,
+         "upload_delta": 1000, "download_delta": 2000},
+        {"external_id": "a2", "username": "alice", "ip": "198.51.100.9",
+         "protocol": "trojan", "device": "laptop-1",
+         "started_at": now - 60, "last_seen_at": now,
+         "upload_delta": 500, "download_delta": 500},
+        {"external_id": "g1", "username": "gone", "ip": "192.0.2.4",
+         "protocol": "vless", "started_at": now - 120, "last_seen_at": now,
+         "upload_delta": 10, "download_delta": 10},
+        {"external_id": "x1", "username": "ghost", "ip": "192.0.2.99",
+         "protocol": "vless", "upload_delta": 1, "download_delta": 1},
+    ]}), Some(&token)).await;
+    assert_eq!(r.status, StatusCode::OK, "ingest: {}", r.text);
+    assert_eq!(r.body["accepted"], 3);
+    assert_eq!(r.body["rejected"], 1);
+    assert_eq!(r.body["rejected_usernames"][0], "ghost");
+    let disconnect = r.body["disconnect"].as_array().unwrap().clone();
+    let reason_of = |ext: &str| disconnect.iter()
+        .find(|d| d["external_id"] == ext).map(|d| d["reason"].as_str().unwrap().to_string());
+    // Newest device beyond limit=1 is excess; the older device stays.
+    assert_eq!(reason_of("a2").as_deref(), Some("device_limit"), "{disconnect:?}");
+    assert_eq!(reason_of("a1"), None);
+    assert_eq!(reason_of("g1").as_deref(), Some("expired"));
+
+    // Usage totals + last_* + online derived in detail and list.
+    let r = call(&t.app, "GET", &format!("/api/users/{alice}"), None, c, None).await;
+    assert_eq!(r.body["upload_bytes"], 1500);
+    assert_eq!(r.body["download_bytes"], 2500);
+    assert_eq!(r.body["online"], true);
+    assert_eq!(r.body["active_connections"], 2);
+    assert_eq!(r.body["distinct_devices"], 2);
+    assert_eq!(r.body["last_protocol"], "trojan");
+    assert!(r.body["last_ip"].as_str().is_some());
+    assert!(r.body["last_seen_at"].as_i64().unwrap() >= now - 5);
+    let acts: Vec<&str> = r.body["events"].as_array().unwrap()
+        .iter().map(|e| e["action"].as_str().unwrap()).collect();
+    assert!(acts.contains(&"connection_first_seen"), "{acts:?}");
+    let r = call(&t.app, "GET", "/api/users?search=alice", None, c, None).await;
+    assert_eq!(r.body["items"][0]["online"], true);
+    assert_eq!(r.body["items"][0]["active_connections"], 2);
+
+    // Dashboard: online counts + traffic_daily received the deltas.
+    let r = call(&t.app, "GET", "/api/dashboard", None, c, None).await;
+    assert_eq!(r.body["online_users"], 2, "{}", r.text);
+    assert_eq!(r.body["active_connections"], 3);
+    let daily = r.body["traffic_daily"].as_array().unwrap();
+    assert_eq!(daily.last().unwrap()["bytes"], 4020);
+
+    // Second report: deltas accumulate, no double-count of totals.
+    let r = call_ingest(&t.app, "/api/telemetry/ingest", json!({"connections": [
+        {"external_id": "a1", "username": "alice", "ip": "203.0.113.7",
+         "protocol": "vless", "device": "phone-1", "last_seen_at": vireon::now(),
+         "upload_delta": 100, "download_delta": 0},
+    ]}), Some(&token)).await;
+    assert_eq!(r.body["accepted"], 1);
+    let r = call(&t.app, "GET", &format!("/api/users/{alice}"), None, c, None).await;
+    assert_eq!(r.body["upload_bytes"], 1600);
+    // Connection history shows accumulated per-connection bytes.
+    let r = call(&t.app, "GET", &format!("/api/users/{alice}/connections"), None, c, None).await;
+    assert_eq!(r.body["total"], 2);
+    let a1 = r.body["items"].as_array().unwrap().iter()
+        .find(|x| x["external_id"] == "a1").unwrap().clone();
+    assert_eq!(a1["upload_bytes"], 1100);
+    assert_eq!(a1["app"], "v2rayNG");
+    assert_eq!(a1["online"], true);
+
+    // Ack the device-limit disconnect; unknown id counted separately.
+    let r = call_ingest(&t.app, "/api/telemetry/ack",
+        json!({"external_ids": ["a2", "nope"]}), Some(&token)).await;
+    assert_eq!(r.body["acked"], 1);
+    assert_eq!(r.body["unknown"], 1);
+    let r = call(&t.app, "GET", "/api/connections?status=active", None, c, None).await;
+    let exts: Vec<&str> = r.body["items"].as_array().unwrap()
+        .iter().map(|x| x["external_id"].as_str().unwrap()).collect();
+    assert!(exts.contains(&"a1") && !exts.contains(&"a2"), "{exts:?}");
+    let r = call(&t.app, "GET", "/api/connections?status=ended", None, c, None).await;
+    assert_eq!(r.body["total"], 1);
+    assert_eq!(r.body["items"][0]["external_id"], "a2");
+    // Ack with wrong token refused.
+    let r = call_ingest(&t.app, "/api/telemetry/ack",
+        json!({"external_ids": ["a1"]}), Some("wrong")).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn telemetry_rbac_scoping_and_disconnect_request() {
+    let t = test_app().await;
+    let (cookie, csrf) = setup_admin(&t.app).await;
+    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
+    make_operator(&t.app, c, s, json!({"username": "op1", "password": "password123", "role": "operator"})).await;
+    make_operator(&t.app, c, s, json!({"username": "op2", "password": "password123", "role": "operator"})).await;
+    make_operator(&t.app, c, s, json!({"username": "look", "password": "password123", "role": "viewer"})).await;
+    let (c1, s1) = login_as(&t.app, "op1", "password123").await;
+    let (c2, s2) = login_as(&t.app, "op2", "password123").await;
+    let (cv, sv) = login_as(&t.app, "look", "password123").await;
+    let r = call(&t.app, "POST", "/api/users", Some(json!({"username": "alice"})),
+        Some(&c1), Some(&s1)).await;
+    let alice = r.body["id"].as_i64().unwrap();
+    let r = call(&t.app, "POST", "/api/users", Some(json!({"username": "bob"})),
+        Some(&c2), Some(&s2)).await;
+    let bob = r.body["id"].as_i64().unwrap();
+
+    // Operator/viewer cannot rotate or read telemetry status.
+    for (cc, ss) in [(Some(c1.as_str()), Some(s1.as_str())), (Some(cv.as_str()), Some(sv.as_str()))] {
+        let r = call(&t.app, "POST", "/api/telemetry/token/rotate", None, cc, ss).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+        let r = call(&t.app, "GET", "/api/telemetry/status", None, cc, None).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+    }
+    let token = rotate_telemetry_token(&t.app, c, s).await;
+    let now = vireon::now();
+    let r = call_ingest(&t.app, "/api/telemetry/ingest", json!({"connections": [
+        {"external_id": "a1", "username": "alice", "ip": "203.0.113.7",
+         "protocol": "vless", "started_at": now - 60, "last_seen_at": now},
+        {"external_id": "b1", "username": "bob", "ip": "198.51.100.2",
+         "protocol": "vless", "started_at": now - 60, "last_seen_at": now},
+    ]}), Some(&token)).await;
+    assert_eq!(r.body["accepted"], 2);
+    assert_eq!(r.body["disconnect"].as_array().unwrap().len(), 0);
+
+    // Operator sees only own users' connections + dashboard counts.
+    let r = call(&t.app, "GET", "/api/connections", None, Some(&c1), None).await;
+    assert_eq!(r.body["total"], 1);
+    assert_eq!(r.body["items"][0]["username"], "alice");
+    let alice_conn = r.body["items"][0]["id"].as_i64().unwrap();
+    let r = call(&t.app, "GET", "/api/dashboard", None, Some(&c1), None).await;
+    assert_eq!(r.body["online_users"], 1);
+    assert_eq!(r.body["active_connections"], 1);
+    assert!(r.body["tls"].is_null(), "operator dashboard has no host TLS block");
+    // Cross-operator history/disconnect are 404; viewer denied outright.
+    let r = call(&t.app, "GET", &format!("/api/users/{bob}/connections"), None, Some(&c1), None).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let r = call(&t.app, "GET", "/api/connections", None, Some(&c2), None).await;
+    let bob_conn = r.body["items"][0]["id"].as_i64().unwrap();
+    let r = call(&t.app, "POST", &format!("/api/connections/{bob_conn}/disconnect"),
+        None, Some(&c1), Some(&s1)).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    for uri in ["/api/connections".to_string(), format!("/api/users/{alice}/connections")] {
+        let r = call(&t.app, "GET", &uri, None, Some(&cv), None).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "viewer {uri}");
+    }
+    // Viewer user detail: online visible, IP masked.
+    let r = call(&t.app, "GET", &format!("/api/users/{alice}"), None, Some(&cv), None).await;
+    assert_eq!(r.body["online"], true);
+    assert!(r.body["last_ip"].is_null(), "viewer must not see IP: {}", r.text);
+
+    // Disconnect request: honest message, idempotent, agent gets it
+    // on next ingest, ack ends it and logs the event.
+    let r = call(&t.app, "POST", &format!("/api/connections/{alice_conn}/disconnect"),
+        None, Some(&c1), Some(&s1)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["connection"]["status"], "disconnect_requested");
+    assert!(r.body["message"].as_str().unwrap().contains("core agent"));
+    let r = call(&t.app, "POST", &format!("/api/connections/{alice_conn}/disconnect"),
+        None, Some(&c1), Some(&s1)).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = call_ingest(&t.app, "/api/telemetry/ingest",
+        json!({"connections": []}), Some(&token)).await;
+    let d = r.body["disconnect"].as_array().unwrap().clone();
+    assert_eq!(d.len(), 1);
+    assert_eq!(d[0]["external_id"], "a1");
+    assert_eq!(d[0]["reason"], "admin_requested");
+    let r = call_ingest(&t.app, "/api/telemetry/ack",
+        json!({"acks": [{"external_id": "a1"}]}), Some(&token)).await;
+    assert_eq!(r.body["acked"], 1);
+    let r = call(&t.app, "GET", &format!("/api/users/{alice}"), None, c, None).await;
+    let acts: Vec<&str> = r.body["events"].as_array().unwrap()
+        .iter().map(|e| e["action"].as_str().unwrap()).collect();
+    assert!(acts.contains(&"disconnect_requested"), "{acts:?}");
+    assert!(acts.contains(&"disconnect_acked"), "{acts:?}");
+    // Disconnecting an ended connection reports already_ended.
+    let r = call(&t.app, "POST", &format!("/api/connections/{alice_conn}/disconnect"),
+        None, c, s).await;
+    assert_eq!(r.body["already_ended"], true);
+}
+
+// ---------- Stage 4: monitoring ----------
+
+#[tokio::test]
+async fn monitoring_history_log_filter_and_tls_unknown() {
+    let dir = std::env::temp_dir().join(format!("vireon-logtest-{}", vireon::random_hex(6)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let log_file = dir.join("vireon.log");
+    std::fs::write(&log_file, "\
+2026-01-01 INFO panel started\n\
+2026-01-01 ERROR db connection failed\n\
+2026-01-01 WARN disk almost full\n\
+2026-01-01 INFO heartbeat ok\n\
+2026-01-01 ERROR telemetry ingest rejected\n").unwrap();
+    let t = test_app_with_log(Some(log_file)).await;
+    let (cookie, csrf) = setup_admin(&t.app).await;
+    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
+
+    // Seed a previous sample 60s ago so the next sample computes a rate.
+    {
+        let pool = t.state.pool().await;
+        sqlx::query(
+            "INSERT INTO resource_samples(sampled_at,cpu_percent,memory_used_bytes,memory_total_bytes,\
+             disk_used_bytes,disk_total_bytes,rx_bytes,tx_bytes,source) VALUES(?,?,?,?,?,?,?,?,?)")
+            .bind(vireon::now() - 60).bind(12.5).bind(100).bind(1000)
+            .bind(50).bind(1000).bind(0).bind(0).bind("proc")
+            .execute(&pool).await.unwrap();
+    }
+    let r = call(&t.app, "GET", "/api/server/resources/history?hours=24", None, c, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let items = r.body["items"].as_array().unwrap().clone();
+    assert_eq!(items.len(), 2, "seed + fresh sample: {}", r.text);
+    assert_eq!(items[0]["cpu_percent"], 12.5);
+    assert!(items[1]["rx_rate_bytes_per_sec"].is_number(),
+        "rate vs previous sample: {}", r.text);
+    assert!(r.body["network"]["rx_rate_bytes_per_sec"].is_number());
+    // Throttled: an immediate second call inserts no new sample.
+    let r = call(&t.app, "GET", "/api/server/resources/history?hours=24", None, c, None).await;
+    assert_eq!(r.body["items"].as_array().unwrap().len(), 2);
+    // Dashboard/server stats carry live rate + resource source.
+    let r = call(&t.app, "GET", "/api/server", None, c, None).await;
+    assert!(r.body["network"]["rx_bytes"].is_number());
+    assert!(["proc", "cgroup_v2"].contains(&r.body["resource_source"].as_str().unwrap()));
+
+    // Log search + level filter.
+    let r = call(&t.app, "GET", "/api/server/logs?level=error", None, c, None).await;
+    assert_eq!(r.body["matched"], 2, "{}", r.text);
+    assert_eq!(r.body["logs"].as_array().unwrap().len(), 2);
+    let r = call(&t.app, "GET", "/api/server/logs?q=DISK", None, c, None).await;
+    assert_eq!(r.body["matched"], 1);
+    assert!(r.body["logs"][0].as_str().unwrap().contains("disk"));
+    let r = call(&t.app, "GET", "/api/server/logs?q=telemetry&level=error", None, c, None).await;
+    assert_eq!(r.body["matched"], 1);
+    let r = call(&t.app, "GET", "/api/server/logs?q=telemetry&level=info", None, c, None).await;
+    assert_eq!(r.body["matched"], 0);
+    let r = call(&t.app, "GET", "/api/server/logs", None, c, None).await;
+    assert_eq!(r.body["matched"], 5);
+
+    // TLS: unconfigured -> unknown; bogus path -> unknown, never guessed,
+    // and no TLS alert is invented on the dashboard.
+    let r = call(&t.app, "GET", "/api/server", None, c, None).await;
+    assert_eq!(r.body["tls"]["configured"], false);
+    assert_eq!(r.body["tls"]["status"], "unknown");
+    assert!(r.body["tls"]["days_left"].is_null());
+    let r = call(&t.app, "PUT", "/api/settings",
+        Some(json!({"tls_cert_path": "/nonexistent/cert.pem"})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["tls_cert_path"], "/nonexistent/cert.pem");
+    let r = call(&t.app, "GET", "/api/server", None, c, None).await;
+    assert_eq!(r.body["tls"]["configured"], true);
+    assert_eq!(r.body["tls"]["status"], "unknown");
+    assert!(r.body["tls"]["expires_at"].is_null());
+    let r = call(&t.app, "GET", "/api/dashboard", None, c, None).await;
+    let alerts = r.body["alerts"].as_array().unwrap();
+    assert!(!alerts.iter().any(|a| a["type"].as_str().unwrap_or("").starts_with("tls")),
+        "no invented TLS alert: {alerts:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------- Stages 5-8: sub page, maintenance, security, upgrade ----------
+
+async fn call_h(app: &Router, method: &str, uri: &str, body: Option<Value>,
+                cookie: Option<&str>, csrf: Option<&str>,
+                extra: &[(&str, &str)]) -> Resp {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(c) = cookie { builder = builder.header("cookie", c); }
+    if let Some(t) = csrf { builder = builder.header("x-csrf-token", t); }
+    for (k, v) in extra { builder = builder.header(*k, *v); }
+    let req = match body {
+        Some(b) => builder.header("content-type", "application/json")
+            .body(Body::from(b.to_string())).unwrap(),
+        None => builder.body(Body::empty()).unwrap(),
+    };
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = axum::body::to_bytes(resp.into_body(), 4_000_000).await.unwrap();
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    let body = serde_json::from_str(&text).unwrap_or(Value::Null);
+    Resp { status, body, text, headers }
+}
+
+#[tokio::test]
+async fn stage5_sub_page_states_guides_and_info() {
+    let t = test_app().await;
+    let (cookie, csrf) = setup_admin(&t.app).await;
+    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
+    let pool = t.state.pool().await;
+    let now = vireon::now();
+
+    // Active page: guides for Android/iOS/Windows, sub QR, initial volume.
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "active1", "days": 30, "volume_gb": 10})), c, s).await;
+    let token = r.body["subscription_token"].as_str().unwrap().to_string();
+    let r = call_accept(&t.app, &format!("/sub/{token}"), "text/html").await;
+    for needle in ["راهنمای نصب برنامه", "اندروید", "v2rayNG", "آیفون", "Streisand",
+                   "ویندوز", "v2rayN", "QR لینک اشتراک", "حجم اولیه", "آپلود", "دانلود",
+                   "روز باقی‌مانده", "تاریخ شروع", "تاریخ انقضا", "موقعیت سرور"] {
+        assert!(r.text.contains(needle), "sub page missing {needle}");
+    }
+    let r = call(&t.app, "GET", &format!("/api/sub/{token}/info"), None, None, None).await;
+    assert_eq!(r.body["initial_bytes"], 10 * 1024 * 1024 * 1024i64);
+    assert!(r.body["server_flag"].is_string());
+
+    // Non-active states: page shows message, serves no configs; raw 403.
+    for (name, sql) in [
+        ("expired1", format!("UPDATE users SET expires_at={}, expiry_message='تمدید کنید' WHERE username='expired1'", now - 3600)),
+        ("notstarted1", format!("UPDATE users SET start_at={} WHERE username='notstarted1'", now + 86_400)),
+        ("volume1", "UPDATE users SET upload_bytes=volume_limit_bytes WHERE username='volume1'".to_string()),
+        ("disabled1", "UPDATE users SET enabled=0 WHERE username='disabled1'".to_string()),
+    ] {
+        let r = call(&t.app, "POST", "/api/users",
+            Some(json!({"username": name, "days": 30, "volume_gb": 1})), c, s).await;
+        assert_eq!(r.status, StatusCode::OK, "{name}: {}", r.text);
+        let token = r.body["subscription_token"].as_str().unwrap().to_string();
+        sqlx::query(&sql).execute(&pool).await.unwrap();
+        let r = call_accept(&t.app, &format!("/sub/{token}"), "text/html").await;
+        assert_eq!(r.status, StatusCode::OK, "{name} page");
+        assert!(!r.text.contains("vless://"), "{name} must serve no configs");
+        assert!(!r.text.contains("data-copy-target="), "{name} no copy cards");
+        assert!(r.text.contains("راهنمای نصب برنامه"), "{name} guides still shown");
+        let r = call_accept(&t.app, &format!("/sub/{token}"), "*/*").await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{name} raw");
+        let r = call(&t.app, "GET", &format!("/api/sub/{token}/info"), None, None, None).await;
+        assert_eq!(r.body["active_configs"], 0, "{name} info");
+        assert_ne!(r.body["status"], "active", "{name} status");
+    }
+    // Custom expiry_message is shown for the expired user.
+    let r = call(&t.app, "GET", "/api/users?search=expired1", None, c, None).await;
+    assert_eq!(r.body["items"][0]["status"], "expired");
+}
+
+#[tokio::test]
+async fn stage6_settings_maintenance_backup_warnings_cleanup() {
+    let t = test_app().await;
+    let (cookie, csrf) = setup_admin(&t.app).await;
+    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
+    let pool = t.state.pool().await;
+
+    let r = call(&t.app, "PUT", "/api/settings", Some(json!({
+        "timezone": "Asia/Tehran", "panel_https": true, "data_retention_days": 30,
+        "backup_schedule_enabled": true, "backup_interval_hours": 1,
+        "backup_retention_count": 2,
+        "notifications": {"disk": false, "expiry": true},
+    })), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["backup_schedule_enabled"], true);
+    assert_eq!(r.body["notifications"]["disk"], false);
+    assert_eq!(r.body["notifications"]["volume"], true);
+    assert_eq!(r.body["timezone"], "Asia/Tehran");
+    // Invalid values rejected.
+    for body in [json!({"backup_interval_hours": 0}),
+                 json!({"update_url": "http://example.com/v.json"}),
+                 json!({"notifications": {"bogus": true}}),
+                 json!({"timezone": "bad zone!"})] {
+        let r = call(&t.app, "PUT", "/api/settings", Some(body), c, s).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    }
+    // Version check without update_url: no fake latest.
+    let r = call(&t.app, "GET", "/api/version", None, c, None).await;
+    assert_eq!(r.body["update_configured"], false);
+    assert!(r.body["latest_version"].is_null());
+    assert!(r.body["version"].is_string());
+
+    // Scheduled backup via maintenance, retention keeps newest 2.
+    for _ in 0..3 {
+        let r = call(&t.app, "POST", "/api/settings/maintenance",
+            Some(json!({"force_backup": true})), c, s).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        assert_eq!(r.body["backup"]["ran"], true);
+    }
+    let scheduled: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM backups WHERE kind='scheduled'")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(scheduled, 2, "retention pruning keeps 2, never deletes last");
+    let r = call(&t.app, "GET", "/api/backups", None, c, None).await;
+    assert!(r.body["items"].as_array().unwrap().iter()
+        .all(|b| b["kind"] == "scheduled"));
+
+    // Expiry + volume warnings, deduped on the second pass.
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "soon", "days": 1, "volume_gb": 1})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK);
+    sqlx::query("UPDATE users SET upload_bytes=? WHERE username='soon'")
+        .bind(1024i64 * 1024 * 1024 * 95 / 100).execute(&pool).await.unwrap();
+    let r = call(&t.app, "POST", "/api/settings/maintenance", Some(json!({})), c, s).await;
+    let warnings = r.body["warnings"]["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 2, "expiry+volume: {}", r.text);
+    let r = call(&t.app, "POST", "/api/settings/maintenance", Some(json!({})), c, s).await;
+    assert_eq!(r.body["warnings"]["warnings"].as_array().unwrap().len(), 0);
+    assert!(r.body["warnings"]["deduped"].as_i64().unwrap() >= 2);
+
+    // Cleanup prunes old audit rows.
+    sqlx::query("INSERT INTO audit_log(admin_id,action,target,detail,created_at) \
+                 VALUES(NULL,'old.event','','',?)")
+        .bind(vireon::now() - 100 * 86_400).execute(&pool).await.unwrap();
+    let r = call(&t.app, "POST", "/api/settings/cleanup",
+        Some(json!({"retention_days": 30})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.body["deleted"]["audit_log"].as_i64().unwrap() >= 1);
+
+    // Operator cannot run maintenance or read version/sessions.
+    make_operator(&t.app, c, s, json!({"username": "op6", "password": "password123",
+        "role": "operator"})).await;
+    let (oc, os) = login_as(&t.app, "op6", "password123").await;
+    let r = call(&t.app, "POST", "/api/settings/maintenance", Some(json!({})),
+        Some(&oc), Some(&os)).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = call(&t.app, "GET", "/api/version", None, Some(&oc), None).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = call(&t.app, "GET", "/api/auth/sessions", None, Some(&oc), None).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn stage7_security_headers_sessions_lockout() {
+    let t = test_app().await;
+    // Security headers everywhere.
+    let r = call(&t.app, "GET", "/healthz", None, None, None).await;
+    assert_eq!(r.headers.get("x-content-type-options").unwrap(), "nosniff");
+    assert_eq!(r.headers.get("x-frame-options").unwrap(), "DENY");
+    assert!(r.headers.get("content-security-policy").unwrap()
+        .to_str().unwrap().contains("frame-ancestors 'none'"));
+    assert!(r.headers.get("referrer-policy").is_some());
+
+    let (cookie, csrf) = setup_admin(&t.app).await;
+    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
+    // Secure cookie behind HTTPS proxy header.
+    let r = call_h(&t.app, "POST", "/api/auth/login",
+        Some(json!({"username": "admin", "password": "password123"})),
+        None, None, &[("x-forwarded-proto", "https")]).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.headers.get("set-cookie").unwrap().to_str().unwrap().contains("Secure"));
+    let cookie2 = session_cookie(&r);
+    let csrf2 = r.body["csrf_token"].as_str().unwrap().to_string();
+
+    // Sessions list: owner sees both, current flagged.
+    let r = call(&t.app, "GET", "/api/auth/sessions", None, c, None).await;
+    let items = r.body["items"].as_array().unwrap();
+    assert!(items.len() >= 2, "sessions: {}", r.text);
+    assert_eq!(items.iter().filter(|i| i["current"] == true).count(), 1);
+    // Revoke the other session; it stops working.
+    let other_id = items.iter().find(|i| i["current"] == false).unwrap()["id"].clone();
+    let r = call(&t.app, "DELETE", &format!("/api/auth/sessions/{other_id}"),
+        None, c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = call(&t.app, "GET", "/api/auth/me", None, Some(&cookie2), None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let _ = csrf2;
+
+    // Admin role: own sessions only, cannot force-logout others.
+    let admin2 = make_operator(&t.app, c, s, json!({"username": "admin2",
+        "password": "password123", "role": "admin"})).await;
+    let admin2_id = admin2["id"].as_i64().unwrap();
+    let (ac, as_) = login_as(&t.app, "admin2", "password123").await;
+    let r = call(&t.app, "GET", "/api/auth/sessions", None, Some(&ac), None).await;
+    assert!(r.body["items"].as_array().unwrap().iter()
+        .all(|i| i["admin_id"] == admin2_id));
+    let r = call(&t.app, "POST", "/api/auth/force-logout",
+        Some(json!({"admin_id": 1})), Some(&ac), Some(&as_)).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    // Owner force-logouts admin2.
+    let r = call(&t.app, "POST", "/api/auth/force-logout",
+        Some(json!({"admin_id": admin2_id})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body["revoked"].as_i64().unwrap() >= 1);
+    let r = call(&t.app, "GET", "/api/auth/me", None, Some(&ac), None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+
+    // Persistent lockout per username+IP.
+    for _ in 0..5 {
+        let r = call_h(&t.app, "POST", "/api/auth/login",
+            Some(json!({"username": "admin", "password": "wrong-password"})),
+            None, None, &[("x-forwarded-for", "203.0.113.9")]).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    }
+    let r = call_h(&t.app, "POST", "/api/auth/login",
+        Some(json!({"username": "admin", "password": "password123"})),
+        None, None, &[("x-forwarded-for", "203.0.113.9")]).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "locked for that IP");
+    let r = call_h(&t.app, "POST", "/api/auth/login",
+        Some(json!({"username": "admin", "password": "password123"})),
+        None, None, &[("x-forwarded-for", "198.51.100.7")]).await;
+    assert_eq!(r.status, StatusCode::OK, "other IP not locked: {}", r.text);
+    let pool = t.state.pool().await;
+    let attempts: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM login_attempts WHERE username='admin' AND success=0")
+        .fetch_one(&pool).await.unwrap();
+    assert!(attempts >= 5, "attempts persisted: {attempts}");
+    let failed_audit: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_log WHERE action='auth.login_failed'")
+        .fetch_one(&pool).await.unwrap();
+    assert!(failed_audit >= 5);
+}
+
+#[tokio::test]
+async fn stage7_api_rate_limit() {
+    let dir = std::env::temp_dir().join(format!("vireon-test-{}-{}",
+        std::process::id(), vireon::random_hex(6)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut state = vireon::make_state(dir.join("test.db"), dir.join("backups"))
+        .await.unwrap();
+    state.api_rate_limit_per_min = 3;
+    let app = vireon::build_app(state);
+    for i in 0..3 {
+        let r = call(&app, "GET", "/api/auth/status", None, None, None).await;
+        assert_eq!(r.status, StatusCode::OK, "request {i}");
+    }
+    let r = call(&app, "GET", "/api/auth/status", None, None, None).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(r.headers.get("retry-after").is_some());
+    // Health probe is not rate limited.
+    let r = call(&app, "GET", "/healthz", None, None, None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn stage8_pre_migration_backup_snapshot() {
+    let t = test_app().await;
+    let (cookie, _csrf) = setup_admin(&t.app).await;
+    let _ = cookie;
+    // Up-to-date DB: reconnecting creates no snapshot.
+    let db_path = t.dir.join("test.db");
+    let pool = vireon::connect_db(&db_path).await.unwrap();
+    pool.close().await;
+    let snapshots = |dir: &PathBuf| std::fs::read_dir(dir).unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains("pre-upgrade"))
+        .count();
+    assert_eq!(snapshots(&t.dir), 0);
+    // Simulate a pending migration: snapshot must be taken before the
+    // migration attempt (which then fails on the duplicate column,
+    // proving the snapshot happens first and data stays intact).
+    let pool = t.state.pool().await;
+    sqlx::query("DELETE FROM _sqlx_migrations WHERE version=5")
+        .execute(&pool).await.unwrap();
+    let result = vireon::connect_db(&db_path).await;
+    assert!(result.is_err(), "re-running 0005 must fail on duplicate column");
+    assert_eq!(snapshots(&t.dir), 1, "pre-upgrade snapshot written first");
 }

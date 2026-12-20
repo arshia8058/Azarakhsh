@@ -2,7 +2,7 @@
 //! validation, and a safe (fixed-argv, allowlisted, never-shell) command layer.
 //! NOTE: generation/validation only — no proxy/VPN process is started here
 //! except via the explicit admin service endpoint on a real deployment.
-use crate::{audit, auth::AdminCtx, settings, ApiError, ApiResult};
+use crate::{audit, auth::AdminCtx, secrets, settings, ApiError, ApiResult};
 use axum::{extract::{Path, State}, Extension, Json};
 use base64::{engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD}, Engine};
 use serde::Deserialize;
@@ -10,8 +10,8 @@ use serde_json::{json, Value};
 
 // Hysteria2 removed by owner request: code kept disabled below, but it is
 // not listed, generated, diagnosed or put in subscriptions.
-pub const PROTOCOLS: [&str; 7] = [
-    "vless", "vmess", "trojan", "shadowsocks", "wireguard", "mtproto", "openvpn",
+pub const PROTOCOLS: [&str; 6] = [
+    "vless", "vmess", "trojan", "shadowsocks", "wireguard", "mtproto",
 ];
 pub const SS_METHOD: &str = "chacha20-ietf-poly1305";
 
@@ -47,10 +47,6 @@ pub fn generate_credentials(user_id: i64) -> Vec<(String, String, Value)> {
         ("wireguard".into(), B64.encode(wg_secret.to_bytes()),
             json!({"public_key": B64.encode(wg_public.as_bytes()), "address": addr})),
         ("mtproto".into(), crate::random_hex(16), json!({})),
-        // OpenVPN: per-user password for auth-user-pass (username is
-        // the panel username). File-based protocol: no share link,
-        // the .ovpn download carries credential + CA (see below).
-        ("openvpn".into(), crate::random_hex(16), json!({"auth": "username-password"})),
     ]
 }
 
@@ -106,6 +102,17 @@ pub fn client_link(protocol: &str, credential: &str, extra: &Value, ctx: &LinkCt
     let reality_q = if security == "reality" {
         format!("&fp=chrome&pbk={}&sid={}", urlencode(ctx.reality_public_key), urlencode(ctx.reality_short_id))
     } else { String::new() };
+    if protocol == "shadowsocks" {
+        // SIP002: plain SS is tcp+none; SS-over-WebSocket rides the
+        // v2ray-plugin (plugin=...), anything else would emit a link
+        // no client can use, so fail loudly instead.
+        if !matches!(transport, "tcp" | "ws") {
+            return Err(format!("shadowsocks transport {transport} not supported (tcp/ws)"));
+        }
+        if !matches!(security, "none" | "tls") || (transport == "tcp" && security == "tls") {
+            return Err("shadowsocks security must be none, or tls with ws transport".into());
+        }
+    }
     Ok(match protocol {
         "vless" => format!("vless://{credential}@{h}:{p}?encryption=none&security={security}&type={transport}{sni_q}{reality_q}{host_q}{path_q}#{name}"),
         "vmess" => {
@@ -119,7 +126,20 @@ pub fn client_link(protocol: &str, credential: &str, extra: &Value, ctx: &LinkCt
         "shadowsocks" => {
             let method = extra.get("method").and_then(|v| v.as_str()).unwrap_or(SS_METHOD);
             let userinfo = URL_SAFE_NO_PAD.encode(format!("{method}:{credential}"));
-            format!("ss://{userinfo}@{h}:{p}#{name}")
+            if transport == "ws" {
+                // Respect the DB inbound host/port/path: the plugin
+                // dials h:p and upgrades path with Host=<sni|host>.
+                // SIP003 option values escape ; = and backslash.
+                let esc = |v: &str| v.replace('\\', "\\\\").replace(';', "\\;").replace('=', "\\=");
+                let ws_host = if ctx.sni.is_empty() { h } else { ctx.sni };
+                let ws_path = if ctx.path.is_empty() { "/" } else { ctx.path };
+                let mut plugin = format!("v2ray-plugin;mode=websocket;host={};path={}",
+                    esc(ws_host), esc(ws_path));
+                if security == "tls" { plugin.push_str(";tls"); }
+                format!("ss://{userinfo}@{h}:{p}/?plugin={}#{name}", urlencode(&plugin))
+            } else {
+                format!("ss://{userinfo}@{h}:{p}#{name}")
+            }
         }
         "hysteria2" => {
             // Root cause of the Altare failure: insecure=0 + sni=<IP> made
@@ -185,47 +205,8 @@ pub fn client_link(protocol: &str, credential: &str, extra: &Value, ctx: &LinkCt
             };
             format!("tg://proxy?server={h}&port={p}&secret={secret}")
         }
-        // OpenVPN has no standard share-link form; it is delivered as
-        // a .ovpn file download from the subscription page instead of
-        // a base64 subscription line (clients would reject the line).
-        "openvpn" => return Err("openvpn is file-based: use the .ovpn download".into()),
         _ => return Err(format!("unknown protocol {protocol}")),
     })
-}
-
-/// OpenVPN client profile (.ovpn), TCP transport. Username/password
-/// auth (auth-user-pass inline) + embedded CA cert; the server must
-/// run an OpenVPN core with the same CA/cipher/auth and a user-pass
-/// verifier matching panel credentials. Returns Err without a CA:
-/// a profile without <ca> cannot verify the server.
-pub fn openvpn_client_config(username: &str, credential: &str, ctx: &LinkCtx,
-    ca_cert: &str, cipher: &str, auth_digest: &str) -> Result<String, String>
-{
-    if ctx.host.is_empty() { return Err("host not configured".into()); }
-    if !(1..=65535).contains(&ctx.port) { return Err("invalid port".into()); }
-    let ca = ca_cert.trim();
-    if !ca.contains("-----BEGIN CERTIFICATE-----") || !ca.contains("-----END CERTIFICATE-----") {
-        return Err("openvpn CA certificate not configured".into());
-    }
-    let cipher = if cipher.is_empty() { "AES-256-GCM" } else { cipher };
-    let auth = if auth_digest.is_empty() { "SHA256" } else { auth_digest };
-    Ok(format!(
-        "# Vireon OpenVPN (TCP) — {name}\nclient\ndev tun\nproto tcp-client\n\
-         remote {host} {port}\nresolv-retry infinite\nnobind\npersist-key\n\
-         persist-tun\nremote-cert-tls server\nauth-user-pass\n\
-         cipher {cipher}\nauth {auth}\nverb 3\n\
-         <ca>\n{ca}\n</ca>\n<auth-user-pass>\n{username}\n{credential}\n</auth-user-pass>\n",
-        name = ctx.name, host = ctx.host, port = ctx.port))
-}
-
-/// Structural validation of a generated .ovpn profile.
-pub fn validate_ovpn(text: &str) -> Result<(), String> {
-    for needle in ["client", "dev tun", "proto tcp-client", "remote ",
-                   "remote-cert-tls server", "<ca>", "</ca>",
-                   "<auth-user-pass>", "</auth-user-pass>"] {
-        if !text.contains(needle) { return Err(format!("ovpn missing {needle}")); }
-    }
-    Ok(())
 }
 
 /// WireGuard client config file text (in addition to the link form).
@@ -301,15 +282,6 @@ pub fn server_config_with_settings(protocol: &str, port: i64, users: &[ServerUse
             })).collect::<Vec<_>>() }),
         "mtproto" => json!({"type": "mtproto", "tag": "mtproto-in", "listen": "::", "listen_port": port,
             "users": users.iter().map(|u| json!({"name": u.username, "secret": u.credential})).collect::<Vec<_>>() }),
-        // Generic shape for an OpenVPN core (not sing-box): TCP server,
-        // username/password auth against panel credentials.
-        "openvpn" => json!({"type": "openvpn", "tag": "openvpn-in", "listen": "::",
-            "listen_port": port, "proto": "tcp-server", "dev": "tun",
-            "cipher": "AES-256-GCM", "auth": "SHA256",
-            "ca_path": "/etc/vireon/openvpn-ca.pem",
-            "cert_path": "/etc/vireon/openvpn-server.pem",
-            "key_path": "/etc/vireon/openvpn-server-key.pem",
-            "users": users.iter().map(|u| json!({"name": u.username, "password": u.credential})).collect::<Vec<_>>() }),
         _ => return Err(format!("unknown protocol {protocol}")),
     };
     if let Some(ps) = ps {
@@ -341,7 +313,6 @@ pub fn server_config_with_settings(protocol: &str, port: i64, users: &[ServerUse
             }
             "wireguard" => { cfg["mtu"] = json!(ps.mtu); }
             "shadowsocks" => { cfg["network"] = json!("tcp"); }
-            "openvpn" => { cfg["cipher"] = json!(ps.cipher); cfg["auth"] = json!(ps.auth_digest); }
             _ => {}
         }
     }
@@ -354,8 +325,6 @@ pub fn validate_link(protocol: &str, link: &str) -> Result<(), String> {
         "vless" => "vless://", "vmess" => "vmess://", "trojan" => "trojan://",
         "shadowsocks" => "ss://", "hysteria2" => "hysteria2://",
         "wireguard" => "wireguard://", "mtproto" => "tg://proxy?",
-        // File-based: validate the .ovpn text itself, not a link.
-        "openvpn" => return validate_ovpn(link),
         _ => return Err(format!("unknown protocol {protocol}")),
     };
     let rest = link.strip_prefix(prefix).ok_or("wrong scheme")?;
@@ -435,9 +404,8 @@ pub fn validate_server_config(protocol: &str, cfg: &Value) -> Result<(), String>
 }
 
 // ---------- safe command layer: fixed argv from an allowlist, never shell ----------
-pub const SERVICE_ALLOWLIST: [&str; 5] = [
+pub const SERVICE_ALLOWLIST: [&str; 4] = [
     "vireon-singbox", "vireon-hysteria2", "vireon-wireguard", "vireon-mtproto",
-    "vireon-openvpn",
 ];
 pub fn service_for(protocol: &str) -> Option<&'static str> {
     match protocol {
@@ -445,7 +413,6 @@ pub fn service_for(protocol: &str) -> Option<&'static str> {
         "hysteria2" => Some("vireon-hysteria2"),
         "wireguard" => Some("vireon-wireguard"),
         "mtproto" => Some("vireon-mtproto"),
-        "openvpn" => Some("vireon-openvpn"),
         _ => None,
     }
 }
@@ -505,9 +472,6 @@ pub struct ProtocolSettingsBody {
     #[serde(alias = "obfs-password")]
     pub obfs_password: Option<String>,
     pub wg_ws: Option<bool>,
-    pub ca_cert: Option<String>,
-    pub cipher: Option<String>,
-    pub auth_digest: Option<String>,
 }
 
 /// PUT /api/protocols/{protocol} — persist enabled + settings in the
@@ -545,9 +509,6 @@ pub async fn update_protocol(
     let down_mbps = nested.down_mbps.or(body.flat.down_mbps);
     let obfs_password = pick(nested.obfs_password, body.flat.obfs_password);
     let wg_ws = nested.wg_ws.or(body.flat.wg_ws);
-    let ca_cert = pick(nested.ca_cert, body.flat.ca_cert);
-    let cipher = pick(nested.cipher, body.flat.cipher);
-    let auth_digest = pick(nested.auth_digest, body.flat.auth_digest);
 
     let sync = (enabled, port, transport.clone(), security.clone(), path.clone(), host.clone(), sni.clone());
     let pool = state.pool().await;
@@ -562,12 +523,14 @@ pub async fn update_protocol(
     // broken links (e.g. transport=ws on hysteria2, security=banana).
     let allowed_transports: &[&str] = match protocol.as_str() {
         "vless" | "vmess" | "trojan" => &["tcp", "ws", "grpc", "httpupgrade", "xhttp"],
+        "shadowsocks" => &["tcp", "ws"],
         "wireguard" => &["udp"],
         _ => &["tcp"],
     };
     let allowed_security: &[&str] = match protocol.as_str() {
         "vless" => &["none", "tls", "reality"],
-        "vmess" | "trojan" | "openvpn" => &["none", "tls", "reality"],
+        "vmess" | "trojan" => &["none", "tls", "reality"],
+        "shadowsocks" => &["none", "tls"],
         _ => &["none"],
     };
     for (key, value, allowed) in [("transport", transport, allowed_transports),
@@ -635,33 +598,13 @@ pub async fn update_protocol(
         if v.len() > 128 || v.contains(char::is_whitespace) {
             return Err(ApiError::bad("invalid obfs_password"));
         }
-        settings::set(&pool, &format!("proto_{protocol}_obfs_password"), v).await?;
+        // Encrypted at rest when a server key is configured.
+        let stored = secrets::encrypt_secret(v).map_err(ApiError::internal)?;
+        settings::set(&pool, &format!("proto_{protocol}_obfs_password"), &stored).await?;
     }
     if let Some(v) = wg_ws {
         settings::set(&pool, &format!("proto_{protocol}_wg_ws"),
             if v { "1" } else { "0" }).await?;
-    }
-    if let Some(v) = ca_cert {
-        let v = v.trim();
-        if !v.is_empty() && (!v.contains("-----BEGIN CERTIFICATE-----")
-            || !v.contains("-----END CERTIFICATE-----") || v.len() > 16384) {
-            return Err(ApiError::bad("ca_cert must be a PEM certificate"));
-        }
-        settings::set(&pool, &format!("proto_{protocol}_ca_cert"), v).await?;
-    }
-    if let Some(v) = cipher {
-        let v = v.trim();
-        if !v.is_empty() && !["AES-256-GCM", "AES-128-GCM", "CHACHA20-POLY1305"].contains(&v) {
-            return Err(ApiError::bad("invalid cipher"));
-        }
-        settings::set(&pool, &format!("proto_{protocol}_cipher"), v).await?;
-    }
-    if let Some(v) = auth_digest {
-        let v = v.trim();
-        if !v.is_empty() && !["SHA256", "SHA512", "SHA384"].contains(&v) {
-            return Err(ApiError::bad("invalid auth_digest"));
-        }
-        settings::set(&pool, &format!("proto_{protocol}_auth_digest"), v).await?;
     }
     // Keep the seeded/default inbound in sync with legacy protocol
     // settings so links reflect either UI.
@@ -691,11 +634,20 @@ pub async fn get_server_config(
          WHERE up.protocol=? AND up.enabled=1 AND u.enabled=1 ORDER BY u.id")
         .bind(&protocol).fetch_all(&pool).await?;
     use sqlx::Row;
-    let users: Vec<ServerUser> = rows.iter().map(|r| ServerUser {
-        username: r.get("username"), credential: r.get("credential"),
-        extra: serde_json::from_str(&r.get::<String, _>("extra_json")).unwrap_or(json!({})),
-    }).collect();
-    let wg_priv = if protocol == "wireguard" { settings::get(&pool, "wg_server_private").await } else { String::new() };
+    // Decrypt only for core config generation; failure is a clear
+    // error, never ciphertext/empty credentials in the config.
+    let mut users: Vec<ServerUser> = Vec::new();
+    for r in &rows {
+        let credential = secrets::decrypt_secret(&r.get::<String, _>("credential"))
+            .map_err(|e| ApiError::internal(format!("credential for {protocol}: {e}")))?;
+        users.push(ServerUser {
+            username: r.get("username"), credential,
+            extra: serde_json::from_str(&r.get::<String, _>("extra_json")).unwrap_or(json!({})),
+        });
+    }
+    let wg_priv = if protocol == "wireguard" {
+        settings::wg_server_private(&pool).await.map_err(ApiError::internal)?
+    } else { String::new() };
     let ps = settings::protocol_settings(&map, &protocol);
     let cfg = server_config_with_settings(&protocol, port, &users, &wg_priv, Some(&ps)).map_err(ApiError::bad)?;
     validate_server_config(&protocol, &cfg).map_err(ApiError::internal)?;
@@ -735,16 +687,10 @@ pub async fn diagnostics(State(state): State<crate::AppState>) -> ApiResult<Json
         if *p == "wireguard" && ps.wg_ws {
             warnings.push("wireguard wg_ws on: requires server-side WebSocket tunnel endpoint (wstunnel) forwarding to the WG UDP port; plain UDP endpoint alone will not connect".into());
         }
-        if *p == "openvpn" && ps.ca_cert.is_empty() {
-            warnings.push("openvpn CA certificate not configured: .ovpn download unavailable until ca_cert is set in protocol settings".into());
-        }
-        if *p == "openvpn" && ps.transport != "tcp" {
-            warnings.push("openvpn transport is not tcp: Vireon profiles are TCP (proto tcp-client); UDP is blocked/throttled on the target networks".into());
-        }
         if *p == "mtproto" && ps.sni.is_empty() {
             warnings.push("mtproto has no SNI: plain secret form; set sni for mtg FakeTLS cores".into());
         }
-        if matches!(*p, "vless" | "vmess" | "trojan") && ps.transport == "ws" && ps.path.is_empty() {
+        if matches!(*p, "vless" | "vmess" | "trojan" | "shadowsocks") && ps.transport == "ws" && ps.path.is_empty() {
             warnings.push("ws transport with empty path: reverse proxies usually need a path".into());
         }
         let get = |k: &str| map.get(&format!("diag_{p}_{k}")).cloned().unwrap_or_default();
@@ -755,8 +701,6 @@ pub async fn diagnostics(State(state): State<crate::AppState>) -> ApiResult<Json
             "mtu": ps.mtu, "keepalive": ps.keepalive, "dns": ps.dns,
             "up_mbps": ps.up_mbps, "down_mbps": ps.down_mbps,
             "obfs_enabled": !ps.obfs_password.is_empty(), "wg_ws": ps.wg_ws,
-            "ca_configured": !ps.ca_cert.is_empty(),
-            "cipher": ps.cipher, "auth_digest": ps.auth_digest,
             "service": service_for(p),
             "core_status": if get("status").is_empty() { "unknown".to_string() } else { get("status") },
             "last_checked": get("last_checked").parse::<i64>().unwrap_or(0),
@@ -814,29 +758,15 @@ pub async fn service_action(
 mod tests {
     use super::*;
     #[test]
-    fn all_seven_protocols_generate_and_validate() {
+    fn all_six_protocols_generate_and_validate() {
         let creds = generate_credentials(7);
-        assert_eq!(creds.len(), 7);
+        assert_eq!(creds.len(), 6);
         for (proto, cred, extra) in &creds {
             let ctx = LinkCtx { host: "example.com", port: settings::default_port(proto),
                 name: "alice", wg_server_public: "c2VydmVycHVia2V5AAAAAAAAAAAAAAAAAAAAAAAAAAA=",
                 transport: "", security: "", path: "", sni: "", insecure: true, pinned_ca256: "", mtu: 1280, keepalive: 25, dns: "1.1.1.1", up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: false, reality_public_key: "", reality_short_id: "" };
-            if proto == "openvpn" {
-                // File-based: no share link; .ovpn profile instead.
-                assert!(client_link(proto, cred, extra, &ctx).is_err());
-                let ca = "-----BEGIN CERTIFICATE-----\nMIIBtest\n-----END CERTIFICATE-----";
-                let ovpn = openvpn_client_config("alice", cred, &ctx, ca, "", "").unwrap();
-                validate_ovpn(&ovpn).unwrap();
-                validate_link(proto, &ovpn).unwrap();
-                for needle in ["proto tcp-client", "remote example.com 1194",
-                               "cipher AES-256-GCM", "auth SHA256", "alice"] {
-                    assert!(ovpn.contains(needle), "ovpn missing {needle}: {ovpn}");
-                }
-                assert!(openvpn_client_config("alice", cred, &ctx, "", "", "").is_err());
-            } else {
-                let link = client_link(proto, cred, extra, &ctx).unwrap();
-                validate_link(proto, &link).unwrap_or_else(|e| panic!("{proto} link invalid: {e} ({link})"));
-            }
+            let link = client_link(proto, cred, extra, &ctx).unwrap();
+            validate_link(proto, &link).unwrap_or_else(|e| panic!("{proto} link invalid: {e} ({link})"));
             let cfg = server_config(proto, ctx.port,
                 &[ServerUser { username: "alice".into(), credential: cred.clone(), extra: extra.clone() }],
                 "c2VydmVycHJpdmF0ZQ==").unwrap();
@@ -847,7 +777,7 @@ mod tests {
     fn link_prefixes() {
         let creds = generate_credentials(1);
         let expect = ["vless://", "vmess://", "trojan://", "ss://", "wireguard://", "tg://proxy?"];
-        for ((proto, cred, extra), pre) in creds.iter().filter(|(p, _, _)| p != "openvpn").zip(expect) {
+        for ((proto, cred, extra), pre) in creds.iter().zip(expect) {
             let ctx = LinkCtx { host: "h.example.com", port: 443, name: "bob", wg_server_public: "AAAA",
                 transport: "", security: "", path: "", sni: "", insecure: true, pinned_ca256: "", mtu: 1280, keepalive: 25, dns: "1.1.1.1", up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: false, reality_public_key: "", reality_short_id: "" };
             assert!(client_link(proto, cred, extra, &ctx).unwrap().starts_with(pre), "{proto}");

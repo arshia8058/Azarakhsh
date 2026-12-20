@@ -1,7 +1,14 @@
 import { useEffect, useState } from 'react';
-import { api, unwrap, pick } from '../lib/api';
+import { api, unwrap, pick, fmtDate, listOf } from '../lib/api';
 import { useI18n, Lang } from '../lib/i18n';
 import { btnGhost, btnPrimary, Card, ErrorBox, input, label, Spinner, useFetch, errMsg } from '../lib/ui';
+
+const NOTIFY_FIELDS = [
+  ['expiry', 'notifyExpiry'], ['volume', 'notifyVolume'], ['core', 'notifyCore'],
+  ['disk', 'notifyDisk'], ['ram', 'notifyRam'], ['backup', 'notifyBackup'],
+  ['operator', 'notifyOperator'], ['user_created', 'notifyUserCreated'],
+  ['login_failed', 'notifyLoginFailed'],
+] as const;
 
 const PORT_FIELDS = [
   ['panel_port', 'Panel'], ['vless_port', 'VLESS'], ['vmess_port', 'VMess'], ['trojan_port', 'Trojan'],
@@ -20,6 +27,16 @@ export default function Settings() {
   const [geo, setGeo] = useState<any>(null);
   const [geoCode, setGeoCode] = useState(''); const [geoName, setGeoName] = useState('');
   const [geoCity, setGeoCity] = useState(''); const [geoMsg, setGeoMsg] = useState('');
+  const [tlsPath, setTlsPath] = useState('');
+  const [timezone, setTimezone] = useState('Asia/Tehran');
+  const [panelHttps, setPanelHttps] = useState(false);
+  const [retentionDays, setRetentionDays] = useState('90');
+  const [updateUrl, setUpdateUrl] = useState('');
+  const [versionInfo, setVersionInfo] = useState<any>(null);
+  const [notifications, setNotifications] = useState<Record<string, boolean>>({});
+  const [secretEncrypted, setSecretEncrypted] = useState(false);
+  const { data: sessionsData, reload: reloadSessions } =
+    useFetch(async () => listOf(await api.get('/auth/sessions')));
   useEffect(() => {
     if (!data) return;
     const d = data.settings ?? data;
@@ -36,13 +53,22 @@ export default function Settings() {
     setGeoCode(String(d.geo?.country_code ?? ''));
     setGeoName(d.geo?.status === 'unknown' ? '' : String(d.geo?.country_name ?? ''));
     setGeoCity(String(d.geo?.city ?? ''));
+    setTlsPath(String(pick(d, 'tls_cert_path') ?? ''));
+    setTimezone(String(pick(d, 'timezone') ?? 'Asia/Tehran'));
+    setPanelHttps(Boolean(d.panel_https));
+    setRetentionDays(String(d.data_retention_days ?? 90));
+    setUpdateUrl(String(d.update_url ?? ''));
+    setNotifications(d.notifications ?? {});
+    setSecretEncrypted(Boolean(d.secret_encryption_configured));
     // Never prefill a secret token; API should not return it.
   }, [data]);
   if (loading) return <Spinner />;
   if (error) return <ErrorBox error={error} onRetry={reload} />;
   const save = async () => {
     setBusy(true); setMsg('');
-    const body: any = { server_host: host, host, language: lang, telegram_chat_id: tgChat };
+    const body: any = { server_host: host, host, language: lang, telegram_chat_id: tgChat, tls_cert_path: tlsPath,
+      timezone, panel_https: panelHttps, data_retention_days: Number(retentionDays || 0),
+      update_url: updateUrl, notifications };
     for (const [k] of PORT_FIELDS) if (ports[k]) body[k] = Number(ports[k]);
     if (tgToken) body.telegram_bot_token = tgToken;
     try { await api.put('/settings', body); setMsg('✓ ' + t('saved')); setTgToken(''); reload(); }
@@ -64,6 +90,31 @@ export default function Settings() {
       setGeoMsg('✓ ' + t('saved')); reload();
     } catch (e) { setGeoMsg(errMsg(e)); } finally { setBusy(false); }
   };
+  const checkUpdate = async () => {
+    setBusy(true);
+    try { setVersionInfo(await api.get('/version')); }
+    catch (e) { setVersionInfo({ error: errMsg(e) }); } finally { setBusy(false); }
+  };
+  const runMaintenance = async () => {
+    setBusy(true); setMsg('');
+    try { await api.post('/settings/maintenance', {}); setMsg('✓ ' + t('saved')); reload(); }
+    catch (e) { setMsg(errMsg(e)); } finally { setBusy(false); }
+  };
+  const runCleanup = async () => {
+    setBusy(true); setMsg('');
+    try { await api.post('/settings/cleanup', {}); setMsg('✓ ' + t('saved')); }
+    catch (e) { setMsg(errMsg(e)); } finally { setBusy(false); }
+  };
+  const revokeSession = async (id: any) => {
+    setBusy(true);
+    try { await api.del(`/auth/sessions/${id}`); await reloadSessions(); }
+    catch (e) { setMsg(errMsg(e)); } finally { setBusy(false); }
+  };
+  const forceLogout = async () => {
+    setBusy(true);
+    try { await api.post('/auth/force-logout', {}); await reloadSessions(); }
+    catch (e) { setMsg(errMsg(e)); } finally { setBusy(false); }
+  };
   return <div className="grid lg:grid-cols-2 gap-4 items-start">
     <Card>
       <h3 className="font-bold mb-4">{t('general')}</h3>
@@ -73,6 +124,30 @@ export default function Settings() {
       <select className={input} value={lang} onChange={e => setLang(e.target.value as Lang)}>
         <option value="fa">فارسی</option><option value="en">English</option>
       </select>
+      <label className={`${label} mt-4`}>{t('timezone')}</label>
+      <input className={input} value={timezone} onChange={e => setTimezone(e.target.value)} dir="ltr" placeholder="Asia/Tehran" />
+      <label className="flex items-center gap-2 mt-4 text-sm cursor-pointer">
+        <input type="checkbox" checked={panelHttps} onChange={e => setPanelHttps(e.target.checked)} />
+        {t('panelHttps')}
+      </label>
+      <label className={`${label} mt-4`}>{t('dataRetention')}</label>
+      <input className={input} type="number" min="0" max="3650" dir="ltr"
+        value={retentionDays} onChange={e => setRetentionDays(e.target.value)} />
+      <label className={`${label} mt-4`}>{t('updateUrl')}</label>
+      <input className={input} value={updateUrl} onChange={e => setUpdateUrl(e.target.value)} dir="ltr" placeholder="https://…" />
+      <div className="flex flex-wrap items-center gap-2 mt-4">
+        <button className={btnGhost} onClick={checkUpdate} disabled={busy}>{t('checkUpdate')}</button>
+        <button className={btnGhost} onClick={runMaintenance} disabled={busy}>{t('runMaintenance')}</button>
+        <button className={btnGhost} onClick={runCleanup} disabled={busy}>{t('runCleanup')}</button>
+      </div>
+      {versionInfo && <p className="text-sm text-muted mt-3" dir="auto">
+        {t('currentVersion')}: <span dir="ltr">{versionInfo.version ?? '—'}</span>
+        {versionInfo.update_configured
+          ? <> · {t('latestVersion')}: <span dir="ltr">{versionInfo.latest_version ?? '—'}</span>
+              {versionInfo.update_available ? <> · <b className="text-neon">{t('updateAvailable')}</b></> : null}
+              {versionInfo.error ? <> · <span dir="ltr">{versionInfo.error}</span></> : null}</>
+          : <> · {t('noUpdateUrl')}</>}
+      </p>}
       <h4 className="font-bold mt-6 mb-3">{t('ports')}</h4>
       <div className="grid grid-cols-2 gap-3">{PORT_FIELDS.map(([k, name]) =>
         <div key={k}><label className={label}><span dir="ltr">{name}</span></label>
@@ -84,8 +159,21 @@ export default function Settings() {
       <label className={label}>{t('telegramToken')}{tgConfigured ? ' ✓' : ''}</label>
       <input className={input} type="password" value={tgToken} onChange={e => setTgToken(e.target.value)} dir="ltr"
         placeholder={tgConfigured ? '••••••••' : ''} autoComplete="off" />
+      <label className={`${label} mt-4`}>{t('tlsCert')} (path)</label>
+      <input className={input} value={tlsPath} onChange={e => setTlsPath(e.target.value)} dir="ltr"
+        placeholder="/etc/letsencrypt/live/example.com/fullchain.pem" autoComplete="off" />
       <label className={`${label} mt-4`}>{t('telegramChat')}</label>
       <input className={input} value={tgChat} onChange={e => setTgChat(e.target.value)} dir="ltr" />
+      {secretEncrypted && <p className="text-xs text-neon mt-2">🔒 {t('secretEncrypted')}</p>}
+      <h4 className="font-bold mt-6 mb-3">{t('notifications')}</h4>
+      <div className="grid sm:grid-cols-2 gap-2">
+        {NOTIFY_FIELDS.map(([key, labelKey]) =>
+          <label key={key} className="flex items-center gap-2 text-sm cursor-pointer">
+            <input type="checkbox" checked={notifications[key] !== false}
+              onChange={e => setNotifications({ ...notifications, [key]: e.target.checked })} />
+            {t(labelKey as any)}
+          </label>)}
+      </div>
       <div className="flex items-center gap-3 mt-6">
         <button className={btnPrimary} onClick={save} disabled={busy}>{busy ? '…' : t('save')}</button>
         {msg && <span className="text-sm text-muted">{msg}</span>}
@@ -117,6 +205,22 @@ export default function Settings() {
         <button className={btnPrimary} onClick={saveGeo} disabled={busy}>{t('save')}</button>
         {geoMsg && <span className="text-sm text-muted" dir="auto">{geoMsg}</span>}
       </div>
+    </Card>
+    <Card>
+      <h3 className="font-bold mb-4">{t('sessions')}</h3>
+      <div className="space-y-2">
+        {(sessionsData ?? []).map((sess: any) =>
+          <div key={sess.id} className="flex flex-wrap items-center gap-2 border border-line rounded-xl px-3 py-2 text-sm">
+            <span className="font-medium" dir="ltr">{sess.username}</span>
+            <span className="text-muted text-xs" dir="ltr">{sess.ip || '—'}</span>
+            <span className="text-muted text-xs">{fmtDate(sess.created_at, lang === 'fa' ? 'fa-IR' : 'en-US')}</span>
+            {sess.current && <span className="text-neon text-xs">● {t('currentSession')}</span>}
+            <button className={`${btnGhost} !px-2.5 !py-1 text-xs ms-auto`} disabled={busy}
+              onClick={() => revokeSession(sess.id)}>{t('revokeSession')}</button>
+          </div>)}
+        {(sessionsData ?? []).length === 0 && <p className="text-muted text-sm">—</p>}
+      </div>
+      <button className={`${btnGhost} mt-4`} onClick={forceLogout} disabled={busy}>{t('forceLogout')}</button>
     </Card>
   </div>;
 }

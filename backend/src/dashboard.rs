@@ -1,5 +1,5 @@
-use crate::{now, servers, ApiResult, AppState};
-use axum::{extract::State, Json};
+use crate::{auth::AdminCtx, now, servers, settings, telemetry, ApiResult, AppState};
+use axum::{extract::State, Extension, Json};
 use serde_json::{json, Value};
 use sqlx::Row;
 use std::collections::HashMap;
@@ -45,31 +45,43 @@ fn latest_backup_file_mtime(dir: &std::path::Path) -> Option<i64> {
     latest
 }
 
-pub async fn dashboard(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+pub async fn dashboard(State(state): State<AppState>, Extension(ctx): Extension<AdminCtx>)
+    -> ApiResult<Json<Value>>
+{
     let pool = state.pool().await;
     let t = now();
+    // Operator isolation: counts/traffic only over their own users.
+    let scope = if ctx.is_operator() { " WHERE owner_admin_id=?" } else { "" };
     // Status precedence mirrors users::user_status:
-    // disabled > expired > volume_exceeded > active.
-    let row = sqlx::query(
+    // disabled > not_started > expired > volume_exceeded > active.
+    let sql = format!(
         "SELECT COUNT(*) AS total, \
                 COALESCE(SUM(enabled),0) AS enabled, \
                 COALESCE(SUM(CASE WHEN enabled=0 THEN 1 ELSE 0 END),0) AS disabled, \
-                COALESCE(SUM(CASE WHEN enabled=1 AND expires_at IS NOT NULL AND expires_at>0 AND expires_at<=? THEN 1 ELSE 0 END),0) AS expired, \
-                COALESCE(SUM(CASE WHEN enabled=1 AND (expires_at IS NULL OR expires_at=0 OR expires_at>?) \
+                COALESCE(SUM(CASE WHEN enabled=1 AND start_at IS NOT NULL AND start_at>? THEN 1 ELSE 0 END),0) AS not_started, \
+                COALESCE(SUM(CASE WHEN enabled=1 AND (start_at IS NULL OR start_at<=?) \
+                    AND expires_at IS NOT NULL AND expires_at>0 AND expires_at<=? THEN 1 ELSE 0 END),0) AS expired, \
+                COALESCE(SUM(CASE WHEN enabled=1 AND (start_at IS NULL OR start_at<=?) \
+                    AND (expires_at IS NULL OR expires_at=0 OR expires_at>?) \
                     AND volume_limit_bytes>0 AND upload_bytes+download_bytes>=volume_limit_bytes THEN 1 ELSE 0 END),0) AS volume_exceeded, \
-                COALESCE(SUM(CASE WHEN enabled=1 AND (expires_at IS NULL OR expires_at=0 OR expires_at>?) \
+                COALESCE(SUM(CASE WHEN enabled=1 AND (start_at IS NULL OR start_at<=?) \
+                    AND (expires_at IS NULL OR expires_at=0 OR expires_at>?) \
                     AND (volume_limit_bytes=0 OR upload_bytes+download_bytes<volume_limit_bytes) THEN 1 ELSE 0 END),0) AS active, \
                 COALESCE(SUM(upload_bytes),0) AS up, COALESCE(SUM(download_bytes),0) AS down, \
                 COALESCE(SUM(CASE WHEN volume_limit_bytes>0 THEN volume_limit_bytes ELSE 0 END),0) AS limit_bytes, \
                 COALESCE(SUM(CASE WHEN volume_limit_bytes>0 \
                     THEN MAX(volume_limit_bytes-upload_bytes-download_bytes,0) ELSE 0 END),0) AS remaining_bytes \
-         FROM users")
-        .bind(t).bind(t).bind(t).fetch_one(&pool).await?;
+         FROM users{scope}");
+    let mut q = sqlx::query(&sql);
+    for _ in 0..7 { q = q.bind(t); }
+    if ctx.is_operator() { q = q.bind(ctx.admin_id); }
+    let row = q.fetch_one(&pool).await?;
     let total: i64 = row.get("total");
     let enabled: i64 = row.get("enabled");
     let disabled: i64 = row.get("disabled");
     let expired: i64 = row.get("expired");
     let volume_exceeded: i64 = row.get("volume_exceeded");
+    let not_started: i64 = row.get("not_started");
     let active: i64 = row.get("active");
     let up: i64 = row.get("up");
     let down: i64 = row.get("down");
@@ -78,10 +90,19 @@ pub async fn dashboard(State(state): State<AppState>) -> ApiResult<Json<Value>> 
 
     // traffic_daily: last 14 days (UTC), real sums, zero-filled.
     let since = date_string(t - 13 * 86_400);
-    let daily_rows = sqlx::query(
-        "SELECT day, COALESCE(SUM(upload_bytes),0) AS up, COALESCE(SUM(download_bytes),0) AS down \
-         FROM traffic_daily WHERE day>=? GROUP BY day")
-        .bind(&since).fetch_all(&pool).await?;
+    let daily_rows = if ctx.is_operator() {
+        sqlx::query(
+            "SELECT td.day AS day, COALESCE(SUM(td.upload_bytes),0) AS up, \
+                    COALESCE(SUM(td.download_bytes),0) AS down \
+             FROM traffic_daily td JOIN users u ON u.id=td.user_id \
+             WHERE td.day>=? AND u.owner_admin_id=? GROUP BY td.day")
+            .bind(&since).bind(ctx.admin_id).fetch_all(&pool).await?
+    } else {
+        sqlx::query(
+            "SELECT day, COALESCE(SUM(upload_bytes),0) AS up, COALESCE(SUM(download_bytes),0) AS down \
+             FROM traffic_daily WHERE day>=? GROUP BY day")
+            .bind(&since).fetch_all(&pool).await?
+    };
     let mut by_day: HashMap<String, (i64, i64)> = HashMap::new();
     for r in &daily_rows {
         by_day.insert(r.get::<String, _>("day"), (r.get("up"), r.get("down")));
@@ -92,14 +113,28 @@ pub async fn dashboard(State(state): State<AppState>) -> ApiResult<Json<Value>> 
         json!({"date": date, "bytes": u + d, "upload_bytes": u, "download_bytes": d})
     }).collect();
 
-    let events = sqlx::query(
-        "SELECT id,action,target,detail,created_at FROM audit_log ORDER BY id DESC LIMIT 10")
-        .fetch_all(&pool).await?;
-    let backups: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM backups").fetch_one(&pool).await?;
-    let latest_backup_row: Option<i64> =
-        sqlx::query_scalar("SELECT MAX(created_at) FROM backups").fetch_one(&pool).await?;
-    let latest_backup = [latest_backup_row, latest_backup_file_mtime(&state.backup_dir)]
-        .into_iter().flatten().max();
+    // Recent events: full roles see all, operators only their own
+    // actions, viewers none (audit is off-limits to them).
+    let events = if ctx.is_viewer() {
+        vec![]
+    } else if ctx.is_operator() {
+        sqlx::query(
+            "SELECT id,action,target,detail,created_at FROM audit_log \
+             WHERE admin_id=? ORDER BY id DESC LIMIT 10")
+            .bind(ctx.admin_id).fetch_all(&pool).await?
+    } else {
+        sqlx::query(
+            "SELECT id,action,target,detail,created_at FROM audit_log ORDER BY id DESC LIMIT 10")
+            .fetch_all(&pool).await?
+    };
+    let (backups, latest_backup) = if ctx.is_full() {
+        let backups: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM backups").fetch_one(&pool).await?;
+        let latest_backup_row: Option<i64> =
+            sqlx::query_scalar("SELECT MAX(created_at) FROM backups").fetch_one(&pool).await?;
+        let latest = [latest_backup_row, latest_backup_file_mtime(&state.backup_dir)]
+            .into_iter().flatten().max();
+        (backups, latest)
+    } else { (0, None) };
 
     // Real alerts only; empty when nothing needs attention.
     let mut alerts: Vec<Value> = vec![];
@@ -111,21 +146,71 @@ pub async fn dashboard(State(state): State<AppState>) -> ApiResult<Json<Value>> 
         alerts.push(json!({"type": "volume_exceeded", "count": volume_exceeded,
             "message": format!("{volume_exceeded} user(s) exceeded their volume limit")}));
     }
-    match latest_backup {
-        None => alerts.push(json!({"type": "no_backup",
-            "message": "no backup has been created yet"})),
-        Some(ts) if t - ts > 7 * 86_400 => alerts.push(json!({
-            "type": "backup_old", "age_days": (t - ts) / 86_400,
-            "message": format!("last backup is {} day(s) old", (t - ts) / 86_400)})),
-        _ => {}
+    if ctx.is_full() {
+        match latest_backup {
+            None => alerts.push(json!({"type": "no_backup",
+                "message": "no backup has been created yet"})),
+            Some(ts) if t - ts > 7 * 86_400 => alerts.push(json!({
+                "type": "backup_old", "age_days": (t - ts) / 86_400,
+                "message": format!("last backup is {} day(s) old", (t - ts) / 86_400)})),
+            _ => {}
+        }
     }
 
-    let stats = servers::collect_stats().await;
+    let mut stats = servers::collect_stats().await;
+    servers::enrich_stats(&pool, &mut stats).await;
     let services = servers::services_json(&state).await;
+    let (online_users, active_connections) = telemetry::online_counts(&pool, &ctx).await;
+    // Host alerts (disk/RAM/TLS/core) only for non-operator roles;
+    // operators get their scoped user alerts + online counts.
+    if !ctx.is_operator() {
+        let disk_pct = stats["disk"]["used_percent"].as_f64().unwrap_or(0.0);
+        if disk_pct >= 90.0 {
+            alerts.push(json!({"type": "disk_full", "used_percent": disk_pct,
+                "message": format!("disk is {disk_pct:.0}% full")}));
+        }
+        let ram_pct = stats["memory"]["used_percent"].as_f64().unwrap_or(0.0);
+        if ram_pct >= 90.0 {
+            alerts.push(json!({"type": "ram_full", "used_percent": ram_pct,
+                "message": format!("memory is {ram_pct:.0}% used")}));
+        }
+        match stats["tls"]["status"].as_str() {
+            Some("expired") => alerts.push(json!({"type": "tls_expired",
+                "days_left": stats["tls"]["days_left"],
+                "message": "TLS certificate has expired"})),
+            Some("expiring") => alerts.push(json!({"type": "tls_expiring",
+                "days_left": stats["tls"]["days_left"],
+                "message": format!("TLS certificate expires in {} day(s)",
+                    stats["tls"]["days_left"].as_i64().unwrap_or(0))})),
+            _ => {}
+        }
+        // Core service down: only from a real persisted health-check
+        // probe result (diag_*), never assumed.
+        if ctx.is_full() {
+            let map = settings::get_all(&pool).await;
+            for svc in &services {
+                let proto = svc["id"].as_str().unwrap_or("");
+                if svc["enabled"].as_bool() == Some(true)
+                    && map.get(&format!("diag_{proto}_status")).map(|v| v.as_str()) == Some("offline") {
+                    alerts.push(json!({"type": "core_service_down", "protocol": proto,
+                        "last_checked": map.get(&format!("diag_{proto}_last_checked"))
+                            .and_then(|v| v.parse::<i64>().ok()),
+                        "message": format!("{proto} was offline at the last health check")}));
+                }
+            }
+        }
+    }
     Ok(Json(json!({
+        "role": ctx.role,
         "users": {"total": total, "active": active, "enabled": enabled,
-                  "disabled": disabled, "expired": expired,
-                  "volume_exceeded": volume_exceeded},
+                  "disabled": disabled, "expired": expired, "not_started": not_started,
+                  "volume_exceeded": volume_exceeded,
+                  "online": online_users, "online_users": online_users,
+                  "active_connections": active_connections},
+        "online_users": online_users,
+        "active_connections": active_connections,
+        "network": stats["network"],
+        "tls": if ctx.is_operator() { json!(null) } else { stats["tls"].clone() },
         "traffic": {"upload_bytes": up, "download_bytes": down,
                     "total_bytes": up + down, "used_bytes": up + down,
                     "limit_bytes": limit_bytes, "remaining_bytes": remaining_bytes},

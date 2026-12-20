@@ -16,12 +16,21 @@ export const userStatus = (u: any): string => {
 export const usedBytes = (u: any) => pick(u, 'used_bytes', 'usage_bytes', 'traffic_used_bytes', 'used');
 export const limitBytes = (u: any) => pick(u, 'volume_bytes', 'limit_bytes', 'quota_bytes', 'total_bytes');
 
+const dateInput = (v: any): string => {
+  const n = num(v);
+  if (n) return new Date((n < 1e12 ? n * 1000 : n)).toISOString().slice(0, 10);
+  return v ? String(v).slice(0, 10) : '';
+};
+
 function UserForm({ initial, onClose, onSaved }: { initial?: any; onClose: () => void; onSaved: () => void }) {
   const { t } = useI18n();
   const [name, setName] = useState(initial?.name ?? initial?.username ?? '');
   const [volumeGb, setVolumeGb] = useState(() => { const b = num(limitBytes(initial ?? {})); return b ? String(+(b / GB).toFixed(2)) : ''; });
   const [days, setDays] = useState('');
-  const [expiry, setExpiry] = useState(() => { const e = pick(initial ?? {}, 'expires_at', 'expiry'); return e ? String(e).slice(0, 10) : ''; });
+  const [expiry, setExpiry] = useState(() => dateInput(pick(initial ?? {}, 'expires_at', 'expiry')));
+  const [startAt, setStartAt] = useState(() => dateInput(initial?.start_at));
+  const [deviceLimit, setDeviceLimit] = useState(() => initial?.device_limit ? String(initial.device_limit) : '');
+  const [expiryMessage, setExpiryMessage] = useState(initial?.expiry_message ?? '');
   const [note, setNote] = useState(initial?.note ?? '');
   const [enabled, setEnabled] = useState(initial ? userStatus(initial) !== 'disabled' : true);
   const [protos, setProtos] = useState<string[]>(() => {
@@ -36,6 +45,9 @@ function UserForm({ initial, onClose, onSaved }: { initial?: any; onClose: () =>
       name, username: name, note, enabled, protocols: protos,
       volume_bytes: volumeGb ? Math.round(Number(volumeGb) * GB) : 0,
       expires_at: expiry ? new Date(expiry + 'T23:59:59').toISOString() : null,
+      start_at: startAt ? new Date(startAt + 'T00:00:00').toISOString() : null,
+      device_limit: deviceLimit ? Number(deviceLimit) : 0,
+      expiry_message: expiryMessage,
     };
     if (!initial && days) body.duration_days = Number(days);
     try {
@@ -65,6 +77,15 @@ function UserForm({ initial, onClose, onSaved }: { initial?: any; onClose: () =>
             <input type="checkbox" className="!w-3.5 !h-3.5" checked={protos.includes(p.id)}
               onChange={e => setProtos(e.target.checked ? [...protos, p.id] : protos.filter(x => x !== p.id))} />
             <span dir="ltr">{p.name}</span></label>)}</div></div>
+      <div className="grid grid-cols-2 gap-3">
+        <div><label className={label}>{t('startAt')}</label>
+          <input className={input} type="date" value={startAt} onChange={e => setStartAt(e.target.value)} dir="ltr" /></div>
+        <div><label className={label}>{t('deviceLimit')}</label>
+          <input className={input} type="number" min="0" value={deviceLimit} onChange={e => setDeviceLimit(e.target.value)} dir="ltr" />
+          <p className="text-[11px] text-muted mt-1">{t('unlimitedHint')}</p></div>
+      </div>
+      <div><label className={label}>{t('expiryMessage')}</label>
+        <input className={input} value={expiryMessage} onChange={e => setExpiryMessage(e.target.value)} maxLength={500} /></div>
       <div><label className={label}>{t('note')}</label>
         <input className={input} value={note} onChange={e => setNote(e.target.value)} /></div>
       <label className="flex items-center gap-2 text-sm cursor-pointer">
@@ -93,7 +114,9 @@ function AmountModal({ title, unit, onClose, onOk }: { title: string; unit: stri
   </Modal>;
 }
 
-export default function Users({ openUser }: { openUser: (id: string | number) => void }) {
+export default function Users({ openUser, role = 'owner' }: { openUser: (id: string | number) => void; role?: string }) {
+  const readOnly = role === 'viewer';
+  const isFull = role === 'owner' || role === 'admin';
   const { t, locale } = useI18n();
   const [search, setSearch] = useState(''); const [status, setStatus] = useState('all'); const [page, setPage] = useState(1);
   const [selected, setSelected] = useState<Set<any>>(new Set());
@@ -131,12 +154,24 @@ export default function Users({ openUser }: { openUser: (id: string | number) =>
         onChange={e => { setSearch(e.target.value); setPage(1); }} />
       <select className={`${input} !w-auto`} value={status} onChange={e => { setStatus(e.target.value); setPage(1); }}>
         <option value="all">{t('all')}</option><option value="active">{t('active')}</option>
+        <option value="not_started">{t('notStarted')}</option>
         <option value="disabled">{t('disabled')}</option><option value="expired">{t('expired')}</option>
+        <option value="volume_exceeded">{t('volumeExceeded')}</option>
       </select>
-      <button className={btnPrimary} onClick={() => setForm({})}>+ {t('createUser')}</button>
+      <button className={btnGhost} onClick={async () => {
+        try {
+          const res = await fetch('/api/users/export.csv', { credentials: 'include' });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const url = URL.createObjectURL(await res.blob());
+          const a = document.createElement('a'); a.href = url; a.download = 'vireon-users.csv'; a.click();
+          URL.revokeObjectURL(url);
+        } catch (e) { setActionError(errMsg(e)); }
+      }}>{t('exportCsv')}</button>
+      {isFull && <button className={btnGhost} onClick={() => run(() => api.post('/users/maintenance'))}>{t('maintenance')}</button>}
+      {!readOnly && <button className={btnPrimary} onClick={() => setForm({})}>+ {t('createUser')}</button>}
     </div>
 
-    {selected.size > 0 && <Card className="flex flex-wrap items-center gap-2 !py-3">
+    {!readOnly && selected.size > 0 && <Card className="flex flex-wrap items-center gap-2 !py-3">
       <span className="text-sm text-muted">{selected.size.toLocaleString(locale)} {t('selected')}</span>
       <select className={`${input} !w-auto !py-1.5`} value={bulkAction} onChange={e => setBulkAction(e.target.value)}>
         <option value="enable">{t('enable')}</option><option value="disable">{t('disable')}</option>
@@ -154,8 +189,8 @@ export default function Users({ openUser }: { openUser: (id: string | number) =>
         <div className="overflow-x-auto">
           <table className="w-full text-sm min-w-[760px]">
             <thead><tr className="text-muted text-xs border-b border-line text-start">
-              <th className="p-3"><input type="checkbox" checked={users.every((u: any) => selected.has(u.id))}
-                onChange={e => setSelected(e.target.checked ? new Set(users.map((u: any) => u.id)) : new Set())} /></th>
+              {!readOnly && <th className="p-3"><input type="checkbox" checked={users.every((u: any) => selected.has(u.id))}
+                onChange={e => setSelected(e.target.checked ? new Set(users.map((u: any) => u.id)) : new Set())} /></th>}
               {[t('name'), t('status'), t('usage'), t('expiry'), t('created'), t('actions')].map(h =>
                 <th key={h} className="p-3 font-medium text-start">{h}</th>)}
             </tr></thead>
@@ -163,7 +198,7 @@ export default function Users({ openUser }: { openUser: (id: string | number) =>
               const used = num(usedBytes(u)), lim = num(limitBytes(u));
               const st = userStatus(u);
               return <tr key={u.id} className="border-b border-line/60 hover:bg-panel2/60 transition">
-                <td className="p-3"><input type="checkbox" checked={selected.has(u.id)} onChange={() => toggle(u.id)} /></td>
+                {!readOnly && <td className="p-3"><input type="checkbox" checked={selected.has(u.id)} onChange={() => toggle(u.id)} /></td>}
                 <td className="p-3">
                   <button className="font-bold text-slate-100 hover:text-neon" dir="ltr" onClick={() => openUser(u.id)}>{u.name ?? u.username ?? u.id}</button>
                   {Array.isArray(u.protocols) && <div className="text-[11px] text-muted" dir="ltr">
@@ -178,6 +213,7 @@ export default function Users({ openUser }: { openUser: (id: string | number) =>
                 <td className="p-3 text-xs text-muted">{fmtDate(pick(u, 'created_at'), locale)}</td>
                 <td className="p-3"><div className="flex flex-wrap gap-1">
                   <button className={`${btnGhost} !px-2 !py-1 text-xs`} onClick={() => openUser(u.id)}>{t('detail')}</button>
+                  {!readOnly && <>
                   <button className={`${btnGhost} !px-2 !py-1 text-xs`} onClick={() => setForm({ user: u })}>{t('edit')}</button>
                   {st === 'disabled'
                     ? <button className={`${btnGhost} !px-2 !py-1 text-xs !text-neon`} onClick={() => run(() => api.post(`/users/${u.id}/enable`))}>{t('enable')}</button>
@@ -186,6 +222,7 @@ export default function Users({ openUser }: { openUser: (id: string | number) =>
                   <button className={`${btnGhost} !px-2 !py-1 text-xs`} onClick={() => setAmount({ title: t('addVolume'), unit: 'GB', fn: async n => run(() => api.post(`/users/${u.id}/add-volume`, { volume_bytes: Math.round(n * GB) })) })}>{t('addVolume')}</button>
                   <button className={`${btnGhost} !px-2 !py-1 text-xs`} onClick={() => setConfirm({ msg: t('resetUsage'), fn: async () => run(() => api.post(`/users/${u.id}/reset-usage`)) })}>{t('resetUsage')}</button>
                   <button className={`${btnDanger} !px-2 !py-1 text-xs`} onClick={() => setConfirm({ msg: `${t('del')}: ${u.name ?? u.username ?? u.id}`, fn: async () => run(() => api.del(`/users/${u.id}`)) })}>{t('del')}</button>
+                  </>}
                 </div></td>
               </tr>;
             })}</tbody>

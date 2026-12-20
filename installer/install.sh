@@ -446,6 +446,20 @@ install_vireonctl() {
 }
 
 run_migrations() {
+    # Upgrade path: back up the existing database BEFORE migrating.
+    # (The binary also snapshots <db>.pre-upgrade-*.bak itself when
+    # migrations are pending; this bundle is the operator-visible copy.)
+    if [[ -s "${DATA_DIR}/vireon.db" ]]; then
+        local pre_backup="${BACKUP_DIR}/vireon-pre-upgrade-$(date +%Y%m%d-%H%M%S).tar.gz"
+        log "Existing database found; backing up before migration: ${pre_backup}"
+        install -d -o "${VIREON_USER}" -g "${VIREON_GROUP}" -m 0750 "${BACKUP_DIR}"
+        if ! runuser -u "${VIREON_USER}" -- "${BIN_DIR}/vireon" backup \
+                --config "${CONFIG_FILE}" --output "${pre_backup}"; then
+            die "Pre-upgrade backup failed; migration aborted, database untouched."
+        fi
+        chmod 0600 "${pre_backup}" 2>/dev/null || true
+        log "Pre-upgrade backup created: ${pre_backup}"
+    fi
     log "Running database migrations (vireon migrate)..."
     # Run as the service user so the DB files are owned correctly.
     runuser -u "${VIREON_USER}" -- "${BIN_DIR}/vireon" migrate --config "${CONFIG_FILE}"

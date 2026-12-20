@@ -43,14 +43,15 @@ export function Empty() { const { t } = useI18n(); return <p className="text-mut
 export function Badge({ value }: { value: string }) {
   const v = String(value || 'unknown').toLowerCase();
   const cls = ['active','enabled','online','running','healthy','ok','up'].includes(v) ? 'bg-neon/15 text-neon border-neon/40'
-    : ['expired','revoked','unhealthy','failed','down','error'].includes(v) ? 'bg-red-500/15 text-red-300 border-red-500/40'
+    : ['expired','revoked','unhealthy','failed','down','error','volume_exceeded'].includes(v) ? 'bg-red-500/15 text-red-300 border-red-500/40'
     : ['disabled','offline','stopped'].includes(v) ? 'bg-zinc-500/15 text-zinc-300 border-zinc-500/40'
     : 'bg-amber-500/15 text-amber-300 border-amber-500/40';
   const { t } = useI18n();
   const text = v === 'active' ? t('active') : v === 'disabled' ? t('disabled') : v === 'expired' ? t('expired')
     : v === 'enabled' ? t('enabled') : v === 'online' || v === 'running' || v === 'up' ? t('online')
     : v === 'offline' || v === 'stopped' || v === 'down' ? t('offline') : v === 'healthy' || v === 'ok' ? t('healthy')
-    : v === 'revoked' ? t('revoked') : value || t('unknown');
+    : v === 'revoked' ? t('revoked') : v === 'not_started' ? t('notStarted') : v === 'volume_exceeded' ? t('volumeExceeded')
+    : ['owner','admin','operator','viewer'].includes(v) ? t(('role' + v[0].toUpperCase() + v.slice(1)) as any) : value || t('unknown');
   return <span className={`inline-flex px-2 py-0.5 rounded-full border text-xs whitespace-nowrap ${cls}`}>{text}</span>;
 }
 
@@ -98,3 +99,36 @@ export function Confirm({ message, onOk, onClose }: { message: string; onOk: () 
   </Modal>;
 }
 export const errMsg = (e: any) => e?.message || String(e);
+
+/** Tiny dependency-free resource-history chart (CPU% + RAM% lines). */
+export function ResourceChart({ rows }: { rows: any[] }) {
+  const { t, locale } = useI18n();
+  const pts = rows.map(r => ({
+    at: Number(r.sampled_at ?? 0),
+    cpu: Math.max(0, Math.min(100, Number(r.cpu_percent ?? 0))),
+    ram: Math.max(0, Math.min(100, Number(r.memory_percent ??
+      (r.memory_total_bytes ? (r.memory_used_bytes / r.memory_total_bytes) * 100 : 0)))),
+  })).filter(p => p.at > 0);
+  if (!pts.length) return <Empty />;
+  const W = 720, H = 160, pad = 8;
+  const step = pts.length > 1 ? (W - pad * 2) / (pts.length - 1) : 0;
+  const line = (key: 'cpu' | 'ram') => pts.map((p, i) =>
+    `${pad + i * step},${H - 20 - (p[key] / 100) * (H - 36)}`).join(' ');
+  const fmtT = (ts: number) => new Date(ts * 1000).toLocaleTimeString(locale,
+    { hour: '2-digit', minute: '2-digit' });
+  return <div dir="ltr">
+    <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-40" role="img">
+      {[25, 50, 75].map(g => <line key={g} x1={pad} x2={W - pad}
+        y1={H - 20 - (g / 100) * (H - 36)} y2={H - 20 - (g / 100) * (H - 36)}
+        stroke="rgba(148,163,184,.18)" strokeDasharray="3 4" />)}
+      <polyline points={line('cpu')} fill="none" stroke="#2bff88" strokeWidth="2.5" strokeLinejoin="round" />
+      <polyline points={line('ram')} fill="none" stroke="#38bdf8" strokeWidth="2.5" strokeLinejoin="round" />
+    </svg>
+    <div className="flex justify-between text-[11px] text-muted">
+      <span>{fmtT(pts[0].at)}</span>
+      <span><span className="text-neon">—</span> {t('cpu')} {pts[pts.length - 1].cpu.toFixed(0)}%
+        {'  '}<span className="text-sky-400">—</span> {t('ram')} {pts[pts.length - 1].ram.toFixed(0)}%</span>
+      <span>{fmtT(pts[pts.length - 1].at)}</span>
+    </div>
+  </div>;
+}

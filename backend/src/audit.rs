@@ -1,5 +1,5 @@
 use crate::{now, ApiResult};
-use axum::{extract::{Query, State}, Json};
+use axum::{extract::{Query, State}, Extension, Json};
 use serde::Deserialize;
 use sqlx::{Row, SqlitePool};
 
@@ -17,9 +17,13 @@ pub struct ListQ {
     pub search: Option<String>,
 }
 
-pub async fn list(State(state): State<crate::AppState>, Query(q): Query<ListQ>)
+pub async fn list(State(state): State<crate::AppState>,
+                  Extension(ctx): Extension<crate::auth::AdminCtx>, Query(q): Query<ListQ>)
     -> ApiResult<Json<serde_json::Value>>
 {
+    if !ctx.is_full() {
+        return Err(crate::ApiError::forbidden("audit is owner/admin only"));
+    }
     let pool = state.pool().await;
     let per_page = q.per_page.or(q.limit).unwrap_or(100).clamp(1, 500);
     let page = q.page.unwrap_or(1).max(1);

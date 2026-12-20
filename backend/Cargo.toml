@@ -27,6 +27,7 @@ x25519-dalek = { version = "2", features = ["static_secrets"] }
 libc = "0.2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 qrcode = { version = "0.15.0", features = ["svg"] }
+chacha20poly1305 = "0.10"
 
 [dev-dependencies]
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }

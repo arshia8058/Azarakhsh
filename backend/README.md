@@ -47,7 +47,7 @@ Protected (session cookie; CSRF on mutations):
   traffic sums, backup count, recent audit events, server stats
 - `GET  /api/users?search=&enabled=&status=&limit=&offset=`
 - `POST /api/users` `{username, note?, days?, expires_at?, volume_gb?,
-  volume_limit_bytes?, enabled?}` — creates credentials for all 7 protocols
+  volume_limit_bytes?, enabled?}` — creates credentials for all 6 protocols
   and returns the one-time `subscription_token`/`subscription_url`
 - `GET  /api/users/:id` — detail incl. protocol list + subscription status
 - `PUT|PATCH /api/users/:id` `{note?, enabled?, expires_at?, volume_gb?,
@@ -83,8 +83,8 @@ Protected (session cookie; CSRF on mutations):
 - `GET  /api/audit?limit=`
 
 Protocols: `vless`, `vmess`, `trojan`, `shadowsocks` (chacha20-ietf-poly1305),
-`hysteria2`, `wireguard`, `mtproto`. Client links: `vless://`, `vmess://`
-(base64 JSON), `trojan://`, `ss://`, `hysteria2://`, `wireguard://`
+`wireguard`, `mtproto`. Client links: `vless://`, `vmess://`
+(base64 JSON), `trojan://`, `ss://`, `wireguard://`
 (Hiddify-style), `tg://proxy?...`. Subscription tokens and session tokens are
 stored only as SHA-256 hashes.
 
@@ -97,7 +97,7 @@ token + chat id are configured; otherwise they are no-ops.
 CARGO_BUILD_JOBS=2 cargo test
 ```
 
-Unit tests (adapters for all 7 protocols, validation, command allowlist,
+Unit tests (adapters for all 6 protocols, validation, command allowlist,
 /proc parsers, argon2id, masking) + API tests via tower `oneshot`
 (auth flow + rate limit, unauthorized/CSRF rejection, user CRUD/bulk,
 subscription output/revoke/rotate, settings masking, dashboard counts,

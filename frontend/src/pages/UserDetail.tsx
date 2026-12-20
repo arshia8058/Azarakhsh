@@ -4,13 +4,28 @@ import { useI18n } from '../lib/i18n';
 import { protoName } from '../lib/protocols';
 import { Badge, btnGhost, Card, CopyBtn, Empty, ErrorBox, Modal, Progress, Qr, Spinner, useFetch } from '../lib/ui';
 import { userStatus, usedBytes, limitBytes } from './Users';
+import { ConnectionTable } from './Connections';
 
-export default function UserDetail({ id, back }: { id: string | number; back: () => void }) {
+export default function UserDetail({ id, back, role = 'owner' }: { id: string | number; back: () => void; role?: string }) {
+  const readOnly = role === 'viewer';
   const { t, locale } = useI18n();
   const [qr, setQr] = useState<string | null>(null);
   const [revealedLink, setRevealedLink] = useState<string | null>(null);
   const [rotating, setRotating] = useState(false);
   const { data, error, loading, reload } = useFetch(async () => unwrap(await api.get(`/users/${id}`)), [id]);
+  const conns = useFetch(async () => {
+    if (readOnly) return [];
+    try { return listOf(unwrap(await api.get(`/users/${id}/connections?limit=50`))); }
+    catch { return []; }
+  }, [id, readOnly]);
+  const [notice, setNotice] = useState('');
+  const disconnect = async (connId: number) => {
+    try {
+      const r: any = await api.post(`/connections/${connId}/disconnect`);
+      setNotice(String(pick(r?.data ?? r, 'message') ?? t('disconnectRequested')));
+    } catch (e: any) { setNotice(e?.message || String(e)); }
+    conns.reload(); reload();
+  };
   if (loading) return <Spinner />;
   if (error) return <div className="space-y-3"><button className={btnGhost} onClick={back}>← {t('back')}</button><ErrorBox error={error} onRetry={reload} /></div>;
   const d = data ?? {};
@@ -30,13 +45,22 @@ export default function UserDetail({ id, back }: { id: string | number; back: ()
   const configsRaw = d.configs ?? u.configs ?? d.user_protocols ?? u.user_protocols ?? [];
   const configs: any[] = Array.isArray(configsRaw) ? configsRaw
     : Object.entries(configsRaw).map(([protocol, v]: any) => ({ protocol, ...(typeof v === 'string' ? { config: v } : v) }));
-  const activity = listOf(d.activity ?? d.events ?? u.activity ?? []);
+  const activity = listOf(d.events ?? d.activity ?? u.events ?? []);
   const used = num(usedBytes(u)), lim = num(limitBytes(u));
   const rows: [string, React.ReactNode][] = [
     [t('status'), <Badge value={userStatus(u)} />],
     [t('usage'), <span dir="ltr">{fmtBytes(used, locale)} / {lim ? fmtBytes(lim, locale) : t('unlimited')}</span>],
     [t('remaining'), lim !== null && used !== null ? <span dir="ltr">{fmtBytes(Math.max(0, lim - used), locale)}</span> : t('unlimited')],
+    [t('startAt'), pick(u, 'start_at') ? fmtDate(u.start_at, locale) : '—'],
     [t('expiry'), pick(u, 'expires_at', 'expiry') ? fmtDate(pick(u, 'expires_at', 'expiry'), locale) : t('never')],
+    [t('deviceLimit'), num(u.device_limit) ? String(u.device_limit) : t('unlimited')],
+    ...(u.expiry_message ? [[t('expiryMessage'), u.expiry_message] as [string, React.ReactNode]] : []),
+    [t('online'), <Badge value={u.online ? 'online' : 'offline'} />],
+    [t('lastSeen'), pick(u, 'last_seen_at') ? fmtDate(u.last_seen_at, locale) : '—'],
+    ...(readOnly ? [] : [[t('lastIp'), u.last_ip ? <span dir="ltr">{u.last_ip}</span> : '—'] as [string, React.ReactNode]]),
+    [t('lastProtocol'), u.last_protocol ? <span dir="ltr">{u.last_protocol}</span> : '—'],
+    [t('activeConnections'), String(u.active_connections ?? 0)],
+    [t('devices'), String(u.distinct_devices ?? 0)],
     [t('created'), fmtDate(pick(u, 'created_at'), locale)],
     ...(u.note ? [[t('note'), u.note] as [string, React.ReactNode]] : []),
   ];
@@ -52,7 +76,7 @@ export default function UserDetail({ id, back }: { id: string | number; back: ()
         <dl className="space-y-2.5 text-sm">{rows.map(([k, v]) =>
           <div key={k} className="flex items-center justify-between gap-3"><dt className="text-muted">{k}</dt><dd className="font-medium">{v}</dd></div>)}</dl>
         {lim ? <div className="mt-4"><Progress percent={used !== null ? (used / lim) * 100 : null} /></div> : null}
-        {subLink
+        {readOnly ? null : subLink
           ? <div className="mt-4 bg-ink border border-line rounded-xl p-3">
               <p className="text-xs text-muted mb-1">{t('link')}</p>
               <p className="text-xs break-all" dir="ltr">{subLink}</p>
@@ -67,16 +91,26 @@ export default function UserDetail({ id, back }: { id: string | number; back: ()
             </div>}
       </Card>
       <Card>
-        <h3 className="font-bold mb-3">{t('activity')}</h3>
+        <h3 className="font-bold mb-3">{t('userEvents')}</h3>
         {activity.length === 0 ? <Empty /> : <ul className="divide-y divide-line text-sm">{activity.slice(0, 15).map((e: any, i: number) =>
           <li key={i} className="py-2 flex flex-wrap gap-x-3">
             <span className="font-medium">{pick(e, 'type', 'action', 'event') ?? '—'}</span>
             <span className="text-muted">{pick(e, 'message', 'detail', 'details') ?? ''}</span>
+            {pick(e, 'actor') ? <span className="text-muted text-xs" dir="ltr">{String(pick(e, 'actor'))}</span> : null}
             <span className="text-muted ms-auto text-xs">{fmtDate(pick(e, 'created_at', 'time', 'at'), locale)}</span>
           </li>)}</ul>}
       </Card>
     </div>
-    <Card>
+    {!readOnly && <Card>
+      <div className="flex items-center justify-between mb-3">
+        <h3 className="font-bold">{t('connectionHistory')}</h3>
+        <button className={btnGhost} onClick={() => { conns.reload(); reload(); }}>↻ {t('refresh')}</button>
+      </div>
+      <p className="text-xs text-muted mb-3">{t('disconnectHint')}</p>
+      {notice && <p className="text-sm text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-xl px-3 py-2 mb-3">{notice}</p>}
+      {conns.loading ? <Spinner /> : <ConnectionTable rows={conns.data ?? []} onDisconnect={disconnect} />}
+    </Card>}
+    {!readOnly && <Card>
       <h3 className="font-bold mb-3">{t('configs')}</h3>
       {configs.length === 0 ? <Empty /> : <div className="grid md:grid-cols-2 gap-3">{configs.map((c: any, i: number) => {
         const text = String(pick(c, 'config', 'link', 'url', 'uri', 'value') ?? '');
@@ -94,7 +128,7 @@ export default function UserDetail({ id, back }: { id: string | number; back: ()
             : <p className="text-muted text-sm">{t('empty')}</p>}
         </div>;
       })}</div>}
-    </Card>
+    </Card>}
     {qr && <Modal title={t('qr')} onClose={() => setQr(null)}>
       <Qr value={qr} />
       <p className="text-xs break-all text-muted mt-4" dir="ltr">{qr}</p>

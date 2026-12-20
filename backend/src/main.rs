@@ -30,10 +30,21 @@ async fn main() {
 }
 
 fn load(config: Option<PathBuf>) -> Result<Config, i32> {
-    Config::load(config).map_err(|e| {
+    let cfg = Config::load(config).map_err(|e| {
         eprintln!("error: {e}");
         1
-    })
+    })?;
+    // Wire the config file's secret_file (installer-generated
+    // /etc/vireon/secret.key) into the secrets module, unless the
+    // environment already names a key/key file. This is what makes
+    // DB secret encryption on by default for installer deployments.
+    if std::env::var_os("VIREON_SECRET_KEY").is_none()
+        && std::env::var_os("VIREON_SECRET_FILE").is_none() {
+        if let Some(secret_file) = &cfg.secret_file {
+            std::env::set_var("VIREON_SECRET_FILE", secret_file);
+        }
+    }
+    Ok(cfg)
 }
 
 async fn run(cmd: Command) -> i32 {
@@ -163,6 +174,9 @@ async fn serve(cfg: Config) -> i32 {
     } else {
         format!("{}:{port}", cfg.bind)
     };
+    // Stage 6: hourly in-process maintenance (scheduled backup,
+    // cleanup, expiry/volume/resource alerts). Lightweight, panel only.
+    vireon::maintenance::spawn_hourly(state.clone());
     let app = vireon::build_app(state);
     let listener = match tokio::net::TcpListener::bind(&bind).await {
         Ok(l) => l,

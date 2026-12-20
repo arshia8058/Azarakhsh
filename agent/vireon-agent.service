@@ -1,0 +1,30 @@
+[Unit]
+Description=Vireon core telemetry agent (sing-box -> panel)
+Documentation=file:/opt/vireon/agent-README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=vireon-agent
+Group=vireon-agent
+# EnvironmentFile is read by systemd as root; keep it mode 0600.
+EnvironmentFile=/etc/vireon-agent.env
+ExecStart=/usr/bin/python3 /opt/vireon/vireon_agent.py
+Restart=on-failure
+RestartSec=5
+StateDirectory=vireon-agent
+# Hardening: agent only needs loopback/panel HTTP and its state dir.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+MemoryDenyWriteExecute=true
+
+[Install]
+WantedBy=multi-user.target

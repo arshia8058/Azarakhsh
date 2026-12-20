@@ -126,6 +126,16 @@ assert_contains "${CTL_SH}" '"${BINARY}" backup' "vireonctl: backup via binary s
 assert_contains "${CTL_SH}" '"${BINARY}" restore' "vireonctl: restore via binary subcommand"
 
 # --- docs requirements --------------------------------------------------------
+assert_contains "${INSTALL_SH}" "pre-upgrade" "install.sh: pre-upgrade backup before migration"
+assert_contains "${INSTALL_SH}" "migration aborted" "install.sh: failed pre-upgrade backup aborts migration"
+assert_contains "${CTL_SH}" "pre-migration" "vireonctl: backup before update migration"
+assert_file "${ROOT_DIR}/docs/UPGRADE.md"
+assert_file "${ROOT_DIR}/docs/E2E_CHECKLIST.md"
+assert_contains "${ROOT_DIR}/docs/UPGRADE.md" "VIREON_BACKUP_PASSPHRASE" "UPGRADE.md: backup passphrase documented"
+assert_contains "${ROOT_DIR}/docs/UPGRADE.md" "VIREON_DB_POOL_SIZE" "UPGRADE.md: pool size documented"
+assert_contains "${ROOT_DIR}/docs/E2E_CHECKLIST.md" "owner-approved" "E2E checklist: owner-approved server"
+assert_contains "${SECURITY_MD}" "login_attempts" "SECURITY.md: persistent lockout documented"
+assert_contains "${SECURITY_MD}" "ChaCha20-Poly1305" "SECURITY.md: AEAD documented"
 assert_contains "${INSTALL_MD}" "فارسی" "INSTALL.md: Persian section"
 assert_contains "${INSTALL_MD}" "English" "INSTALL.md: English section"
 assert_contains "${INSTALL_MD}" "create-admin" "INSTALL.md: backend CLI contract documented"

@@ -14,18 +14,24 @@ import Server from './pages/Server';
 import Backup from './pages/Backup';
 import Settings from './pages/Settings';
 import Audit from './pages/Audit';
+import Operators from './pages/Operators';
+import Connections from './pages/Connections';
 
-type Route = 'dashboard' | 'users' | 'user' | 'protocols' | 'inbounds' | 'subscriptions' | 'server' | 'backup' | 'settings' | 'audit';
-const NAV: { route: Route; key: Key; icon: string }[] = [
-  { route: 'dashboard', key: 'dashboard', icon: '◧' },
-  { route: 'users', key: 'users', icon: '◉' },
-  { route: 'protocols', key: 'protocols', icon: '⬡' },
-  { route: 'inbounds', key: 'inbounds', icon: '⇥' },
-  { route: 'subscriptions', key: 'subscriptions', icon: '↗' },
-  { route: 'server', key: 'server', icon: '▦' },
-  { route: 'backup', key: 'backup', icon: '⧉' },
-  { route: 'audit', key: 'audit', icon: '☰' },
-  { route: 'settings', key: 'settings', icon: '⚙' },
+type Route = 'dashboard' | 'users' | 'user' | 'connections' | 'protocols' | 'inbounds' | 'subscriptions' | 'server' | 'backup' | 'settings' | 'audit' | 'operators';
+export type Role = 'owner' | 'admin' | 'operator' | 'viewer';
+const FULL: Role[] = ['owner', 'admin'];
+const NAV: { route: Route; key: Key; icon: string; roles: Role[] }[] = [
+  { route: 'dashboard', key: 'dashboard', icon: '◧', roles: ['owner', 'admin', 'operator', 'viewer'] },
+  { route: 'users', key: 'users', icon: '◉', roles: ['owner', 'admin', 'operator', 'viewer'] },
+  { route: 'connections', key: 'connections', icon: '⇄', roles: ['owner', 'admin', 'operator'] },
+  { route: 'operators', key: 'operators', icon: '♟', roles: ['owner'] },
+  { route: 'protocols', key: 'protocols', icon: '⬡', roles: FULL },
+  { route: 'inbounds', key: 'inbounds', icon: '⇥', roles: FULL },
+  { route: 'subscriptions', key: 'subscriptions', icon: '↗', roles: ['owner', 'admin', 'operator'] },
+  { route: 'server', key: 'server', icon: '▦', roles: ['owner', 'admin', 'viewer'] },
+  { route: 'backup', key: 'backup', icon: '⧉', roles: FULL },
+  { route: 'audit', key: 'audit', icon: '☰', roles: FULL },
+  { route: 'settings', key: 'settings', icon: '⚙', roles: FULL },
 ];
 function routeFromHash(): { route: Route; userId?: string } {
   const h = location.hash.replace(/^#\/?/, '');
@@ -80,8 +86,12 @@ export default function App() {
   if (auth === 'anon') return <Login setupNeeded={setupNeeded}
     onDone={(a) => { setAdmin(a); setSetupNeeded(false); setAuth('in'); }} />;
 
+  const role: Role = (['owner', 'admin', 'operator', 'viewer'].includes(admin?.role) ? admin.role : 'owner') as Role;
+  const nav = NAV.filter(n => n.roles.includes(role));
   const activeNav = route === 'user' ? 'users' : route;
-  const title = NAV.find(n => n.route === activeNav)?.key ?? 'dashboard';
+  const allowed = route === 'user' || nav.some(n => n.route === route);
+  const shownRoute: Route = allowed ? route : 'dashboard';
+  const title = NAV.find(n => n.route === (shownRoute === 'user' ? 'users' : shownRoute))?.key ?? 'dashboard';
   const sidebar = <div className="flex flex-col h-full">
     <div className="flex items-center gap-3 px-5 py-5">
       <Logo size={42} />
@@ -91,7 +101,7 @@ export default function App() {
       </div>
     </div>
     <nav className="flex-1 px-3 space-y-1 overflow-y-auto">
-      {NAV.map(n =>
+      {nav.map(n =>
         <button key={n.route} onClick={() => go(n.route)}
           className={`w-full flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm transition text-start ${
             activeNav === n.route ? 'bg-neon/12 text-neon border border-neon/30 font-bold' : 'text-slate-300 hover:bg-panel2 border border-transparent'}`}>
@@ -99,7 +109,8 @@ export default function App() {
         </button>)}
     </nav>
     <div className="p-3 border-t border-line space-y-2">
-      {admin && <p className="text-xs text-muted px-2 truncate" dir="auto">{pick(admin, 'username', 'name') ?? ''}</p>}
+      {admin && <p className="text-xs text-muted px-2 truncate" dir="auto">
+        {pick(admin, 'username', 'name') ?? ''} · {t(('role' + role[0].toUpperCase() + role.slice(1)) as Key)}</p>}
       <div className="flex gap-2">
         <button className="flex-1 border border-line rounded-xl py-2 text-xs hover:text-neon transition"
           onClick={() => setLang(lang === 'fa' ? 'en' : 'fa')}>{lang === 'fa' ? 'English' : 'فارسی'}</button>
@@ -117,21 +128,23 @@ export default function App() {
     <div className="lg:ps-64">
       <header className="sticky top-0 z-20 bg-ink/90 backdrop-blur border-b border-line px-4 sm:px-6 py-3.5 flex items-center gap-3">
         <button className="lg:hidden border border-line rounded-xl w-10 h-10 grid place-items-center" onClick={() => setMenuOpen(true)} aria-label="menu">☰</button>
-        <h1 className="text-lg sm:text-xl font-black">{route === 'user' ? t('detail') : t(title)}</h1>
+        <h1 className="text-lg sm:text-xl font-black">{shownRoute === 'user' ? t('detail') : t(title)}</h1>
         <button className="ms-auto lg:hidden border border-line rounded-xl px-3 py-2 text-xs"
           onClick={() => setLang(lang === 'fa' ? 'en' : 'fa')}>{lang === 'fa' ? 'EN' : 'فا'}</button>
       </header>
       <main className="p-4 sm:p-6 max-w-[1400px] mx-auto">
-        {route === 'dashboard' && <Dashboard />}
-        {route === 'users' && <Users openUser={(id) => go('user', id)} />}
-        {route === 'user' && userId && <UserDetail id={userId} back={() => go('users')} />}
-        {route === 'protocols' && <Protocols />}
-        {route === 'inbounds' && <Inbounds />}
-        {route === 'subscriptions' && <Subscriptions />}
-        {route === 'server' && <Server />}
-        {route === 'backup' && <Backup />}
-        {route === 'audit' && <Audit />}
-        {route === 'settings' && <Settings />}
+        {shownRoute === 'dashboard' && <Dashboard />}
+        {shownRoute === 'users' && <Users openUser={(id) => go('user', id)} role={role} />}
+        {shownRoute === 'user' && userId && <UserDetail id={userId} back={() => go('users')} role={role} />}
+        {shownRoute === 'connections' && <Connections role={role} />}
+        {shownRoute === 'operators' && <Operators />}
+        {shownRoute === 'protocols' && <Protocols />}
+        {shownRoute === 'inbounds' && <Inbounds />}
+        {shownRoute === 'subscriptions' && <Subscriptions />}
+        {shownRoute === 'server' && <Server />}
+        {shownRoute === 'backup' && <Backup />}
+        {shownRoute === 'audit' && <Audit />}
+        {shownRoute === 'settings' && <Settings />}
       </main>
     </div>
   </div>;

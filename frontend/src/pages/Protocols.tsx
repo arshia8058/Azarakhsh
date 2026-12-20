@@ -19,9 +19,6 @@ function ProtocolCard({ proto, health, onSaved }: { proto: any; health?: any; on
   const [pinnedCa256, setPinnedCa256] = useState(String(pick(s, 'pinned_ca256', 'pinnedCA256') ?? ''));
   const [obfsPassword, setObfsPassword] = useState(String(pick(s, 'obfs_password') ?? ''));
   const [wgWs, setWgWs] = useState<boolean>(Boolean(s.wg_ws));
-  const [caCert, setCaCert] = useState(String(pick(s, 'ca_cert') ?? ''));
-  const [cipher, setCipher] = useState(String(pick(s, 'cipher') ?? 'AES-256-GCM'));
-  const [authDigest, setAuthDigest] = useState(String(pick(s, 'auth_digest') ?? 'SHA256'));
   const [msg, setMsg] = useState(''); const [busy, setBusy] = useState(false);
   useEffect(() => { setEnabled(proto.enabled ?? s.enabled ?? false); }, [proto]); // eslint-disable-line
   const save = async () => {
@@ -34,7 +31,6 @@ function ProtocolCard({ proto, health, onSaved }: { proto: any; health?: any; on
     if (host) settings.host = host;
     if (id === 'hysteria2') { settings.sni = sni; settings.insecure = insecure; settings.pinned_ca256 = pinnedCa256.trim(); settings.obfs_password = obfsPassword.trim(); }
     if (id === 'wireguard') { settings.wg_ws = wgWs; }
-    if (id === 'openvpn') { settings.ca_cert = caCert.trim(); settings.cipher = cipher.trim(); settings.auth_digest = authDigest.trim(); settings.transport = 'tcp'; }
     try { await api.put(`/protocols/${id}`, { enabled, settings, ...settings }); setMsg('✓ ' + t('saved')); onSaved(); }
     catch (e) { setMsg(errMsg(e)); } finally { setBusy(false); }
   };
@@ -70,12 +66,6 @@ function ProtocolCard({ proto, health, onSaved }: { proto: any; health?: any; on
             <span className={`absolute top-0.5 w-5 h-5 rounded-full bg-white transition-all ${insecure ? 'start-[22px]' : 'start-0.5'}`} />
           </button>
         </label>
-      </>}
-      {id === 'openvpn' && <>
-        <div className="col-span-2"><label className={label}>{t('caCert')}</label>
-          <textarea className={input} rows={5} value={caCert} onChange={e => setCaCert(e.target.value)} dir="ltr" /></div>
-        {field(t('cipher'), cipher, setCipher)}
-        {field(t('authDigest'), authDigest, setAuthDigest)}
       </>}
       {id === 'wireguard' && <label className="col-span-2 flex items-center justify-between bg-panel2 border border-line rounded-xl px-3 py-2.5 cursor-pointer text-sm">
         {t('wgWs')}
@@ -114,7 +104,7 @@ export default function Protocols() {
   };
   if (loading) return <Spinner />;
   if (error) return <ErrorBox error={error} onRetry={reload} />;
-  // Always show the 8 known protocols; merge API state over placeholders so
+  // Always show the 6 known protocols; merge API state over placeholders so
   // a protocol missing from the API is visible (disabled) rather than hidden.
   const byId = new Map((data ?? []).map((p: any) => [String(pick(p, 'id', 'protocol', 'name') ?? '').toLowerCase(), p]));
   const merged = PROTOCOLS.map(p => byId.get(p.id) ?? { id: p.id, enabled: false, status: 'disabled' });

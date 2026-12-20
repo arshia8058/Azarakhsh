@@ -53,8 +53,8 @@ Vireon یک پنل مدیریت مستقل و از صفر ساخته‌شده ب
 - **پروتکل‌ها و اینباندها:** VLESS، VMess، Trojan و Shadowsocks با
   اینباندهای قابل‌ساخت مثل پنل‌های حرفه‌ای (ترنسپورت
   tcp/ws/grpc/httpupgrade/xhttp و امنیت none/tls/reality)، به‌علاوه
-  WireGuard، ‏MTProto (پروکسی تلگرام) و OpenVPN روی TCP (فایل
-  `.ovpn`). Hysteria2 به درخواست صاحب پروژه حذف شده است. SNI و Host
+  WireGuard و ‏MTProto (پروکسی تلگرام). Hysteria2 به درخواست صاحب
+  پروژه حذف شده است. SNI و Host
   روی پیش‌فرض می‌مانند و هرکس خواست از بخش اینباند عوض می‌کند.
 - **تشخیص خودکار کشور سرور** از IP عمومی (GeoIP) با پرچم در نام همه
   کانفیگ‌ها، کش در دیتابیس و امکان اصلاح دستی توسط مدیر.
@@ -344,7 +344,6 @@ https://your-panel.example/sub/<token>
 | Shadowsocks | 8388 | TCP/UDP | — (رمزنگاری داخلی، chacha20-ietf-poly1305) | sing-box |
 | WireGuard | 51820 | UDP | — (رمزنگاری داخلی) | sing-box endpoint / ابزار استاندارد |
 | MTProto | 8446 | TCP | FakeTLS | سرویس مستقل (مثل mtg) |
-| OpenVPN | 1194 | TCP | TLS + auth-user-pass | OpenVPN (سرور واقعی؛ روی Altare ترافیک عبور نمی‌دهد) |
 
 Hysteria2 به درخواست صاحب پروژه از پنل حذف شده است. برای
 VLESS/VMess/Trojan/Shadowsocks می‌توانید از صفحه **«اینباندها»** چند
@@ -389,16 +388,6 @@ none/tls/reality بسازید؛ اینباندهای فعال مستقیم در 
   (UDP مستقیم + TCP از راه WebSocket) راه افتاده است.
 - کلاینت‌ها: Shadowsocks رسمی، v2rayNG، Streisand، sing-box.
 
-### OpenVPN
-
-- روی TCP؛ کانفیگ هر کاربر فایل `.ovpn` جداست و از صفحه اشتراک
-  دانلود می‌شود (داخل ساب‌لینک معمولی نمی‌آید).
-- گواهی CA باید در تنظیمات پروتکل OpenVPN وارد شود و هسته OpenVPN روی
-  سرور جدا با همان CA/cipher/auth اجرا شود؛ نصب‌کننده هسته را نصب
-  نمی‌کند.
-- روی هاست‌های بدون TUN (مثل Altare Sandbox) وصل می‌شود ولی ترافیک
-  عبور نمی‌دهد؛ فقط روی سرور واقعی Ubuntu قابل‌استفاده است.
-
 ### WireGuard
 
 - برای هر کاربر کلید و آدرس جدا ساخته می‌شود؛ شبکه داخلی
@@ -436,7 +425,6 @@ Allocation و پورت دوم، دامنه، نصب دستی، Startup و رفع
 - **Shadowsocks:** روی پورت اصلی (UDP مستقیم + TCP از راه WebSocket) ✅
 - **WireGuard:** مستقیم روی UDP پورت دوم؛ سرور سالم است ولی بعضی
   اینترنت‌ها UDP پورت بالا را می‌بندند ⚠️
-- **OpenVPN:** روی Altare ترافیک عبور نمی‌دهد (TUN نیست) ❌
 - **Hysteria2:** از پنل حذف شده است.
 
 ## بکاپ و بازیابی
@@ -564,12 +552,6 @@ curl http://127.0.0.1:8080/healthz
 در تنظیمات، کشور را دستی اصلاح کنید؛ اصلاح دستی بر تشخیص خودکار
 اولویت دارد و نام کانفیگ‌های جدید با همان ساخته می‌شود.
 
-**OpenVPN هم دارد؟**
-بله، روی TCP. کانفیگش فایل `.ovpn` جداست و از صفحه اشتراک دانلود
-می‌شود (داخل ساب‌لینک معمولی نمی‌آید تا کلاینت‌ها خراب نشوند).
-گواهی CA باید در تنظیمات پروتکل OpenVPN وارد شود و هسته OpenVPN روی
-سرور جدا اجرا شود؛ نصب‌کننده هسته را نصب نمی‌کند.
-
 **TUIC و Hysteria2 چرا نیستند؟**
 هر دو UDP هستند و روی شبکه‌های هدف فیلتر می‌شوند؛ Hysteria2 به
 درخواست صاحب پروژه حذف شد و TUIC هم اضافه نشده است. کانفیگ‌های
@@ -592,8 +574,7 @@ WS/TLS روی 443 مطمئن‌ترین مسیرند.
   هنوز تست نصب واقعی کامل نشده؛ تست‌های نصب‌کننده استاتیک‌اند (۸۵/۸۵).
 - **تست واقعی پروتکل‌ها** روی Altare: ‏VLESS/VMess/Trojan روی WS و
   پروکسی تلگرام با کلاینت واقعی تأیید شده‌اند؛ WireGuard روی سرور
-  سالم است ولی بعضی اینترنت‌ها UDP آن را می‌بندند؛ OpenVPN روی Altare
-  ترافیک عبور نمی‌دهد (TUN نیست). وضعیت دقیق:
+  سالم است ولی بعضی اینترنت‌ها UDP آن را می‌بندند. وضعیت دقیق:
   [docs/PROTOCOLS.md](docs/PROTOCOLS.md) و
   [docs/altare/README.md](docs/altare/README.md)
 - **توکن تلگرام** در دیتابیس بدون رمزنگاری ذخیره می‌شود (در API ماسک
@@ -646,9 +627,8 @@ a real backend — no fake stats.
   with country flag, and per-config copy buttons + QR codes
 - Inbounds like professional panels (VLESS/VMess/Trojan/Shadowsocks,
   transports tcp/ws/grpc/httpupgrade/xhttp, security
-  none/tls/reality; SNI/Host default but editable) plus WireGuard,
-  MTProto and OpenVPN over TCP (.ovpn download). Hysteria2 was
-  removed by owner request.
+  none/tls/reality; SNI/Host default but editable) plus WireGuard
+  and MTProto. Hysteria2 was removed by owner request.
 - Automatic GeoIP country detection from the server public IP (cached,
   manual override wins, Unknown instead of guessing) and
   `<flag> <Country> | <PROTOCOL>` config naming
@@ -685,7 +665,7 @@ and prints the initial login once. Manage it with `vireonctl`
 - On Altare (proot sandbox, random allocation ports only, no TUN):
   VLESS/VMess/Trojan over WS/HTTPS, MTProto via SNI routing and
   Shadowsocks work; WireGuard is server-healthy but some ISPs block
-  high-port UDP; OpenVPN cannot pass traffic. Full guide:
+  high-port UDP. Full guide:
   [docs/altare/README.md](docs/altare/README.md).
 - Health checks are TCP-connect probes; they do not prove UDP or
   protocol handshakes.

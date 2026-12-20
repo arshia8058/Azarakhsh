@@ -94,3 +94,8 @@ export function absUrl(path: string): string {
   if (/^https?:\/\//.test(path)) return path;
   return `${window.location.origin}${path.startsWith('/') ? '' : '/'}${path}`;
 }
+
+export function fmtRate(v: any, locale = 'en-US'): string {
+  const n = num(v); if (n === null) return '—';
+  return `${fmtBytes(n, locale)}/s`;
+}

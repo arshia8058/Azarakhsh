@@ -30,15 +30,26 @@ pub async fn send_message(token: &str, chat_id: &str, text: &str) -> Result<(), 
 /// Fire-and-forget notify hook (user created / expiry / backup / failure...).
 /// No-op when not configured; never blocks the caller on network failure.
 pub async fn notify(state: &AppState, text: String) {
+    notify_event(state, "backup", text).await;
+}
+
+/// Notify respecting the Stage-6 per-event preference toggles.
+/// Returns true when the event is enabled (message queued or telegram
+/// simply not configured — callers use this for dedupe markers so a
+/// disabled event is not marked as notified).
+pub async fn notify_event(state: &AppState, event: &str, text: String) -> bool {
     let pool = state.pool().await;
-    let token = settings::get(&pool, "telegram_token").await;
+    let map = settings::get_all(&pool).await;
+    if !settings::notify_enabled(&map, event) { return false; }
+    let token = settings::telegram_token(&pool).await;
     let chat_id = settings::get(&pool, "telegram_chat_id").await;
-    if token.is_empty() || chat_id.is_empty() { return; }
+    if token.is_empty() || chat_id.is_empty() { return true; }
     tokio::spawn(async move {
         if let Err(e) = send_message(&token, &chat_id, &text).await {
             tracing::warn!("telegram notify failed: {e}");
         }
     });
+    true
 }
 
 #[derive(Deserialize)]
@@ -49,7 +60,7 @@ pub async fn test_send(
     Json(body): Json<TestBody>,
 ) -> ApiResult<Json<Value>> {
     let pool = state.pool().await;
-    let token = settings::get(&pool, "telegram_token").await;
+    let token = settings::telegram_token(&pool).await;
     let chat_id = settings::get(&pool, "telegram_chat_id").await;
     if token.is_empty() || chat_id.is_empty() {
         return Err(ApiError::bad("telegram token/chat_id not configured"));
@@ -62,7 +73,7 @@ pub async fn test_send(
 
 pub async fn status(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let pool = state.pool().await;
-    let token = settings::get(&pool, "telegram_token").await;
+    let token = settings::telegram_token(&pool).await;
     let chat_id = settings::get(&pool, "telegram_chat_id").await;
     Ok(Json(json!({"configured": !token.is_empty() && !chat_id.is_empty(),
                    "telegram_token": settings::mask(&token), "telegram_chat_id": chat_id})))

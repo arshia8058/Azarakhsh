@@ -3,7 +3,7 @@
 //! none/tls/reality. Enabled inbounds drive subscription links for
 //! vless/vmess/trojan/shadowsocks and the generated core config
 //! (sing-box, or xray for xhttp/reality).
-use crate::{audit, auth::AdminCtx, geo, protocols, settings, ApiError, ApiResult};
+use crate::{audit, auth::AdminCtx, geo, protocols, secrets, settings, ApiError, ApiResult};
 use axum::{extract::{Path, Query, State}, Extension, Json};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -45,6 +45,26 @@ impl Inbound {
     fn extra_str(&self, k: &str) -> &str {
         self.extra.get(k).and_then(|v| v.as_str()).unwrap_or("")
     }
+    /// Reality private key, decrypted for core config generation.
+    /// Absent = empty; encrypted-but-undecryptable = clear error.
+    fn reality_private_key(&self) -> Result<String, String> {
+        secrets::decrypt_secret(self.extra_str("reality_private_key"))
+            .map_err(|e| format!("inbound {} reality_private_key: {e}", self.tag))
+    }
+}
+
+/// Encrypt `reality_private_key` inside extra_json before storage
+/// (no-op without a server key, or when already encrypted/absent).
+fn encrypt_extra_secrets(extra: &Value) -> ApiResult<Value> {
+    let mut extra = extra.clone();
+    if let Some(v) = extra.get("reality_private_key")
+        .and_then(|v| v.as_str()).map(|v| v.to_string()) {
+        if !v.is_empty() && v != "***" {
+            extra["reality_private_key"] = json!(
+                secrets::encrypt_secret(&v).map_err(ApiError::internal)?);
+        }
+    }
+    Ok(extra)
 }
 
 pub async fn list_inbounds(pool: &SqlitePool) -> Vec<Inbound> {
@@ -62,7 +82,12 @@ pub async fn seed_defaults(pool: &SqlitePool) {
     let now = crate::now();
     for proto in INBOUND_PROTOCOLS {
         let ps = settings::protocol_settings(&map, proto);
-        let (transport, security) = if proto == "shadowsocks" {
+        // Respect stored DB settings (e.g. SS ws on port 25235 with
+        // host/path); only fall back when the stored combo is invalid.
+        let (transport, security) = if proto == "shadowsocks"
+            && !(matches!(ps.transport.as_str(), "tcp" | "ws")
+                && matches!(ps.security.as_str(), "none" | "tls")
+                && !(ps.transport == "tcp" && ps.security == "tls")) {
             ("tcp".to_string(), "none".to_string())
         } else { (ps.transport.clone(), ps.security.clone()) };
         let _ = sqlx::query(
@@ -88,8 +113,11 @@ fn validate(b: &InboundBody, cur: Option<&Inbound>) -> ApiResult<(String,String,
     if !SECURITIES.contains(&security.as_str()) {
         return Err(ApiError::bad("security must be none/tls/reality"));
     }
-    if protocol == "shadowsocks" && (transport != "tcp" || security != "none") {
-        return Err(ApiError::bad("shadowsocks inbound is tcp + none (plugin transports not supported)"));
+    if protocol == "shadowsocks"
+        && (!matches!(transport.as_str(), "tcp" | "ws")
+            || !matches!(security.as_str(), "none" | "tls")
+            || (transport == "tcp" && security == "tls")) {
+        return Err(ApiError::bad("shadowsocks inbound is tcp+none or ws (v2ray-plugin) with none/tls"));
     }
     if security == "reality" && protocol == "vmess" {
         return Err(ApiError::bad("reality is not supported for vmess"));
@@ -152,6 +180,7 @@ pub async fn create(State(state): State<crate::AppState>,
     }
     let pool = state.pool().await;
     let now = crate::now();
+    let extra = encrypt_extra_secrets(&extra)?;
     let id = sqlx::query(
         "INSERT INTO inbounds(tag,name,protocol,transport,security,port,path,host,sni,enabled,extra_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")
         .bind(&tag).bind(&name).bind(&protocol).bind(&transport).bind(&security)
@@ -178,6 +207,7 @@ pub async fn update(State(state): State<crate::AppState>,
     let (protocol, transport, security, path, port, host, sni, name, enabled, extra) =
         validate(&body, Some(&cur))?;
     let tag = body.tag.clone().filter(|t| !t.trim().is_empty()).unwrap_or(cur.tag.clone());
+    let extra = encrypt_extra_secrets(&extra)?;
     sqlx::query("UPDATE inbounds SET tag=?,name=?,protocol=?,transport=?,security=?,port=?,path=?,host=?,sni=?,enabled=?,extra_json=?,updated_at=? WHERE id=?")
         .bind(&tag).bind(&name).bind(&protocol).bind(&transport).bind(&security)
         .bind(port).bind(&path).bind(&host).bind(&sni)
@@ -215,16 +245,26 @@ pub fn inbound_link(ib: &Inbound, credential: &str, extra: &Value,
     protocols::client_link(&ib.protocol, credential, extra, &ctx)
 }
 
-async fn users_for(pool: &SqlitePool, protocol: &str) -> Vec<protocols::ServerUser> {
+async fn users_for(pool: &SqlitePool, protocol: &str)
+    -> ApiResult<Vec<protocols::ServerUser>>
+{
     let rows = sqlx::query(
         "SELECT u.username AS username, up.credential AS credential, up.extra_json AS extra_json \
          FROM user_protocols up JOIN users u ON u.id=up.user_id \
          WHERE up.protocol=? AND up.enabled=1 AND u.enabled=1 ORDER BY u.id")
-        .bind(protocol).fetch_all(pool).await.unwrap_or_default();
-    rows.iter().map(|r| protocols::ServerUser {
-        username: r.get("username"), credential: r.get("credential"),
-        extra: serde_json::from_str(&r.get::<String, _>("extra_json")).unwrap_or(json!({})),
-    }).collect()
+        .bind(protocol).fetch_all(pool).await?;
+    // Decrypt only for core config generation; failure is a clear
+    // error, never ciphertext credentials in the config.
+    let mut users = Vec::new();
+    for r in &rows {
+        let credential = secrets::decrypt_secret(&r.get::<String, _>("credential"))
+            .map_err(|e| ApiError::internal(format!("credential for {protocol}: {e}")))?;
+        users.push(protocols::ServerUser {
+            username: r.get("username"), credential,
+            extra: serde_json::from_str(&r.get::<String, _>("extra_json")).unwrap_or(json!({})),
+        });
+    }
+    Ok(users)
 }
 
 fn singbox_inbound(ib: &Inbound, users: &[protocols::ServerUser]) -> Result<Value, String> {
@@ -244,13 +284,13 @@ fn singbox_inbound(ib: &Inbound, users: &[protocols::ServerUser]) -> Result<Valu
         cfg["tls"] = json!({"enabled": true, "server_name": ib.sni,
             "reality": {"enabled": true,
                 "handshake": {"server": ib.sni, "server_port": 443},
-                "private_key": ib.extra_str("reality_private_key"),
+                "private_key": ib.reality_private_key()?,
                 "short_id": [ib.extra_str("reality_short_id")]}});
     }
     Ok(cfg)
 }
 
-fn xray_inbound(ib: &Inbound, users: &[protocols::ServerUser]) -> Value {
+fn xray_inbound(ib: &Inbound, users: &[protocols::ServerUser]) -> Result<Value, String> {
     let clients: Vec<Value> = users.iter().map(|u| match ib.protocol.as_str() {
         "vless" => json!({"id": u.credential, "email": u.username}),
         "vmess" => json!({"id": u.credential, "alterId": 0, "email": u.username}),
@@ -278,7 +318,7 @@ fn xray_inbound(ib: &Inbound, users: &[protocols::ServerUser]) -> Value {
         stream["realitySettings"] = json!({"show": false,
             "dest": format!("{}:443", ib.sni), "xver": 0,
             "serverNames": [ib.sni],
-            "privateKey": ib.extra_str("reality_private_key"),
+            "privateKey": ib.reality_private_key()?,
             "shortIds": [ib.extra_str("reality_short_id")]});
     }
     let settings = match ib.protocol.as_str() {
@@ -287,8 +327,8 @@ fn xray_inbound(ib: &Inbound, users: &[protocols::ServerUser]) -> Value {
             "network": "tcp"}),
         _ => json!({"clients": clients}),
     };
-    json!({"tag": ib.tag, "listen": "0.0.0.0", "port": ib.port,
-        "protocol": ib.protocol, "settings": settings, "streamSettings": stream})
+    Ok(json!({"tag": ib.tag, "listen": "0.0.0.0", "port": ib.port,
+        "protocol": ib.protocol, "settings": settings, "streamSettings": stream}))
 }
 
 #[derive(Deserialize, Default)]
@@ -307,8 +347,10 @@ pub async fn core_config(State(state): State<crate::AppState>,
     }
     let mut inbounds = vec![];
     for ib in list_inbounds(&pool).await.iter().filter(|i| i.enabled) {
-        let users = users_for(&pool, &ib.protocol).await;
-        if engine == "xray" { inbounds.push(xray_inbound(ib, &users)); }
+        let users = users_for(&pool, &ib.protocol).await?;
+        if engine == "xray" {
+            inbounds.push(xray_inbound(ib, &users).map_err(ApiError::internal)?);
+        }
         else { inbounds.push(singbox_inbound(ib, &users).map_err(ApiError::bad)?); }
     }
     let cfg = if engine == "xray" {
@@ -345,7 +387,7 @@ mod tests {
                 if proto != "vmess" { assert!(link.contains(&format!("type={tr}")), "{link}"); }
                 let users = vec![protocols::ServerUser { username: "a".into(),
                     credential: cred, extra: json!({}) }];
-                let x = xray_inbound(&ib(proto, tr, "tls"), &users);
+                let x = xray_inbound(&ib(proto, tr, "tls"), &users).unwrap();
                 assert_eq!(x["streamSettings"]["network"], tr);
                 if tr == "xhttp" {
                     assert!(singbox_inbound(&ib(proto, tr, "tls"), &users).is_err());
@@ -359,7 +401,18 @@ mod tests {
         // SS tcp/none + reality link params
         let link = inbound_link(&ib("shadowsocks", "tcp", "none"), "pw", &json!({}),
             "example.com", &geo).unwrap();
-        assert!(link.starts_with("ss://"));
+        assert!(link.starts_with("ss://") && !link.contains("plugin="), "{link}");
+        // SS ws: DB port/host/path must land in the link + plugin opts
+        let mut ss = ib("shadowsocks", "ws", "tls");
+        ss.port = 25235; ss.host = "cz.example.com".into();
+        ss.path = "/vireon-ss".into(); ss.sni = "cdn.example.com".into();
+        let link = inbound_link(&ss, "pw", &json!({}), "example.com", &geo).unwrap();
+        assert!(link.contains("@cz.example.com:25235/?plugin="), "{link}");
+        let plugin = link.split("plugin=").nth(1).unwrap()
+            .split('#').next().unwrap().replace("%3B", ";").replace("%3D", "=");
+        assert_eq!(plugin,
+            "v2ray-plugin;mode=websocket;host=cdn.example.com;path=%2Fvireon-ss;tls");
+        protocols::validate_link("shadowsocks", &link).unwrap();
         let cred = uuid::Uuid::new_v4().to_string();
         let link = inbound_link(&ib("vless", "tcp", "reality"), &cred, &json!({}),
             "example.com", &geo).unwrap();
@@ -370,8 +423,18 @@ mod tests {
     }
     #[test]
     fn validation_combos() {
+        let ok = InboundBody { protocol: Some("shadowsocks".into()),
+            transport: Some("ws".into()), security: Some("tls".into()),
+            port: Some(25235), path: Some("/vireon-ss".into()),
+            host: Some("cz.example.com".into()), ..Default::default() };
+        let v = validate(&ok, None).unwrap();
+        assert_eq!(v.4, 25235);
         let bad = InboundBody { protocol: Some("shadowsocks".into()),
-            transport: Some("ws".into()), ..Default::default() };
+            transport: Some("grpc".into()), ..Default::default() };
+        assert!(validate(&bad, None).is_err());
+        let bad = InboundBody { protocol: Some("shadowsocks".into()),
+            transport: Some("tcp".into()), security: Some("tls".into()),
+            ..Default::default() };
         assert!(validate(&bad, None).is_err());
         let bad = InboundBody { protocol: Some("hysteria2".into()), ..Default::default() };
         assert!(validate(&bad, None).is_err());

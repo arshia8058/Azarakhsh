@@ -1,6 +1,6 @@
-import { api, unwrap, listOf, pick, num, fmtBytes, fmtDate } from '../lib/api';
+import { api, unwrap, listOf, pick, num, fmtBytes, fmtDate, fmtRate } from '../lib/api';
 import { useI18n } from '../lib/i18n';
-import { Badge, Card, Empty, ErrorBox, Progress, Spinner, useFetch } from '../lib/ui';
+import { Badge, Card, Empty, ErrorBox, Progress, ResourceChart, Spinner, useFetch } from '../lib/ui';
 
 function Stat({ title, value, sub }: { title: string; value: string; sub?: string }) {
   return <Card><p className="text-muted text-xs">{title}</p>
@@ -41,6 +41,10 @@ function Chart({ rows }: { rows: any[] }) {
 export default function Dashboard() {
   const { t, locale } = useI18n();
   const { data, error, loading, reload } = useFetch(async () => unwrap(await api.get('/dashboard')));
+  const history = useFetch(async () => {
+    try { return listOf(unwrap(await api.get('/server/resources/history?hours=24'))); }
+    catch { return []; }
+  });
   if (loading) return <Spinner />;
   if (error) return <ErrorBox error={error} onRetry={reload} />;
   const d = data ?? {};
@@ -67,6 +71,11 @@ export default function Dashboard() {
       <Stat title={t('active')} value={fmtN(pick(users, 'active', 'active_users'))} />
       <Stat title={t('disabled')} value={fmtN(pick(users, 'disabled', 'disabled_users'))} />
       <Stat title={t('expired')} value={fmtN(pick(users, 'expired', 'expired_users'))} />
+      <Stat title={t('onlineUsers')} value={fmtN(pick(d, 'online_users') ?? pick(users, 'online_users', 'online'))}
+        sub={`${t('activeConnections')}: ${fmtN(pick(d, 'active_connections') ?? pick(users, 'active_connections'))}`} />
+      <Stat title={t('networkRate')}
+        value={`↓ ${fmtRate(pick(d.network ?? sys, 'rx_rate_bytes_per_sec'), locale)}`}
+        sub={`↑ ${fmtRate(pick(d.network ?? sys, 'tx_rate_bytes_per_sec'), locale)}`} />
       <Stat title={t('trafficUsed')} value={fmtBytes(used, locale)} />
       <Stat title={t('trafficRemaining')} value={remaining === null ? t('unlimited') : fmtBytes(remaining, locale)}
         sub={limit ? `${t('limit')}: ${fmtBytes(limit, locale)}` : undefined} />
@@ -93,6 +102,24 @@ export default function Dashboard() {
             <span dir="ltr" className="font-medium">{pick(s, 'name', 'protocol', 'id') ?? '—'}</span>
             <Badge value={String(pick(s, 'status', 'state') ?? (s.enabled === false ? 'disabled' : s.enabled ? 'active' : 'unknown'))} />
           </li>)}</ul>}
+      </Card>
+    </div>
+
+    <div className="grid lg:grid-cols-5 gap-4">
+      <Card className="lg:col-span-3"><h3 className="font-bold mb-3">{t('resourceHistory')}</h3>
+        {history.loading ? <Spinner /> : <ResourceChart rows={history.data ?? []} />}</Card>
+      <Card className="lg:col-span-2"><h3 className="font-bold mb-3">{t('tlsCert')}</h3>
+        {d.tls ? <div className="space-y-2 text-sm">
+          <div className="flex justify-between gap-3"><span className="text-muted">{t('status')}</span>
+            <Badge value={String(d.tls.status ?? 'unknown')} /></div>
+          {d.tls.days_left !== null && d.tls.days_left !== undefined &&
+            <div className="flex justify-between gap-3"><span className="text-muted">{t('tlsDaysLeft')}</span>
+              <span className="font-medium tabular-nums">{Number(d.tls.days_left).toLocaleString(locale)}</span></div>}
+          {d.tls.expires_at &&
+            <div className="flex justify-between gap-3"><span className="text-muted">{t('expiry')}</span>
+              <span className="font-medium">{fmtDate(d.tls.expires_at, locale)}</span></div>}
+          {d.tls.reason && <p className="text-xs text-muted" dir="auto">{String(d.tls.reason)}</p>}
+        </div> : <Empty />}
       </Card>
     </div>
 

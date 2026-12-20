@@ -283,7 +283,10 @@ cmd_update() {
     [[ -x "${BINARY}" ]] || die "Binary not found: ${BINARY}. Run the installer first."
     resolve_update_sources
 
-    log "Backing up before update..."
+    # Upgrade path: full backup BEFORE the new binary migrates the DB.
+    # The binary additionally snapshots <db>.pre-upgrade-*.bak when
+    # migrations are pending, and a failed migration rolls back below.
+    log "Backing up before update (pre-migration)..."
     do_backup >/dev/null
 
     cp -a -- "${BINARY}" "${BINARY}.prev"

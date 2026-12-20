@@ -120,6 +120,14 @@ sudo vireonctl uninstall --purge-data   # حذف کامل داده‌ها (تأ�
 | `vireon --version` | چاپ نسخه |
 | `GET /healthz` روی پورت پنل | پاسخ HTTP 200 وقتی پنل سالم است |
 
+### ارتقا، بکاپ خودکار و منابع کم
+
+ارتقا و مسیر برگشت، بررسی نسخه، تنظیم سرور کوچک و متغیرهای
+`VIREON_SECRET_KEY` / `VIREON_BACKUP_PASSPHRASE` / `VIREON_DB_POOL_SIZE`
+در `docs/UPGRADE.md` آمده است. چک‌لیست تست واقعی روی سرور:
+`docs/E2E_CHECKLIST.md`. بکاپ خودکار و اعلان‌ها از داخل تنظیمات پنل
+فعال می‌شوند و ساعتی داخل خود پنل اجرا می‌شوند (cron لازم نیست).
+
 ### رفع اشکال
 
 - `vireonctl status` و `vireonctl logs -n 100` اولین قدم‌اند.
@@ -237,6 +245,14 @@ The installer and vireonctl expect exactly these subcommands from the
 | `vireon restore --config ... --input FILE` | Validate the backup before applying; apply atomically |
 | `vireon --version` | Print version |
 | `GET /healthz` on the panel port | HTTP 200 when healthy |
+
+### Upgrade, scheduled backup, low resources
+
+Upgrade/rollback, update check, small-host tuning and the
+`VIREON_SECRET_KEY` / `VIREON_BACKUP_PASSPHRASE` / `VIREON_DB_POOL_SIZE`
+variables are documented in `docs/UPGRADE.md`. Real-server test
+checklist: `docs/E2E_CHECKLIST.md`. Scheduled backups and notifications
+are enabled in panel settings and run hourly in-process (no cron).
 
 ### Troubleshooting
 

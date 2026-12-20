@@ -8,9 +8,7 @@
 
 > ⚠️ **قبل از شروع بخوانید — محدودیت‌های واقعی Altare:**
 > - Sandbox یک محیط **proot** است: روت داخل سندباکس هستید، ولی کرنل و
->   systemd هاست دست شما نیست و **`/dev/net/tun` وجود ندارد**؛ یعنی
->   OpenVPN روی Altare وصل می‌شود ولی ترافیک عبور نمی‌دهد و عملاً
->   قابل‌استفاده نیست. OpenVPN فقط روی سرور واقعی جواب می‌دهد.
+>   systemd هاست دست شما نیست و **`/dev/net/tun` وجود ندارد**.
 > - فقط پورت‌های **Allocation** از اینترنت قابل‌دسترس‌اند. هر
 >   Allocation یک پورت تصادفی در بازه 25xxx است؛ **نمی‌شود پورت دلخواه
 >   مثل 443، 8443، 8080 یا 51820 انتخاب کرد.** پورت 443 فقط از راه
@@ -145,7 +143,6 @@ curl http://127.0.0.1:18080/healthz   # باید ok برگردد
 | Shadowsocks | UDP پورت اصلی + TCP از راه WebSocket bridge | ✅ روی سرور تست شده |
 | WireGuard | UDP پورت دوم (مستقیم، بدون دمux) | ⚠️ سرور سالم است؛ بعضی اینترنت‌های ایران UDP پورت‌های بالا را می‌بندند و فقط با VPN دیگر پینگ می‌دهد |
 | Hysteria2 | — | ❌ به درخواست صاحب پروژه از پنل حذف شده |
-| OpenVPN | TCP | ❌ روی Altare ترافیک عبور نمی‌دهد (TUN نیست)؛ فقط سرور واقعی |
 
 نکته‌های مهم:
 
@@ -220,15 +217,13 @@ curl http://127.0.0.1:18080/healthz   # باید ok برگردد
   احتمالاً به لینک منقضی یا فایل پاک‌شده اشاره می‌کند.
 - **استخراج tar خطا می‌دهد:** از `bsdtar` استفاده کنید (محدودیت
   proot).
-- **OpenVPN وصل می‌شود ولی اینترنت نمی‌دهد:** طبیعی است؛ TUN روی
-  Altare نیست. روی سرور واقعی Ubuntu نصب کنید.
 - **ساب‌لینک `subscription not found`:** توکن rotate/revoke شده؛
   لینک جدید از پنل بگیرید.
 
 ## English summary
 
 Run Vireon on an **Ubuntu 24.04 Sandbox** (proot: no systemd, no
-`/dev/net/tun` — OpenVPN cannot pass traffic here). Only
+`/dev/net/tun`). Only
 **Allocation ports** (random 25xxx, TCP+UDP; extra slot = 11.25 Bolts
 once) are reachable from the internet; 443/8443/8080/51820 cannot be
 chosen — 443 exists only via the free `go.altare.global` HTTPS domain

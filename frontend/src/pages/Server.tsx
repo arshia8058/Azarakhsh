@@ -1,22 +1,33 @@
 import { useState } from 'react';
-import { api, unwrap, listOf, pick, num, fmtBytes, fmtUptime } from '../lib/api';
+import { api, unwrap, listOf, pick, num, fmtBytes, fmtDate, fmtRate, fmtUptime } from '../lib/api';
 import { useI18n } from '../lib/i18n';
-import { Badge, btnGhost, Card, Empty, ErrorBox, input, Progress, Spinner, useFetch } from '../lib/ui';
+import { Badge, btnGhost, Card, Empty, ErrorBox, input, Progress, ResourceChart, Spinner, useFetch } from '../lib/ui';
 
 export default function Server() {
   const { t, locale } = useI18n();
   const [lines, setLines] = useState(200);
+  const [logQ, setLogQ] = useState('');
+  const [logLevel, setLogLevel] = useState('');
+  const [appliedQ, setAppliedQ] = useState('');
+  const [appliedLevel, setAppliedLevel] = useState('');
   const server = useFetch(async () => unwrap(await api.get('/server')));
   const health = useFetch(async () => unwrap(await api.get('/server/health')));
+  const history = useFetch(async () => {
+    try { return listOf(unwrap(await api.get('/server/resources/history?hours=24'))); }
+    catch { return []; }
+  });
   const logs = useFetch(async () => {
-    const r: any = await api.get(`/server/logs?lines=${lines}`);
+    const q = new URLSearchParams({ lines: String(lines) });
+    if (appliedQ) q.set('q', appliedQ);
+    if (appliedLevel) q.set('level', appliedLevel);
+    const r: any = await api.get(`/server/logs?${q}`);
     const d = unwrap(r);
     if (typeof d === 'string') return d;
     const arr = listOf(d);
     if (arr.length) return arr.map((l: any) => typeof l === 'string' ? l
       : `${pick(l, 'time', 'timestamp', 'created_at') ?? ''} ${pick(l, 'level', '') ?? ''} ${pick(l, 'message', 'line', 'text') ?? JSON.stringify(l)}`).join('\n');
     return String(pick(d, 'logs', 'output', 'text') ?? '');
-  }, [lines]);
+  }, [lines, appliedQ, appliedLevel]);
 
   const d = server.data ?? {};
   const sys = d.system ?? d.resources ?? d;
@@ -37,9 +48,11 @@ export default function Server() {
     [t('hostname'), pick(sys, 'hostname', 'host', 'name')],
     [t('version'), pick(d, 'version') ?? pick(sys, 'version', 'os', 'kernel')],
     [t('uptime'), fmtUptime(pick(sys, 'uptime_seconds', 'uptime'))],
-    [t('network'), pick(sys, 'network') ? JSON.stringify(sys.network)
-      : (pick(sys, 'rx_bytes') !== undefined ? `↓ ${fmtBytes(sys.rx_bytes, locale)} · ↑ ${fmtBytes(sys.tx_bytes, locale)}` : undefined)],
+    [t('network'), pick(sys, 'rx_bytes') !== undefined
+      ? `↓ ${fmtBytes(sys.rx_bytes, locale)} · ↑ ${fmtBytes(sys.tx_bytes, locale)}` : undefined],
+    [t('networkRate'), `↓ ${fmtRate(pick(d.network ?? sys, 'rx_rate_bytes_per_sec'), locale)} · ↑ ${fmtRate(pick(d.network ?? sys, 'tx_rate_bytes_per_sec'), locale)}`],
   ];
+  const tls = d.tls ?? sys.tls;
   return <div className="space-y-4">
     <div className="grid lg:grid-cols-2 gap-4">
       <Card>
@@ -71,10 +84,44 @@ export default function Server() {
               <Badge value={String(pick(c, 'status') ?? (c.ok ? 'healthy' : 'unhealthy'))} /></li>)}</ul>}
       </Card>
     </div>
+    <div className="grid lg:grid-cols-5 gap-4">
+      <Card className="lg:col-span-3">
+        <div className="flex items-center justify-between mb-3">
+          <h3 className="font-bold">{t('resourceHistory')}</h3>
+          <button className={btnGhost} onClick={history.reload}>↻ {t('refresh')}</button>
+        </div>
+        {history.loading ? <Spinner /> : <ResourceChart rows={history.data ?? []} />}
+      </Card>
+      <Card className="lg:col-span-2"><h3 className="font-bold mb-3">{t('tlsCert')}</h3>
+        {tls ? <div className="space-y-2 text-sm">
+          <div className="flex justify-between gap-3"><span className="text-muted">{t('status')}</span>
+            <Badge value={String(tls.status ?? 'unknown')} /></div>
+          {tls.days_left !== null && tls.days_left !== undefined &&
+            <div className="flex justify-between gap-3"><span className="text-muted">{t('tlsDaysLeft')}</span>
+              <span className="font-medium tabular-nums">{Number(tls.days_left).toLocaleString(locale)}</span></div>}
+          {tls.expires_at &&
+            <div className="flex justify-between gap-3"><span className="text-muted">{t('expiry')}</span>
+              <span className="font-medium">{fmtDate(tls.expires_at, locale)}</span></div>}
+          {tls.path && <p className="text-xs text-muted break-all" dir="ltr">{String(tls.path)}</p>}
+          {tls.reason && <p className="text-xs text-muted" dir="auto">{String(tls.reason)}</p>}
+        </div> : <Empty />}
+      </Card>
+    </div>
     <Card>
       <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
         <h3 className="font-bold">{t('logs')}</h3>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <input className={`${input} !w-48 !py-1.5`} placeholder={t('logSearch')}
+            value={logQ} onChange={e => setLogQ(e.target.value)}
+            onKeyDown={e => { if (e.key === 'Enter') { setAppliedQ(logQ.trim()); setAppliedLevel(logLevel); } }} />
+          <select className={`${input} !w-auto !py-1.5`} value={logLevel}
+            onChange={e => setLogLevel(e.target.value)} aria-label={t('logLevel')}>
+            <option value="">{t('logLevel')}: {t('all')}</option>
+            {['error', 'warn', 'info', 'debug', 'trace'].map(l =>
+              <option key={l} value={l}>{l.toUpperCase()}</option>)}
+          </select>
+          <button className={btnGhost}
+            onClick={() => { setAppliedQ(logQ.trim()); setAppliedLevel(logLevel); }}>{t('search')}</button>
           <select className={`${input} !w-auto !py-1.5`} value={lines} onChange={e => setLines(Number(e.target.value))}>
             {[50, 100, 200, 500, 1000].map(n => <option key={n} value={n}>{n}</option>)}
           </select>
