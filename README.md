@@ -1,4 +1,18 @@
-# Vireon — پنل مستقل مدیریت VPN و Proxy
+<p align="center">
+  <img src="frontend/public/logo.svg" alt="Vireon logo" width="120" height="120">
+</p>
+
+<h1 align="center">Vireon</h1>
+
+<p align="center">
+  پنل مستقل مدیریت VPN و Proxy — سبک، فارسی، بدون آمار ساختگی<br>
+  <a href="#نصب-روی-ubuntu-2204--2404">نصب روی Ubuntu</a> ·
+  <a href="docs/altare/README.md">آموزش Altare</a> ·
+  <a href="docs/PROTOCOLS.md">وضعیت پروتکل‌ها</a> ·
+  <a href="#english">English</a>
+</p>
+
+## Vireon چیست؟
 
 Vireon یک پنل مدیریت مستقل و از صفر ساخته‌شده برای VPN/Proxy است:
 بک‌اند **Rust + Axum + Tokio + SQLx + SQLite (WAL)**، فرانت‌اند
@@ -13,8 +27,10 @@ Vireon یک پنل مدیریت مستقل و از صفر ساخته‌شده ب
 > ⚠️ **وضعیت صادقانه (قبل از استفاده بخوانید):**
 > نصب‌کننده فقط خودِ پنل را نصب می‌کند و **هیچ هسته پروکسی/VPN نصب
 > نمی‌کند**؛ هسته (sing-box و…) را اپراتور جداگانه راه می‌اندازد و پنل
-> کانفیگ سرور/کلاینت تولید می‌کند. شمارش خودکار ترافیک از هسته هنوز وصل
-> نیست. جزئیات و وضعیت تست واقعی هر پروتکل: [docs/PROTOCOLS.md](docs/PROTOCOLS.md)
+> کانفیگ سرور/کلاینت تولید می‌کند. ایجنت شمارش ترافیک از هسته
+> ([agent/](agent/README.md)) ساخته شده ولی هنوز روی سرور واقعی زنده
+> تأیید نشده است. جزئیات و وضعیت تست واقعی هر پروتکل:
+> [docs/PROTOCOLS.md](docs/PROTOCOLS.md)
 
 ## فهرست
 
@@ -62,6 +78,11 @@ Vireon یک پنل مدیریت مستقل و از صفر ساخته‌شده ب
   تایم‌اوت مشخص، تأخیر، زمان آخرین بررسی و دلیل خطا.
 - **بکاپ/بازیابی:** اسنپ‌شات دیتابیس با مانیفست SHA-256، اعتبارسنجی قبل
   از بازیابی، بازیابی اتمیک با بکاپ ایمنی و تاریخچه عملیات.
+- **اپراتورها و سطح دسترسی (RBAC):** نقش‌های owner/admin/operator/viewer
+  با سهمیه و جداسازی کاربران هر اپراتور در بک‌اند.
+- **ایجنت ترافیک هسته:** [agent/](agent/README.md) اتصال‌ها و مصرف واقعی
+  sing-box را به پنل گزارش می‌کند و لیست قطع اتصال را اجرا می‌کند
+  (هنوز تأیید زنده روی سرور واقعی ندارد).
 - **اعلان تلگرام:** ساخت کاربر، بکاپ و رویدادهای مهم؛ تست اتصال از پنل.
 - **امنیت:** رمز با Argon2id، سشن سمت سرور (توکن هش‌شده، کوکی
   HttpOnly+SameSite)، محافظت CSRF روی همه عملیات تغییردهنده، محدودیت
@@ -241,7 +262,7 @@ sudo VIREON_ADMIN_PASSWORD='رمز-قوی-شما' \
 
 - **ساخت کاربر:** نام کاربری، سقف حجم (گیگابایت) و مدت (روز)؛ برای هر
   کاربر به‌صورت خودکار اعتبارنامه جدا برای هر پروتکل ساخته می‌شود
-  (UUID برای VLESS/VMess، رمز برای Trojan/Shadowsocks/Hysteria2،
+  (UUID برای VLESS/VMess، رمز برای Trojan/Shadowsocks،
   کلید WireGuard، سکرت MTProto).
 - **عملیات تکی:** ویرایش، فعال/غیرفعال، تمدید مدت، افزودن حجم، ریست
   مصرف، حذف.
@@ -305,7 +326,7 @@ https://your-panel.example/sub/<token>
 ```text
 🇳🇱 Netherlands | VLESS
 🇸🇪 Sweden | Trojan
-🇩🇪 Germany | Hysteria2
+🇩🇪 Germany | Shadowsocks
 ```
 
 این نام در همه پروتکل‌ها اعمال می‌شود (از جمله فیلد `ps` در VMess و
@@ -566,10 +587,10 @@ WS/TLS روی 443 مطمئن‌ترین مسیرند.
 
 صادقانه و بدون پنهان‌کاری:
 
-- **شمارش ترافیک از هسته هنوز وصل نیست.** مصرف در دیتابیس ثبت و گزارش
-  می‌شود و وضعیت انقضا/حجم در اشتراک اعمال می‌شود، ولی جمع‌آوری خودکار
-  مصرف از sing-box و قطع زنده سشن هنگام اتمام حجم، کار لایه دیپلوی
-  است و هنوز سیم‌کشی نشده.
+- **ایجنت ترافیک هنوز تأیید زنده ندارد.** ایجنت
+  ([agent/](agent/README.md)) مصرف و اتصال‌های sing-box را گزارش و قطع
+  اتصال را اجرا می‌کند، ولی روی سرور واقعی هنوز E2E تأیید نشده؛ تا آن
+  موقع مصرف دیتابیس را قطعیِ صورتحساب حساب نکنید.
 - **نصب‌کننده هسته پروکسی نصب نمی‌کند** و روی Ubuntu تمیز با systemd
   هنوز تست نصب واقعی کامل نشده؛ تست‌های نصب‌کننده استاتیک‌اند (۸۵/۸۵).
 - **تست واقعی پروتکل‌ها** روی Altare: ‏VLESS/VMess/Trojan روی WS و
@@ -577,8 +598,9 @@ WS/TLS روی 443 مطمئن‌ترین مسیرند.
   سالم است ولی بعضی اینترنت‌ها UDP آن را می‌بندند. وضعیت دقیق:
   [docs/PROTOCOLS.md](docs/PROTOCOLS.md) و
   [docs/altare/README.md](docs/altare/README.md)
-- **توکن تلگرام** در دیتابیس بدون رمزنگاری ذخیره می‌شود (در API ماسک
-  است).
+- **رمزهای دیتابیس** (اعتبارنامه‌ها، کلید خصوصی WireGuard/Reality و
+  توکن تلگرام) وقتی کلید مخفی تنظیم باشد با ChaCha20-Poly1305 رمز
+  می‌شوند؛ بدون کلید، پنل با هشدار به‌صورت متن ساده ذخیره می‌کند.
 - **بررسی سلامت** تست TCP است؛ سلامت UDP و هندشیک پروتکل را اثبات
   نمی‌کند.
 - هنوز **ریلیز رسمی** منتشر نشده؛ نصب از بیلد محلی است.
@@ -635,7 +657,9 @@ a real backend — no fake stats.
 - Health check: concurrent independent TCP-connect probes (3s timeout)
   with latency, last-checked time and error reason per protocol
 - Backup/restore with SHA-256 manifest, validation and atomic restore
-- Telegram notifications; Argon2id passwords, server-side sessions,
+- Operators/RBAC (owner/admin/operator/viewer with quotas and backend
+  isolation), core telemetry agent, Telegram notifications; Argon2id
+  passwords, server-side sessions,
   CSRF protection, login rate limiting, parameterized SQL, audit log
 - Lightweight: ~14MB single binary, ~328KB static frontend, designed
   for 1 CPU / 1GB RAM / ~100 users
@@ -661,7 +685,9 @@ and prints the initial login once. Manage it with `vireonctl`
 
 - The installer installs **only the panel** — no proxy/VPN core.
   Operators run sing-box/mtg themselves; the panel generates configs.
-- Automatic traffic accounting from the core is not wired yet.
+- Core traffic agent (`agent/`) is built but not yet live-verified on a
+  real server; DB secrets are encrypted at rest when a secret key is
+  configured.
 - On Altare (proot sandbox, random allocation ports only, no TUN):
   VLESS/VMess/Trojan over WS/HTTPS, MTProto via SNI routing and
   Shadowsocks work; WireGuard is server-healthy but some ISPs block

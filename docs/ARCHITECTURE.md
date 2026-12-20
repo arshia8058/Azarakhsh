@@ -12,7 +12,7 @@ Independent VPN/Proxy management panel, built from scratch. No code or database 
 - `api/` REST routes (JSON), `auth/` argon2 password hash, server-side sessions, CSRF, rate limiting
 - `users/` user CRUD, expiry/volume/usage, bulk ops
 - `subscriptions/` per-user token link, rotate/revoke, base64 output, usage headers
-- `protocols/` one adapter per protocol: VLESS, VMess, Trojan, Shadowsocks (sing-box config generation), Hysteria2, WireGuard, MTProto. Adapters generate + validate configs and manage services through a safe command layer (fixed argv, never shell strings from user input).
+- `protocols/` one adapter per protocol: VLESS, VMess, Trojan, Shadowsocks (sing-box/Xray config generation via inbounds), WireGuard, MTProto. Hysteria2 and OpenVPN were removed by owner request and stay removed. Adapters generate + validate configs and manage services through a safe command layer (fixed argv, never shell strings from user input).
 - `servers/` real /proc CPU/RAM/disk/uptime/network stats, service status, logs, health
 - `backup/` snapshot DB+config, validate (integrity_check + manifest), restore atomically, history
 - `telegram/` Bot API notifications (user created, expiry, volume end, service failure, backup) + limited commands; token stored hashed/encrypted at rest in settings with restricted file perms

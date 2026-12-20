@@ -10,12 +10,15 @@ may be read as "this protocol works end to end".
   structurally** (unit tests / structural validation of the generated
   config, per `docs/ARCHITECTURE.md`). Subscription links and per-user
   credentials are generated from these configs.
-- **Real end-to-end test: PENDING.** No protocol has been run against a real
-  client on a real server yet. Real E2E validation requires an
-  owner-approved test server; it is deliberately NOT performed on the build
-  VM, and mock/unit tests are never claimed as real protocol proof.
+- **Real end-to-end test:** on the owner-approved Altare test sandbox,
+  VLESS/VMess/Trojan (WS/TLS via the HTTPS domain), MTProto and
+  Shadowsocks (direct, measured ~300 Mbps server-side and confirmed fast
+  on the owner's phone) work with real clients. WireGuard is
+  server-healthy but the owner's ISP filters its UDP path. See
+  `docs/altare/README.md`. Mock/unit tests are never claimed as real
+  protocol proof, and a clean-Ubuntu systemd E2E is still pending.
 - **The installer installs no proxy/VPN core.** `installer/install.sh`
-  installs only the panel. sing-box, Hysteria2, WireGuard tooling, MTProto
+  installs only the panel. sing-box, WireGuard tooling, MTProto
   proxies, etc. are not installed, started, or configured by the installer,
   and no protocol port is opened unless the operator explicitly lists it in
   `VIREON_ENABLED_PORTS`.
@@ -24,13 +27,12 @@ may be read as "this protocol works end to end".
 
 | Protocol | Adapter / config generation | Structural validation | Real E2E test | Core installed by installer |
 |---|---|---|---|---|
-| VLESS | sing-box config generation | validated (unit/structural) | **pending** owner-approved server | No |
-| VMess | sing-box config generation | validated (unit/structural) | **pending** owner-approved server | No |
-| Trojan | sing-box config generation | validated (unit/structural) | **pending** owner-approved server | No |
-| Shadowsocks | sing-box config generation | validated (unit/structural) | **pending** owner-approved server | No |
-| Hysteria2 | config generation | validated (unit/structural) | **pending** owner-approved server | No |
-| WireGuard | config generation | validated (unit/structural) | **pending** owner-approved server | No |
-| MTProto | config generation | validated (unit/structural) | **pending** owner-approved server | No |
+| VLESS | sing-box config generation | validated (unit/structural) | E2E on Altare (WS/TLS, real client) | No |
+| VMess | sing-box config generation | validated (unit/structural) | E2E on Altare (WS/TLS, real client) | No |
+| Trojan | sing-box config generation | validated (unit/structural) | E2E on Altare (WS/TLS, real client) | No |
+| Shadowsocks | sing-box config generation | validated (unit/structural) | E2E on Altare (direct TCP, owner-confirmed fast) | No |
+| WireGuard | config generation | validated (unit/structural) | server-healthy; owner ISP filters UDP | No |
+| MTProto | config generation | validated (unit/structural) | E2E on Altare (owner-confirmed) | No |
 
 ## What "validated" means here
 
