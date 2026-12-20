@@ -88,7 +88,7 @@ apt-get install -y curl ca-certificates nginx jq openssl \
 ## قدم ۳ — دامنه HTTPS رایگان
 
 1. در صفحه اپ ← **Domains** یک زیردامنه رایگان زیر `go.altare.global`
-   بسازید (مثلاً `vireon-panel.go.altare.global`) از نوع
+   بسازید (مثلاً `panel.example.com`) از نوع
    **HTTPS reverse proxy** به پورت Allocation اصلی.
 2. این دامنه روی اینترنت با HTTPS (443) جواب می‌دهد و به پورت اصلی
    شما می‌رسد؛ پنل، ساب‌لینک و کانفیگ‌های WebSocket از همین مسیر

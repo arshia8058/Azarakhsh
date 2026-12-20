@@ -229,7 +229,7 @@ mod tests {
     fn naming_known_and_unknown() {
         let geo = GeoInfo { country_code: "CZ".into(), country_name: "Czechia".into(),
             city: "Prague".into(), source: "geoip".into(), checked_at: 1, manual: false,
-            ip: "195.63.225.54".into() };
+            ip: "203.0.113.10".into() };
         assert_eq!(config_name(&geo, "vless"), "🇨🇿 Czechia | VLESS");
         assert_eq!(config_name(&geo, "hysteria2"), "🇨🇿 Czechia | Hysteria2");
         let unknown = GeoInfo::default();

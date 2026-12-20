@@ -67,8 +67,8 @@ Root causes found on the Altare test deployment and fixed in code:
   Fix: per-protocol `sni` + `insecure` settings
   (`proto_hysteria2_sni`, `proto_hysteria2_insecure`, default insecure=1
   for self-signed mode, set 0 with a real cert). An IP host never becomes
-  the SNI. On Altare set host=195.63.225.54, port=25167,
-  sni=vireon-panel.go.altare.global, insecure=true.
+  the SNI. On Altare set host=203.0.113.10, port=25167,
+  sni=panel.example.com, insecure=true.
 - **Hysteria2 blocked by Xray 26.2.6+ clients**: insecure/self-signed
   nodes are refused ("unencrypted connection") unless the link pins the
   cert. Fix: `pinned_ca256` protocol setting

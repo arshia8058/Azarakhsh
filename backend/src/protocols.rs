@@ -798,14 +798,14 @@ mod tests {
         // Altare case: host is an IP, core cert is self-signed with
         // CN=panel domain. Link must carry insecure=1 and that SNI,
         // never insecure=0 + sni=<IP> (clients reject before sending).
-        let ctx = LinkCtx { host: "195.63.225.54", port: 25167,
+        let ctx = LinkCtx { host: "203.0.113.10", port: 25167,
             name: "🇨🇿 Czechia | Hysteria2", wg_server_public: "",
             transport: "", security: "", path: "",
-            sni: "vireon-panel.go.altare.global", insecure: true, pinned_ca256: "", mtu: 1280, keepalive: 25, dns: "1.1.1.1", up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: false, reality_public_key: "", reality_short_id: "" };
+            sni: "panel.example.com", insecure: true, pinned_ca256: "", mtu: 1280, keepalive: 25, dns: "1.1.1.1", up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: false, reality_public_key: "", reality_short_id: "" };
         let link = client_link("hysteria2", "secretpw", &json!({}), &ctx).unwrap();
         assert!(link.contains("insecure=1"), "{link}");
-        assert!(link.contains("sni=vireon-panel.go.altare.global"), "{link}");
-        assert!(!link.contains("sni=195.63.225.54"), "{link}");
+        assert!(link.contains("sni=panel.example.com"), "{link}");
+        assert!(!link.contains("sni=203.0.113.10"), "{link}");
         assert!(link.contains("alpn=h3"), "{link}");
         assert!(!link.contains("obfs"), "{link}");
         validate_link("hysteria2", &link).unwrap();
@@ -818,7 +818,7 @@ mod tests {
         // pinnedCA256; pin is emitted alongside insecure=1, normalized
         // to lowercase hex, and validate_link rejects a bad pin.
         let pin = "AB".repeat(32);
-        let ctx = LinkCtx { sni: "vireon-panel.go.altare.global",
+        let ctx = LinkCtx { sni: "panel.example.com",
             pinned_ca256: &pin, ..ctx };
         let link = client_link("hysteria2", "secretpw", &json!({}), &ctx).unwrap();
         assert!(link.contains("insecure=1"), "{link}");
@@ -842,9 +842,9 @@ mod tests {
     fn hysteria2_obfs_salamander_iran() {
         // Iran/DPI: obfs password set => link + server config carry
         // salamander; unset => no obfs params (mismatch drops packets).
-        let base = LinkCtx { host: "195.63.225.54", port: 25167, name: "x",
+        let base = LinkCtx { host: "203.0.113.10", port: 25167, name: "x",
             wg_server_public: "", transport: "", security: "", path: "",
-            sni: "vireon-panel.go.altare.global", insecure: true, pinned_ca256: "",
+            sni: "panel.example.com", insecure: true, pinned_ca256: "",
             mtu: 1280, keepalive: 25, dns: "1.1.1.1", up_mbps: 0, down_mbps: 0,
             obfs_password: "s3cret obfs", wg_ws: false, reality_public_key: "", reality_short_id: "" };
         let link = client_link("hysteria2", "pw", &json!({}), &base).unwrap();
@@ -865,14 +865,14 @@ mod tests {
         assert_eq!(cfg["obfs"]["type"], "salamander");
         assert_eq!(cfg["obfs"]["password"], "s3cret");
         // WG-over-WebSocket guidance appears in .conf only when enabled.
-        let ctx = LinkCtx { host: "vireon-panel.go.altare.global", port: 25167, name: "x",
+        let ctx = LinkCtx { host: "panel.example.com", port: 25167, name: "x",
             wg_server_public: "AAAA", transport: "", security: "", path: "/wg-ws",
             sni: "", insecure: false, pinned_ca256: "", mtu: 1280, keepalive: 25,
             dns: "1.1.1.1", up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: true, reality_public_key: "", reality_short_id: "" };
         let conf = wireguard_client_config("cHJpdmF0ZWtleQ==",
             &json!({"address": "10.66.0.3/32"}), &ctx);
         assert!(conf.contains("WG-over-WebSocket"), "{conf}");
-        assert!(conf.contains("wss://vireon-panel.go.altare.global/wg-ws"), "{conf}");
+        assert!(conf.contains("wss://panel.example.com/wg-ws"), "{conf}");
         let mut map = std::collections::HashMap::new();
         map.insert("proto_wireguard_wg_ws".to_string(), "1".to_string());
         assert!(settings::protocol_settings(&map, "wireguard").wg_ws);
@@ -891,7 +891,7 @@ mod tests {
         assert_eq!(cfg["peers"][0]["allowed_ips"][0], "10.66.0.2/32");
         // Client link must carry allowedips or several clients import
         // a routeless/AmneziaWG peer and the handshake never completes.
-        let ctx = LinkCtx { host: "195.63.225.54", port: 25167,
+        let ctx = LinkCtx { host: "203.0.113.10", port: 25167,
             name: "🇨🇿 Czechia | WireGuard",
             wg_server_public: "c2VydmVycHVia2V5AAAAAAAAAAAAAAAAAAAAAAAAAAA=",
             transport: "", security: "", path: "", sni: "", insecure: false, pinned_ca256: "", mtu: 1280, keepalive: 25, dns: "1.1.1.1", up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: false, reality_public_key: "", reality_short_id: "" };
@@ -904,7 +904,7 @@ mod tests {
         let conf = wireguard_client_config("cHJpdmF0ZWtleQ==", extra, &ctx);
         for needle in ["[Interface]", "PrivateKey = cHJpdmF0ZWtleQ==",
                        "Address = 10.66.0.3/32", "DNS = 1.1.1.1", "MTU = 1280",
-                       "[Peer]", "Endpoint = 195.63.225.54:25167",
+                       "[Peer]", "Endpoint = 203.0.113.10:25167",
                        "AllowedIPs = 0.0.0.0/0, ::/0", "PersistentKeepalive = 25"] {
             assert!(conf.contains(needle), "wg conf missing {needle}: {conf}");
         }
@@ -922,7 +922,7 @@ mod tests {
     }
     #[test]
     fn audit_mtproto_faketls_hy2_bw_ws_server_config() {
-        let base = LinkCtx { host: "195.63.225.54", port: 25167, name: "x",
+        let base = LinkCtx { host: "203.0.113.10", port: 25167, name: "x",
             wg_server_public: "", transport: "", security: "", path: "",
             sni: "dl.google.com", insecure: true, pinned_ca256: "", mtu: 1280, keepalive: 25,
             dns: "1.1.1.1", up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: false, reality_public_key: "", reality_short_id: "" };
