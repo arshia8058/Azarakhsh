@@ -39,7 +39,7 @@ export default function Backup() {
     <div className="flex items-center gap-3">
       <button className={btnPrimary} disabled={busy} onClick={() => run(() => api.post('/backups'))}>
         {busy ? '…' : '+ ' + t('createBackup')}</button>
-      {msg && <span className="text-sm text-neon">{msg}</span>}
+      {msg && <span className="text-sm text-success">{msg}</span>}
     </div>
     {actionError && <ErrorBox error={actionError} />}
     <Card>
@@ -82,7 +82,7 @@ export default function Backup() {
             const downloadUrl = pick(b, 'download_url', 'url') ?? `/api/backups/${encodeURIComponent(id)}/download`;
             return <tr key={id} className="border-b border-line/60 hover:bg-panel2/60">
               <td className="p-3 font-medium break-all" dir="ltr">{pick(b, 'name', 'filename', 'file') ?? id}
-                {b.kind === 'scheduled' && <span className="text-neon text-xs"> · {t('scheduled')}</span>}
+                {b.kind === 'scheduled' && <span className="text-primaryText text-xs"> · {t('scheduled')}</span>}
                 {b.encrypted && <span className="text-xs"> · 🔒 {t('encrypted')}</span>}
               </td>
               <td className="p-3 text-xs">{fmtDate(pick(b, 'created_at', 'date', 'time'), locale)}</td>

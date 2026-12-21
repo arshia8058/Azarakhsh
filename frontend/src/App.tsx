@@ -21,19 +21,19 @@ import SpeedTest from './pages/SpeedTest';
 type Route = 'dashboard' | 'users' | 'user' | 'connections' | 'protocols' | 'inbounds' | 'subscriptions' | 'server' | 'speedtest' | 'backup' | 'settings' | 'audit' | 'operators';
 export type Role = 'owner' | 'admin' | 'operator' | 'viewer';
 const FULL: Role[] = ['owner', 'admin'];
-const NAV: { route: Route; key: Key; icon: string; roles: Role[] }[] = [
-  { route: 'dashboard', key: 'dashboard', icon: '◧', roles: ['owner', 'admin', 'operator', 'viewer'] },
-  { route: 'users', key: 'users', icon: '◉', roles: ['owner', 'admin', 'operator', 'viewer'] },
-  { route: 'connections', key: 'connections', icon: '⇄', roles: ['owner', 'admin', 'operator'] },
-  { route: 'operators', key: 'operators', icon: '♟', roles: ['owner'] },
-  { route: 'protocols', key: 'protocols', icon: '⬡', roles: FULL },
-  { route: 'inbounds', key: 'inbounds', icon: '⇥', roles: FULL },
-  { route: 'subscriptions', key: 'subscriptions', icon: '↗', roles: ['owner', 'admin', 'operator'] },
-  { route: 'server', key: 'server', icon: '▦', roles: ['owner', 'admin', 'viewer'] },
-  { route: 'speedtest', key: 'speedtest', icon: '⚡', roles: FULL },
-  { route: 'backup', key: 'backup', icon: '⧉', roles: FULL },
-  { route: 'audit', key: 'audit', icon: '☰', roles: FULL },
-  { route: 'settings', key: 'settings', icon: '⚙', roles: FULL },
+const NAV: { route: Route; key: Key; icon: string; roles: Role[]; group: Key }[] = [
+  { route: 'dashboard', group: 'groupMain', key: 'dashboard', icon: '◧', roles: ['owner', 'admin', 'operator', 'viewer'] },
+  { route: 'users', group: 'groupMain', key: 'users', icon: '◉', roles: ['owner', 'admin', 'operator', 'viewer'] },
+  { route: 'connections', group: 'groupMain', key: 'connections', icon: '⇄', roles: ['owner', 'admin', 'operator'] },
+  { route: 'operators', group: 'groupMain', key: 'operators', icon: '♟', roles: ['owner'] },
+  { route: 'protocols', group: 'groupNetwork', key: 'protocols', icon: '⬡', roles: FULL },
+  { route: 'inbounds', group: 'groupNetwork', key: 'inbounds', icon: '⇥', roles: FULL },
+  { route: 'subscriptions', group: 'groupNetwork', key: 'subscriptions', icon: '↗', roles: ['owner', 'admin', 'operator'] },
+  { route: 'server', group: 'groupSystem', key: 'server', icon: '▦', roles: ['owner', 'admin', 'viewer'] },
+  { route: 'speedtest', group: 'groupSystem', key: 'speedtest', icon: '⚡', roles: FULL },
+  { route: 'backup', group: 'groupSystem', key: 'backup', icon: '⧉', roles: FULL },
+  { route: 'audit', group: 'groupSystem', key: 'audit', icon: '☰', roles: FULL },
+  { route: 'settings', group: 'groupSystem', key: 'settings', icon: '⚙', roles: FULL },
 ];
 function routeFromHash(): { route: Route; userId?: string } {
   const h = location.hash.replace(/^#\/?/, '');
@@ -95,46 +95,53 @@ export default function App() {
   const shownRoute: Route = allowed ? route : 'dashboard';
   const title = NAV.find(n => n.route === (shownRoute === 'user' ? 'users' : shownRoute))?.key ?? 'dashboard';
   const sidebar = <div className="flex flex-col h-full">
-    <div className="flex items-center gap-3 px-5 py-5">
-      <Logo size={42} />
+    <div className="flex items-center gap-3 px-[18px] pt-[18px] pb-3">
+      <Logo size={40} />
       <div className="min-w-0">
-        <p className="font-black leading-tight">{t('app')}</p>
-        <p className="text-[11px] text-muted truncate">{t('panel')}</p>
+        <p className="font-extrabold text-[17px] leading-tight">{t('app')}</p>
+        <p className="text-xs text-muted truncate">{t('panel')}</p>
       </div>
     </div>
-    <nav className="flex-1 px-3 space-y-1 overflow-y-auto">
-      {nav.map(n =>
-        <button key={n.route} onClick={() => go(n.route)}
-          className={`w-full flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm transition text-start ${
-            activeNav === n.route ? 'bg-neon/12 text-neon border border-neon/30 font-bold' : 'text-slate-300 hover:bg-panel2 border border-transparent'}`}>
-          <span className="w-5 text-center shrink-0">{n.icon}</span>{t(n.key)}
-        </button>)}
+    <nav className="flex-1 px-2.5 pb-3 overflow-y-auto">
+      {(['groupMain', 'groupNetwork', 'groupSystem'] as Key[]).map(g => {
+        const items = nav.filter(n => n.group === g);
+        if (!items.length) return null;
+        return <div key={g} className="mb-1">
+          <p className="px-3 pt-4 pb-1.5 text-[11px] font-bold text-[#718096]">{t(g)}</p>
+          {items.map(n =>
+            <button key={n.route} onClick={() => go(n.route)}
+              className={`w-full flex items-center gap-3 rounded-md px-3 py-2 min-h-[40px] text-sm transition text-start ${
+                activeNav === n.route ? 'bg-primary/15 text-primaryText font-bold' : 'text-muted font-medium hover:bg-panel2 hover:text-slate-100'}`}>
+              <span className="w-5 text-center shrink-0">{n.icon}</span>{t(n.key)}
+            </button>)}
+        </div>;
+      })}
     </nav>
-    <div className="p-3 border-t border-line space-y-2">
+    <div className="px-3.5 py-3 border-t border-[#262f3f] space-y-2">
       {admin && <p className="text-xs text-muted px-2 truncate" dir="auto">
         {pick(admin, 'username', 'name') ?? ''} · {t(('role' + role[0].toUpperCase() + role.slice(1)) as Key)}</p>}
       <div className="flex gap-2">
-        <button className="flex-1 border border-line rounded-xl py-2 text-xs hover:text-neon transition"
+        <button className="flex-1 border border-line rounded-md py-2 text-xs hover:text-primaryText transition"
           onClick={() => setLang(lang === 'fa' ? 'en' : 'fa')}>{lang === 'fa' ? 'English' : 'فارسی'}</button>
-        <button className="flex-1 border border-line rounded-xl py-2 text-xs hover:text-red-300 transition" onClick={logout}>{t('logout')}</button>
+        <button className="flex-1 border border-line rounded-md py-2 text-xs hover:text-red-300 transition" onClick={logout}>{t('logout')}</button>
       </div>
     </div>
   </div>;
 
   return <div className="min-h-screen bg-ink">
-    <aside className="hidden lg:block fixed inset-y-0 start-0 w-64 bg-panel border-e border-line z-30">{sidebar}</aside>
+    <aside className="hidden lg:block fixed inset-y-0 start-0 w-[242px] bg-sidebar border-e border-line z-30">{sidebar}</aside>
     {menuOpen && <div className="lg:hidden fixed inset-0 z-40">
       <div className="absolute inset-0 bg-black/70" onClick={() => setMenuOpen(false)} />
-      <aside className="absolute inset-y-0 start-0 w-72 max-w-[85vw] bg-panel border-e border-line animate-fadeUp">{sidebar}</aside>
+      <aside className="absolute inset-y-0 start-0 w-[242px] max-w-[85vw] bg-sidebar border-e border-line animate-fadeUp">{sidebar}</aside>
     </div>}
-    <div className="lg:ps-64">
-      <header className="sticky top-0 z-20 bg-ink/90 backdrop-blur border-b border-line px-4 sm:px-6 py-3.5 flex items-center gap-3">
-        <button className="lg:hidden border border-line rounded-xl w-10 h-10 grid place-items-center" onClick={() => setMenuOpen(true)} aria-label="menu">☰</button>
-        <h1 className="text-lg sm:text-xl font-black">{shownRoute === 'user' ? t('detail') : t(title)}</h1>
-        <button className="ms-auto lg:hidden border border-line rounded-xl px-3 py-2 text-xs"
+    <div className="lg:ps-[242px]">
+      <header className="sticky top-0 z-20 bg-ink/90 backdrop-blur border-b border-[#262f3f] px-4 sm:px-6 py-3 flex items-center gap-3">
+        <button className="lg:hidden border border-line rounded-md w-10 h-10 grid place-items-center" onClick={() => setMenuOpen(true)} aria-label="menu">☰</button>
+        <h1 className="text-[19px] font-extrabold">{shownRoute === 'user' ? t('detail') : t(title)}</h1>
+        <button className="ms-auto lg:hidden border border-line rounded-md px-3 py-2 text-xs"
           onClick={() => setLang(lang === 'fa' ? 'en' : 'fa')}>{lang === 'fa' ? 'EN' : 'فا'}</button>
       </header>
-      <main className="p-4 sm:p-6 max-w-[1400px] mx-auto">
+      <main className="p-4 sm:p-6 max-w-[1380px] mx-auto">
         {shownRoute === 'dashboard' && <Dashboard />}
         {shownRoute === 'users' && <Users openUser={(id) => go('user', id)} role={role} />}
         {shownRoute === 'user' && userId && <UserDetail id={userId} back={() => go('users')} role={role} />}

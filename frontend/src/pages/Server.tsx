@@ -72,7 +72,7 @@ export default function Server() {
           : <div className="flex items-center gap-2 mb-4 text-sm">{t('health')}: {healthStatus && <Badge value={healthStatus} />}</div>}
         {services.length === 0 && !server.loading ? <Empty /> :
           <ul className="space-y-2">{services.map((s: any, i: number) =>
-            <li key={i} className="flex items-center justify-between bg-panel2 border border-line rounded-xl px-3 py-2.5 text-sm">
+            <li key={i} className="flex items-center justify-between bg-panel2 border border-line rounded-md px-3 py-2.5 text-sm">
               <span dir="ltr" className="font-medium">{pick(s, 'name', 'protocol', 'id') ?? '—'}</span>
               <span className="flex items-center gap-2">
                 {pick(s, 'port') !== undefined && <span className="text-xs text-muted" dir="ltr">:{s.port}</span>}
@@ -129,7 +129,7 @@ export default function Server() {
         </div>
       </div>
       {logs.loading ? <Spinner /> : logs.error ? <ErrorBox error={logs.error} onRetry={logs.reload} />
-        : logs.data ? <pre dir="ltr" className="bg-black border border-line rounded-xl p-3 text-xs leading-relaxed overflow-auto max-h-[480px] whitespace-pre-wrap break-all text-emerald-100/90">{logs.data}</pre>
+        : logs.data ? <pre dir="ltr" className="bg-[#0d1117] border border-line rounded-md p-3 text-xs leading-relaxed overflow-auto max-h-[480px] whitespace-pre-wrap break-all text-[#9ae6b4]">{logs.data}</pre>
         : <Empty />}
     </Card>
   </div>;

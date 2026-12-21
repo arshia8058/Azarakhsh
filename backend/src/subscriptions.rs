@@ -448,51 +448,51 @@ pub fn render_sub_page(user: &Value, links: &[(String, String)], geo: &geo::GeoI
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex,nofollow">
 <title>Vireon — اشتراک {username}</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 64 64%27%3E%3Crect width=%2764%27 height=%2764%27 rx=%2716%27 fill=%27%23050807%27/%3E%3Cpath d=%27M22 22l10 19 10-19%27 fill=%27none%27 stroke=%27%2300e676%27 stroke-width=%275%27 stroke-linecap=%27round%27/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 64 64%27%3E%3Crect width=%2764%27 height=%2764%27 rx=%2712%27 fill=%27%233182ce%27/%3E%3Cpath d=%27M22 22l10 19 10-19%27 fill=%27none%27 stroke=%27%23ffffff%27 stroke-width=%275%27 stroke-linecap=%27round%27/%3E%3C/svg%3E">
 <style>
-*{{box-sizing:border-box}}body{{margin:0;background:#050807;color:#e8f5ee;
+*{{box-sizing:border-box}}body{{margin:0;background:#161a22;color:#edf2f7;
 font-family:"Vazirmatn Variable",Vazirmatn,Tahoma,system-ui,-apple-system,"Segoe UI",sans-serif;padding:20px 14px}}
 .wrap{{max-width:560px;margin:0 auto}}
-.card{{background:#0b100e;border:1px solid #1c2b22;border-radius:20px;padding:22px;margin-bottom:14px}}
-h1{{font-size:22px;margin:0 0 4px}}.muted{{color:#8aa598;font-size:13px}}
+.card{{background:#1f2531;border:1px solid #2d3647;border-radius:8px;padding:22px;margin-bottom:14px}}
+h1{{font-size:22px;margin:0 0 4px}}.muted{{color:#a0aec0;font-size:13px}}
 .badge{{display:inline-block;padding:3px 12px;border-radius:999px;font-size:13px;font-weight:700}}
-.ok{{background:rgba(0,255,140,.14);color:#00ff8c}}.bad{{background:rgba(255,80,80,.14);color:#ff7b7b}}
-.bar{{height:12px;background:#16211a;border-radius:999px;overflow:hidden;margin:12px 0 6px}}
-.fill{{height:100%;background:linear-gradient(90deg,#00c853,#00ff8c);border-radius:999px;width:{percent:.1}%}}
+.ok{{background:rgba(56,161,105,.16);color:#68d391}}.bad{{background:rgba(255,80,80,.14);color:#ff7b7b}}
+.bar{{height:12px;background:#242c3b;border-radius:999px;overflow:hidden;margin:12px 0 6px}}
+.fill{{height:100%;background:#3182ce;border-radius:999px;width:{percent:.1}%}}
 .grid{{display:grid;grid-template-columns:1fr 1fr;gap:12px}}
-.kv{{background:#0e1511;border:1px solid #1c2b22;border-radius:14px;padding:12px}}
-.kv .k{{color:#8aa598;font-size:12px;margin-bottom:4px}}.kv .v{{font-weight:700;font-size:16px}}
-button{{width:100%;padding:14px;border:none;border-radius:14px;background:#00e676;color:#04120a;
+.kv{{background:#242c3b;border:1px solid #2d3647;border-radius:6px;padding:12px}}
+.kv .k{{color:#a0aec0;font-size:12px;margin-bottom:4px}}.kv .v{{font-weight:700;font-size:16px}}
+button{{width:100%;padding:14px;border:none;border-radius:6px;background:#3182ce;color:#fff;
 font-size:16px;font-weight:800;cursor:pointer;font-family:inherit}}button:active{{transform:scale(.99)}}
 h2{{font-size:16px;margin:0 0 10px}}
-.cfg{{background:#0e1511;border:1px solid #1c2b22;border-radius:16px;padding:14px;margin-bottom:12px}}
+.cfg{{background:#242c3b;border:1px solid #2d3647;border-radius:8px;padding:14px;margin-bottom:12px}}
 .cfg:last-child{{margin-bottom:0}}
 .cfg-head{{display:flex;justify-content:space-between;gap:10px;margin-bottom:10px}}
 .cfg-name{{font-weight:800}}
-.cfg-link{{width:100%;background:#050807;color:#9fd8b8;border:1px solid #1c2b22;border-radius:10px;
+.cfg-link{{width:100%;background:#161a22;color:#63b3ed;border:1px solid #2d3647;border-radius:6px;
 padding:10px;font-size:12px;resize:none;word-break:break-all;font-family:ui-monospace,monospace}}
 .cfg-actions{{display:flex;gap:8px;margin-top:10px}}
 .cfg-actions .copy{{flex:1;padding:12px;font-size:15px}}
-.cfg-actions .ghost{{width:auto;padding:12px 18px;background:#16211a;color:#00ff8c;
-border:1px solid #1c2b22;font-size:15px}}
+.cfg-actions .ghost{{width:auto;padding:12px 18px;background:#242c3b;color:#63b3ed;
+border:1px solid #2d3647;font-size:15px}}
 .cfg-actions a.dl{{display:inline-flex;align-items:center;text-decoration:none;
-border-radius:14px;font-weight:800}}
-.qr{{margin-top:12px;background:#fff;border-radius:12px;padding:10px;text-align:center}}
+border-radius:6px;font-weight:800}}
+.qr{{margin-top:12px;background:#fff;border-radius:8px;padding:10px;text-align:center}}
 .qr svg{{max-width:200px;height:auto}}
 .actions{{display:grid;gap:10px}}
-.actions .ghost{{background:#16211a;color:#00ff8c;border:1px solid #1c2b22}}
+.actions .ghost{{background:#242c3b;color:#63b3ed;border:1px solid #2d3647}}
 .apps{{display:grid;grid-template-columns:1fr 1fr;gap:10px}}
-.app{{background:#16211a;color:#e8f5ee;border:1px solid #1c2b22;padding:14px 10px;
+.app{{background:#242c3b;color:#edf2f7;border:1px solid #2d3647;padding:14px 10px;
 display:flex;flex-direction:column;gap:3px;align-items:center}}
-.app span{{color:#8aa598;font-size:12px;font-weight:400}}
-.guide{{background:#0e1511;border:1px solid #1c2b22;border-radius:14px;padding:12px;margin-bottom:10px}}
+.app span{{color:#a0aec0;font-size:12px;font-weight:400}}
+.guide{{background:#242c3b;border:1px solid #2d3647;border-radius:6px;padding:12px;margin-bottom:10px}}
 .guide h3{{margin:0 0 6px;font-size:15px}}.guide p{{margin:0;line-height:1.9}}
 @media (max-width:420px){{.grid{{grid-template-columns:1fr 1fr;gap:8px}}
 .cfg-actions{{flex-wrap:wrap}}body{{padding:14px 10px}}}}
 </style></head><body><div class="wrap">
 <div style="display:flex;align-items:center;gap:12px;margin-bottom:16px">
-<svg width="48" height="48" viewBox="0 0 64 64" role="img" aria-label="Vireon"><defs><linearGradient id="vg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="rgb(0,230,118)"/><stop offset="1" stop-color="rgb(0,191,165)"/></linearGradient></defs><rect width="64" height="64" rx="16" fill="rgb(5,8,7)"/><path d="M32 7l17 6v15c0 12-7.5 21.5-17 29C22.5 49.5 15 40 15 28V13z" fill="none" stroke="url(#vg)" stroke-width="3.5" stroke-linejoin="round"/><path d="M22 22l10 19 10-19" fill="none" stroke="url(#vg)" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/><circle cx="32" cy="17" r="2.6" fill="rgb(0,230,118)"/></svg>
-<div><div style="font-weight:900;font-size:20px" dir="ltr">Vireon</div><div class="muted">پنل مدیریت اشتراک</div></div></div>
+<svg width="48" height="48" viewBox="0 0 64 64" role="img" aria-label="Vireon"><rect width="64" height="64" rx="12" fill="rgb(49,130,206)"/><path d="M32 9l15 5.5V28c0 10.5-6.5 19-15 25C23.5 47 17 38.5 17 28V14.5z" fill="none" stroke="rgb(255,255,255)" stroke-width="3.5" stroke-linejoin="round"/><path d="M23 23l9 17 9-17" fill="none" stroke="rgb(255,255,255)" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+<div><div style="font-weight:800;font-size:20px" dir="ltr">Vireon</div><div class="muted">پنل مدیریت اشتراک</div></div></div>
 <div class="card">
 <h1 dir="ltr">{username}</h1>
 <p class="muted">اشتراک Vireon</p>

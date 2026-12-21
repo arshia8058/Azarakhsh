@@ -42,13 +42,13 @@ function ProtocolCard({ proto, health, onSaved }: { proto: any; health?: any; on
       <input className={input} type={type} value={v} onChange={e => set(e.target.value)} dir="ltr" /></div>;
   return <Card>
     <div className="flex items-center justify-between mb-4">
-      <h3 className="font-black text-lg" dir="ltr">{protoName(id)}</h3>
+      <h3 className="font-extrabold text-lg" dir="ltr">{protoName(id)}</h3>
       <Badge value={String(pick(proto, 'status', 'state') ?? (enabled ? 'enabled' : 'disabled'))} />
     </div>
-    <label className="flex items-center justify-between bg-panel2 border border-line rounded-xl px-3 py-2.5 mb-3 cursor-pointer text-sm">
+    <label className="flex items-center justify-between bg-panel2 border border-line rounded-md px-3 py-2.5 mb-3 cursor-pointer text-sm">
       {t('enabled')}
       <button type="button" role="switch" aria-checked={enabled} onClick={() => setEnabled(!enabled)}
-        className={`w-11 h-6 rounded-full transition relative ${enabled ? 'bg-neon' : 'bg-zinc-700'}`}>
+        className={`w-11 h-6 rounded-full transition relative ${enabled ? 'bg-primary' : 'bg-zinc-700'}`}>
         <span className={`absolute top-0.5 w-5 h-5 rounded-full bg-white transition-all ${enabled ? 'start-[22px]' : 'start-0.5'}`} />
       </button>
     </label>
@@ -62,10 +62,10 @@ function ProtocolCard({ proto, health, onSaved }: { proto: any; health?: any; on
         <div className="col-span-2">{field(t('sni'), sni, setSni)}</div>
         <div className="col-span-2">{field(t('pinnedCa256'), pinnedCa256, setPinnedCa256)}</div>
         <div className="col-span-2">{field(t('obfsPassword'), obfsPassword, setObfsPassword)}</div>
-        <label className="col-span-2 flex items-center justify-between bg-panel2 border border-line rounded-xl px-3 py-2.5 cursor-pointer text-sm">
+        <label className="col-span-2 flex items-center justify-between bg-panel2 border border-line rounded-md px-3 py-2.5 cursor-pointer text-sm">
           {t('insecure')}
           <button type="button" role="switch" aria-checked={insecure} onClick={() => setInsecure(!insecure)}
-            className={`w-11 h-6 rounded-full transition relative ${insecure ? 'bg-neon' : 'bg-zinc-700'}`}>
+            className={`w-11 h-6 rounded-full transition relative ${insecure ? 'bg-primary' : 'bg-zinc-700'}`}>
             <span className={`absolute top-0.5 w-5 h-5 rounded-full bg-white transition-all ${insecure ? 'start-[22px]' : 'start-0.5'}`} />
           </button>
         </label>
@@ -77,10 +77,10 @@ function ProtocolCard({ proto, health, onSaved }: { proto: any; health?: any; on
         <p className="col-span-2 text-xs text-muted">{t('sponsorHint')}
           {' '}{s.sponsor_active ? '✓ ' + t('sponsorActive') : t('sponsorInactive')}</p>
       </>}
-      {id === 'wireguard' && <label className="col-span-2 flex items-center justify-between bg-panel2 border border-line rounded-xl px-3 py-2.5 cursor-pointer text-sm">
+      {id === 'wireguard' && <label className="col-span-2 flex items-center justify-between bg-panel2 border border-line rounded-md px-3 py-2.5 cursor-pointer text-sm">
         {t('wgWs')}
         <button type="button" role="switch" aria-checked={wgWs} onClick={() => setWgWs(!wgWs)}
-          className={`w-11 h-6 rounded-full transition relative ${wgWs ? 'bg-neon' : 'bg-zinc-700'}`}>
+          className={`w-11 h-6 rounded-full transition relative ${wgWs ? 'bg-primary' : 'bg-zinc-700'}`}>
           <span className={`absolute top-0.5 w-5 h-5 rounded-full bg-white transition-all ${wgWs ? 'start-[22px]' : 'start-0.5'}`} />
         </button>
       </label>}

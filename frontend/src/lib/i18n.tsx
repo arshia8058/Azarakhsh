@@ -1,7 +1,7 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
 export type Lang = 'fa' | 'en';
 const fa = {
-  app:'ویرئون', panel:'پنل مدیریت', dashboard:'داشبورد', users:'کاربران', protocols:'پروتکل‌ها', inbounds:'اینباندها', subscriptions:'اشتراک‌ها', server:'سرور', backup:'پشتیبان‌گیری', settings:'تنظیمات', audit:'رویدادها و ممیزی', logout:'خروج',
+  app:'ویرئون', panel:'پنل مدیریت', groupMain:'اصلی', groupNetwork:'شبکه', groupSystem:'سامانه', dashboard:'داشبورد', users:'کاربران', protocols:'پروتکل‌ها', inbounds:'اینباندها', subscriptions:'اشتراک‌ها', server:'سرور', backup:'پشتیبان‌گیری', settings:'تنظیمات', audit:'رویدادها و ممیزی', logout:'خروج',
   login:'ورود', setup:'راه‌اندازی مدیر', setupHint:'برای شروع، حساب مدیر ساخته می‌شود.', username:'نام کاربری', password:'رمز عبور', confirmPassword:'تکرار رمز عبور', signIn:'ورود به پنل', createAdmin:'ساخت مدیر و ورود',
   totalUsers:'کل کاربران', active:'فعال', disabled:'غیرفعال', expired:'منقضی', trafficUsed:'ترافیک مصرفی', trafficRemaining:'ترافیک باقی‌مانده', traffic:'ترافیک', cpu:'پردازنده', ram:'حافظه', disk:'دیسک', services:'سرویس‌ها', recentEvents:'رویدادهای اخیر', alerts:'هشدارها', dailyTraffic:'ترافیک روزانه',
   search:'جست‌وجو…', all:'همه', createUser:'کاربر جدید', edit:'ویرایش', del:'حذف', enable:'فعال‌سازی', disable:'غیرفعال‌سازی', extend:'تمدید', addVolume:'افزودن حجم', resetUsage:'صفر کردن مصرف', bulk:'عملیات گروهی', apply:'اعمال', cancel:'لغو', save:'ذخیره', close:'بستن',
@@ -17,7 +17,7 @@ const fa = {
 } as const;
 export type Key = keyof typeof fa;
 const en: Record<Key,string> = {
-  app:'Vireon', panel:'Management Panel', dashboard:'Dashboard', users:'Users', protocols:'Protocols', inbounds:'Inbounds', subscriptions:'Subscriptions', server:'Server', backup:'Backup', settings:'Settings', audit:'Audit & Events', logout:'Logout',
+  app:'Vireon', panel:'Management Panel', groupMain:'Main', groupNetwork:'Network', groupSystem:'System', dashboard:'Dashboard', users:'Users', protocols:'Protocols', inbounds:'Inbounds', subscriptions:'Subscriptions', server:'Server', backup:'Backup', settings:'Settings', audit:'Audit & Events', logout:'Logout',
   login:'Login', setup:'Admin setup', setupHint:'Create the first admin account to get started.', username:'Username', password:'Password', confirmPassword:'Confirm password', signIn:'Sign in', createAdmin:'Create admin & sign in',
   totalUsers:'Total users', active:'Active', disabled:'Disabled', expired:'Expired', trafficUsed:'Traffic used', trafficRemaining:'Traffic remaining', traffic:'Traffic', cpu:'CPU', ram:'RAM', disk:'Disk', services:'Services', recentEvents:'Recent events', alerts:'Alerts', dailyTraffic:'Daily traffic',
   search:'Search…', all:'All', createUser:'New user', edit:'Edit', del:'Delete', enable:'Enable', disable:'Disable', extend:'Extend', addVolume:'Add volume', resetUsage:'Reset usage', bulk:'Bulk action', apply:'Apply', cancel:'Cancel', save:'Save', close:'Close',

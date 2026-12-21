@@ -85,7 +85,7 @@ export default function Connections({ role = 'owner' }: { role?: string }) {
         </div>
       </div>
       <p className="text-xs text-muted mb-3">{t('disconnectHint')}</p>
-      {notice && <p className="text-sm text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-xl px-3 py-2 mb-3">{notice}</p>}
+      {notice && <p className="text-sm text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-md px-3 py-2 mb-3">{notice}</p>}
       {loading ? <Spinner /> : error ? <ErrorBox error={error} onRetry={reload} />
         : <ConnectionTable rows={rows} onDisconnect={disconnect} />}
     </Card>
@@ -93,7 +93,7 @@ export default function Connections({ role = 'owner' }: { role?: string }) {
       <h3 className="font-bold mb-2">{t('telemetryToken')}</h3>
       <p className="text-sm text-muted mb-3">{t('telemetryHint')}</p>
       {token
-        ? <div className="bg-ink border border-line rounded-xl p-3">
+        ? <div className="bg-ink border border-line rounded-md p-3">
             <p className="text-xs break-all" dir="ltr">{token}</p>
             <div className="mt-3"><CopyBtn text={token} small /></div>
           </div>

@@ -144,7 +144,7 @@ export default function Settings() {
         {t('currentVersion')}: <span dir="ltr">{versionInfo.version ?? '—'}</span>
         {versionInfo.update_configured
           ? <> · {t('latestVersion')}: <span dir="ltr">{versionInfo.latest_version ?? '—'}</span>
-              {versionInfo.update_available ? <> · <b className="text-neon">{t('updateAvailable')}</b></> : null}
+              {versionInfo.update_available ? <> · <b className="text-primaryText">{t('updateAvailable')}</b></> : null}
               {versionInfo.error ? <> · <span dir="ltr">{versionInfo.error}</span></> : null}</>
           : <> · {t('noUpdateUrl')}</>}
       </p>}
@@ -164,7 +164,7 @@ export default function Settings() {
         placeholder="/etc/letsencrypt/live/example.com/fullchain.pem" autoComplete="off" />
       <label className={`${label} mt-4`}>{t('telegramChat')}</label>
       <input className={input} value={tgChat} onChange={e => setTgChat(e.target.value)} dir="ltr" />
-      {secretEncrypted && <p className="text-xs text-neon mt-2">🔒 {t('secretEncrypted')}</p>}
+      {secretEncrypted && <p className="text-xs text-success mt-2">🔒 {t('secretEncrypted')}</p>}
       <h4 className="font-bold mt-6 mb-3">{t('notifications')}</h4>
       <div className="grid sm:grid-cols-2 gap-2">
         {NOTIFY_FIELDS.map(([key, labelKey]) =>
@@ -210,11 +210,11 @@ export default function Settings() {
       <h3 className="font-bold mb-4">{t('sessions')}</h3>
       <div className="space-y-2">
         {(sessionsData ?? []).map((sess: any) =>
-          <div key={sess.id} className="flex flex-wrap items-center gap-2 border border-line rounded-xl px-3 py-2 text-sm">
+          <div key={sess.id} className="flex flex-wrap items-center gap-2 border border-line rounded-md px-3 py-2 text-sm">
             <span className="font-medium" dir="ltr">{sess.username}</span>
             <span className="text-muted text-xs" dir="ltr">{sess.ip || '—'}</span>
             <span className="text-muted text-xs">{fmtDate(sess.created_at, lang === 'fa' ? 'fa-IR' : 'en-US')}</span>
-            {sess.current && <span className="text-neon text-xs">● {t('currentSession')}</span>}
+            {sess.current && <span className="text-success text-xs">● {t('currentSession')}</span>}
             <button className={`${btnGhost} !px-2.5 !py-1 text-xs ms-auto`} disabled={busy}
               onClick={() => revokeSession(sess.id)}>{t('revokeSession')}</button>
           </div>)}

@@ -93,13 +93,13 @@ function UserForm({ initial, onClose, onSaved }: { initial?: any; onClose: () =>
       </div>
       <div><label className={label}>{t('protocol')}</label>
         <div className="flex flex-wrap gap-2">{PROTOCOLS.map(p =>
-          <label key={p.id} className={`flex items-center gap-1.5 border rounded-xl px-2.5 py-1.5 text-xs cursor-pointer transition ${protos.includes(p.id) ? 'border-neon/60 text-neon bg-neon/10' : 'border-line text-muted'}`}>
+          <label key={p.id} className={`flex items-center gap-1.5 border rounded-md px-2.5 py-1.5 text-xs cursor-pointer transition ${protos.includes(p.id) ? 'border-primary/60 text-primaryText bg-primary/10' : 'border-line text-muted'}`}>
             <input type="checkbox" className="!w-3.5 !h-3.5" checked={protos.includes(p.id)}
               onChange={e => setProtos(e.target.checked ? [...protos, p.id] : protos.filter(x => x !== p.id))} />
             <span dir="ltr">{p.name}</span></label>)}</div></div>
       {inbounds.length > 0 && <div><label className={label}>{t('userInbounds')}</label>
         <div className="flex flex-wrap gap-2">{inbounds.map((ib: any) =>
-          <label key={ib.id} className={`flex items-center gap-1.5 border rounded-xl px-2.5 py-1.5 text-xs cursor-pointer transition ${ibChecked(ib.id) ? 'border-neon/60 text-neon bg-neon/10' : 'border-line text-muted'}`}>
+          <label key={ib.id} className={`flex items-center gap-1.5 border rounded-md px-2.5 py-1.5 text-xs cursor-pointer transition ${ibChecked(ib.id) ? 'border-primary/60 text-primaryText bg-primary/10' : 'border-line text-muted'}`}>
             <input type="checkbox" className="!w-3.5 !h-3.5" checked={ibChecked(ib.id)}
               onChange={e => toggleIb(ib.id, e.target.checked)} />
             <span dir="ltr">{ib.tag} · {ib.protocol} · {ib.port}</span></label>)}</div>
@@ -119,7 +119,7 @@ function UserForm({ initial, onClose, onSaved }: { initial?: any; onClose: () =>
       </div>
       <p className="text-[11px] text-muted -mt-2">{t('speedHint')}</p>
       {initial && (initial.speed_limit_up_kbps || initial.speed_limit_down_kbps) ? (
-        <p className={`text-xs ${initial.speed_enforcement === 'active' ? 'text-neon' : 'text-amber-300'}`}>
+        <p className={`text-xs ${initial.speed_enforcement === 'active' ? 'text-success' : 'text-amber-300'}`}>
           {initial.speed_enforcement === 'active' ? t('speedEnforced')
             : initial.speed_enforcement === 'not_enforced' ? t('speedNotEnforced') : t('speedUnknown')}</p>) : null}
       <div><label className={label}>{t('expiryMessage')}</label>
@@ -238,7 +238,7 @@ export default function Users({ openUser, role = 'owner' }: { openUser: (id: str
               return <tr key={u.id} className="border-b border-line/60 hover:bg-panel2/60 transition">
                 {!readOnly && <td className="p-3"><input type="checkbox" checked={selected.has(u.id)} onChange={() => toggle(u.id)} /></td>}
                 <td className="p-3">
-                  <button className="font-bold text-slate-100 hover:text-neon" dir="ltr" onClick={() => openUser(u.id)}>{u.name ?? u.username ?? u.id}</button>
+                  <button className="font-bold text-slate-100 hover:text-primaryText" dir="ltr" onClick={() => openUser(u.id)}>{u.name ?? u.username ?? u.id}</button>
                   {Array.isArray(u.protocols) && <div className="text-[11px] text-muted" dir="ltr">
                     {u.protocols.map((p: any) => protoName(String(typeof p === 'string' ? p : p.id ?? p.protocol))).join(' · ')}</div>}
                 </td>
@@ -259,7 +259,7 @@ export default function Users({ openUser, role = 'owner' }: { openUser: (id: str
                   {!readOnly && <>
                   <button className={`${btnGhost} !px-2 !py-1 text-xs`} onClick={() => setForm({ user: u })}>{t('edit')}</button>
                   {st === 'disabled'
-                    ? <button className={`${btnGhost} !px-2 !py-1 text-xs !text-neon`} onClick={() => run(() => api.post(`/users/${u.id}/enable`))}>{t('enable')}</button>
+                    ? <button className={`${btnGhost} !px-2 !py-1 text-xs !text-primaryText`} onClick={() => run(() => api.post(`/users/${u.id}/enable`))}>{t('enable')}</button>
                     : <button className={`${btnGhost} !px-2 !py-1 text-xs`} onClick={() => run(() => api.post(`/users/${u.id}/disable`))}>{t('disable')}</button>}
                   <button className={`${btnGhost} !px-2 !py-1 text-xs`} onClick={() => setAmount({ title: t('extend'), unit: t('days'), fn: async n => run(() => api.post(`/users/${u.id}/extend`, { days: n })) })}>{t('extend')}</button>
                   <button className={`${btnGhost} !px-2 !py-1 text-xs`} onClick={() => setAmount({ title: t('addVolume'), unit: 'GB', fn: async n => run(() => api.post(`/users/${u.id}/add-volume`, { volume_bytes: Math.round(n * GB) })) })}>{t('addVolume')}</button>

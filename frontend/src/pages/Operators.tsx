@@ -138,7 +138,7 @@ export default function Operators() {
                   <button className={`${btnGhost} !px-2 !py-1 text-xs`} onClick={() => setForm({ operator: o })}>{t('edit')}</button>
                   {o.enabled
                     ? <button className={`${btnGhost} !px-2 !py-1 text-xs`} onClick={() => run(() => api.post(`/operators/${o.id}/disable`))}>{t('disable')}</button>
-                    : <button className={`${btnGhost} !px-2 !py-1 text-xs !text-neon`} onClick={() => run(() => api.post(`/operators/${o.id}/enable`))}>{t('enable')}</button>}
+                    : <button className={`${btnGhost} !px-2 !py-1 text-xs !text-primaryText`} onClick={() => run(() => api.post(`/operators/${o.id}/enable`))}>{t('enable')}</button>}
                   <button className={`${btnGhost} !px-2 !py-1 text-xs`} onClick={() => setReset(o)}>{t('resetPassword')}</button>
                   <button className={`${btnDanger} !px-2 !py-1 text-xs`}
                     onClick={() => setConfirm({ msg: `${t('del')}: ${o.username}`, fn: async () => run(() => api.del(`/operators/${o.id}`)) })}>{t('del')}</button>

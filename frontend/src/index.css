@@ -1,16 +1,18 @@
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
+/* Approved design: PasarGuard/Marzban-like flat neutral gray, blue primary #3182ce,
+   green only for online/success, no gradients or glows. */
 html { color-scheme: dark; }
-body { background:#050807; color:#e6efe9; font-family:'Vazirmatn Variable',Vazirmatn,Tahoma,system-ui,-apple-system,'Segoe UI',sans-serif; font-feature-settings:'ss01'; -webkit-font-smoothing:antialiased; }
-h1,h2,h3 { letter-spacing:-.01em; }
-::selection { background:rgba(0,230,118,.35); }
-* { scrollbar-width:thin; scrollbar-color:#24352b transparent; }
-input[type='checkbox'] { accent-color:#00e676; width:1rem; height:1rem; }
-select option { background:#0c110e; }
-table { border-collapse:separate; border-spacing:0; }
-thead th { font-size:11px; font-weight:700; color:#8fa398; text-transform:none; padding:.65rem .75rem; border-bottom:1px solid #1e2b23; white-space:nowrap; }
-tbody td { padding:.7rem .75rem; border-bottom:1px solid rgba(30,43,35,.55); vertical-align:middle; }
+body { background:#161a22; color:#edf2f7; font-family:'Vazirmatn Variable',Vazirmatn,Tahoma,system-ui,-apple-system,'Segoe UI',sans-serif; font-size:14.5px; line-height:1.65; -webkit-font-smoothing:antialiased; }
+::selection { background:rgba(49,130,206,.35); }
+* { scrollbar-width:thin; scrollbar-color:#2d3647 transparent; }
+input[type='checkbox'] { accent-color:#3182ce; width:1rem; height:1rem; }
+select option { background:#1f2531; }
+table { border-collapse:collapse; width:100%; }
+thead th { font-size:11.5px; font-weight:700; color:#a0aec0; padding:11px 14px; border-bottom:1px solid #2d3647; background:#242c3b; white-space:nowrap; text-align:start; }
+tbody td { padding:11px 14px; border-bottom:1px solid #262f3f; vertical-align:middle; }
 tbody tr { transition:background .15s ease; }
-tbody tr:hover { background:rgba(0,230,118,.04); }
-:focus-visible { outline:2px solid rgba(0,230,118,.55); outline-offset:2px; }
+tbody tr:hover { background:#262f3f; }
+:focus-visible { outline:2px solid #3182ce; outline-offset:1px; }
+@media (prefers-reduced-motion:reduce){ *{transition:none!important; animation:none!important} }

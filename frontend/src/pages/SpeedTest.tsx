@@ -17,7 +17,7 @@ const NOTE_KEYS: Record<string, Key> = {
 function StatusBadge({ status }: { status: string }) {
   const { t } = useI18n();
   const map: Record<string, [Key, string]> = {
-    ok: ['speedtestOk', 'bg-neon/15 text-neon border-neon/40'],
+    ok: ['speedtestOk', 'bg-success/15 text-success border-success/40'],
     error: ['speedtestError', 'bg-red-500/15 text-red-300 border-red-500/40'],
     unsupported: ['speedtestUnsupported', 'bg-amber-500/15 text-amber-300 border-amber-500/40'],
     running: ['speedtestRunning', 'bg-sky-500/15 text-sky-300 border-sky-500/40'],
@@ -41,14 +41,14 @@ function ResultCard({ item, title }: { item: any; title?: string }) {
       <StatusBadge status={item.status} />
     </div>
     <div className="grid grid-cols-2 gap-3 mt-4">
-      <div className="bg-ink border border-line rounded-xl px-3 py-2.5">
+      <div className="bg-ink border border-line rounded-md px-3 py-2.5">
         <p className="text-[11px] text-muted">{t('speedtestPing')}</p>
-        <p className="text-lg font-black tabular-nums" dir="ltr">
+        <p className="text-lg font-extrabold tabular-nums" dir="ltr">
           {item.latency_ms != null ? `${Number(item.latency_ms).toLocaleString(locale)} ms` : '—'}</p>
       </div>
-      <div className="bg-ink border border-line rounded-xl px-3 py-2.5">
+      <div className="bg-ink border border-line rounded-md px-3 py-2.5">
         <p className="text-[11px] text-muted">{t('speedtestDownload')}</p>
-        <p className="text-lg font-black tabular-nums text-neon" dir="ltr">
+        <p className="text-lg font-extrabold tabular-nums text-primaryText" dir="ltr">
           {item.download_mbps != null ? `${Number(item.download_mbps).toLocaleString(locale)} Mbps` : '—'}</p>
       </div>
     </div>
@@ -94,7 +94,7 @@ export default function SpeedTest() {
     <Card>
       <div className="flex flex-wrap items-center gap-3">
         <div className="flex-1 min-w-[220px]">
-          <h2 className="font-black text-lg">{t('speedtest')}</h2>
+          <h2 className="font-extrabold text-lg">{t('speedtest')}</h2>
           <p className="text-sm text-muted mt-1">{t('speedtestHint')}</p>
           {job?.tested_with && <p className="text-xs text-muted mt-2">
             {t('speedtestTestedWith')}: <span dir="auto" className="text-slate-200">{job.tested_with}</span>
@@ -107,7 +107,7 @@ export default function SpeedTest() {
         </button>
       </div>
       {job?.running && <div className="mt-4 h-2 rounded-full bg-ink border border-line overflow-hidden">
-        <div className="h-full bg-neon transition-all duration-500"
+        <div className="h-full bg-primary transition-all duration-500"
           style={{ width: `${items.length ? (done / items.length) * 100 : 5}%` }} />
       </div>}
     </Card>
