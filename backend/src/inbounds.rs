@@ -8,7 +8,7 @@ use axum::{extract::{Path, Query, State}, Extension, Json};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::{Row, SqlitePool};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 pub const INBOUND_PROTOCOLS: [&str; 4] = ["vless", "vmess", "trojan", "shadowsocks"];
 pub const TRANSPORTS: [&str; 5] = ["tcp", "ws", "grpc", "httpupgrade", "xhttp"];
@@ -79,10 +79,19 @@ pub async fn list_inbounds(pool: &SqlitePool) -> Vec<Inbound> {
 /// Ensure an additional SS-over-WebSocket+TLS inbound exists so every
 /// subscription carries BOTH "Shadowsocks" (direct) and
 /// "Shadowsocks WS" (domain:443, path /vireon-ss, v2ray-plugin).
-/// The WS side is terminated by the host ss_ws_bridge (nginx
-/// /vireon-ss -> 127.0.0.1:11005 -> direct SS inbound); sing-box has
-/// no v2ray-plugin server, so bridge inbounds are excluded from the
-/// generated core config and reported under "bridges" instead.
+/// The WS side MUST be terminated by the real v2ray-plugin in
+/// server mode (scripts/ss_ws_server.sh; nginx /vireon-ss ->
+/// 127.0.0.1:11005 -> direct SS inbound). sing-box has no
+/// v2ray-plugin server and its shadowsocks inbound rejects a
+/// `transport` field outright (verified sing-box 1.14.10:
+/// "unknown field transport"), so there is no sing-box SS+WS
+/// inbound to generate. A plain WebSocket frame pump is NOT a
+/// substitute: v2ray-plugin clients speak v2ray mux framing
+/// inside the WS stream, and pumping those frames raw into the
+/// SS inbound corrupts the AEAD stream (chacha20poly1305 auth
+/// failure, config pings but carries no traffic). Bridge
+/// inbounds are excluded from the generated core config and
+/// reported under "bridges" with kind/upstream for host tooling.
 pub fn ss_ws_fallback(existing: &[Inbound], domain: &str) -> Option<Inbound> {
     if domain.is_empty() || domain.parse::<std::net::IpAddr>().is_ok() { return None; }
     let has_direct = existing.iter().any(|i| i.enabled
@@ -95,7 +104,8 @@ pub fn ss_ws_fallback(existing: &[Inbound], domain: &str) -> Option<Inbound> {
         security: "tls".into(), port: 11005, path: "/vireon-ss".into(),
         host: domain.into(), sni: domain.into(), enabled: true,
         extra: json!({"public_port": 443, "public_host": domain,
-            "tls_mode": "proxy", "bridge": true}) })
+            "tls_mode": "proxy", "bridge": true,
+            "bridge_kind": "v2ray-plugin"}) })
 }
 
 async fn ensure_ss_ws_fallback(pool: &SqlitePool) {
@@ -220,11 +230,163 @@ pub struct InboundBody {
     pub enabled: Option<bool>, pub extra: Option<Value>,
 }
 
+
+/// Per-user inbound selection: None = all enabled inbounds (default /
+/// legacy), Some(ids) = exactly those inbounds for this user.
+pub async fn user_inbound_ids(pool: &SqlitePool, user_id: i64) -> Option<Vec<i64>> {
+    let rows: Vec<i64> = sqlx::query_scalar(
+        "SELECT inbound_id FROM user_inbounds WHERE user_id=? ORDER BY inbound_id")
+        .bind(user_id).fetch_all(pool).await.unwrap_or_default();
+    if rows.is_empty() { None } else { Some(rows) }
+}
+
+pub async fn validate_inbound_ids(pool: &SqlitePool, ids: &[i64]) -> ApiResult<Vec<i64>> {
+    let existing: BTreeSet<i64> = list_inbounds(pool).await.iter().map(|i| i.id).collect();
+    let mut out: Vec<i64> = vec![];
+    for id in ids {
+        if !existing.contains(id) {
+            return Err(ApiError::bad(format!("inbound {id} does not exist")));
+        }
+        if !out.contains(id) { out.push(*id); }
+    }
+    Ok(out)
+}
+
+/// Replace a user's inbound selection. None or empty = all inbounds.
+pub async fn set_user_inbounds(pool: &SqlitePool, user_id: i64,
+                               ids: Option<&[i64]>) -> ApiResult<()> {
+    sqlx::query("DELETE FROM user_inbounds WHERE user_id=?")
+        .bind(user_id).execute(pool).await?;
+    if let Some(ids) = ids {
+        for id in validate_inbound_ids(pool, ids).await? {
+            sqlx::query("INSERT OR IGNORE INTO user_inbounds(user_id,inbound_id) VALUES(?,?)")
+                .bind(user_id).bind(id).execute(pool).await?;
+        }
+    }
+    Ok(())
+}
+
 pub async fn list(State(state): State<crate::AppState>) -> ApiResult<Json<Value>> {
     let pool = state.pool().await;
     let items: Vec<Value> = list_inbounds(&pool).await.iter().map(|i| i.to_json()).collect();
     Ok(Json(json!({"items": items,
         "protocols": INBOUND_PROTOCOLS, "transports": TRANSPORTS, "securities": SECURITIES})))
+}
+
+
+/// Two enabled inbounds cannot listen on the same TCP port (the core
+/// would fail to bind the second). Disabled inbounds may share.
+pub fn port_conflict(existing: &[Inbound], port: i64, enabled: bool,
+                     exclude_id: Option<i64>) -> Option<String> {
+    if !enabled { return None; }
+    existing.iter()
+        .find(|i| i.enabled && i.port == port && Some(i.id) != exclude_id)
+        .map(|i| i.tag.clone())
+}
+
+async fn check_port_conflict(pool: &SqlitePool, port: i64, enabled: bool,
+                             exclude_id: Option<i64>) -> ApiResult<()> {
+    if let Some(tag) = port_conflict(&list_inbounds(pool).await, port, enabled, exclude_id) {
+        return Err(ApiError::bad(format!(
+            "port {port} is already used by enabled inbound {tag}")));
+    }
+    Ok(())
+}
+
+/// Parse /proc/net/{tcp,tcp6,udp,udp6} content -> listening/bound ports.
+/// TCP state 0A = LISTEN; UDP rows are bound sockets.
+pub fn parse_proc_net_ports(content: &str, tcp: bool) -> BTreeSet<i64> {
+    let mut out = BTreeSet::new();
+    for line in content.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 4 { continue; }
+        if tcp && cols[3] != "0A" { continue; }
+        if let Some((_, hex)) = cols[1].rsplit_once(':') {
+            if let Ok(port) = i64::from_str_radix(hex, 16) {
+                if port > 0 { out.insert(port); }
+            }
+        }
+    }
+    out
+}
+
+pub fn listening_ports() -> BTreeSet<i64> {
+    let mut out = BTreeSet::new();
+    for (path, tcp) in [("/proc/net/tcp", true), ("/proc/net/tcp6", true),
+                        ("/proc/net/udp", false), ("/proc/net/udp6", false)] {
+        if let Ok(c) = std::fs::read_to_string(path) {
+            out.extend(parse_proc_net_ports(&c, tcp));
+        }
+    }
+    out
+}
+
+/// Ports the host forwards/allocates to this server (e.g. Altare
+/// allocations), from VIREON_ALLOCATED_PORTS env and/or the
+/// `allocated_ports` setting, comma/space separated. This is the
+/// only honest source for "open from outside" on such hosts; the
+/// panel cannot discover provider allocations by itself.
+pub fn parse_allocated_ports(raw: &str) -> BTreeSet<i64> {
+    raw.split(|c: char| c == ',' || c.is_whitespace())
+        .filter_map(|t| t.trim().trim_end_matches("/tcp").trim_end_matches("/udp")
+            .parse::<i64>().ok())
+        .filter(|p| (1..=65535).contains(p)).collect()
+}
+
+/// Common proxy ports checked for real local bind availability.
+pub const CANDIDATE_PORTS: [i64; 10] =
+    [443, 8443, 8080, 2053, 2083, 2087, 2096, 8880, 1080, 3128];
+
+pub fn port_free_to_bind(port: i64) -> bool {
+    std::net::TcpListener::bind(("0.0.0.0", port as u16)).is_ok()
+}
+
+/// Classify ports honestly by source. Selectable = allocated and not
+/// used by an enabled inbound, plus candidate ports verified free to
+/// bind locally right now. Listening/used ports are reported as busy.
+pub fn classify_ports(allocated: &BTreeSet<i64>, listening: &BTreeSet<i64>,
+                      existing: &[Inbound],
+                      free_check: impl Fn(i64) -> bool) -> Value {
+    let used: BTreeSet<i64> = existing.iter().filter(|i| i.enabled)
+        .map(|i| i.port).collect();
+    let mut available = vec![];
+    for p in allocated {
+        if !used.contains(p) {
+            available.push(json!({"port": p, "source": "allocated",
+                "listening": listening.contains(p)}));
+        }
+    }
+    for p in CANDIDATE_PORTS {
+        if allocated.contains(&p) || used.contains(&p)
+            || listening.contains(&p) { continue; }
+        if free_check(p) {
+            available.push(json!({"port": p, "source": "free",
+                "listening": false}));
+        }
+    }
+    available.sort_by_key(|v| v["port"].as_i64().unwrap_or(0));
+    json!({
+        "available": available,
+        "allocated": allocated.iter().collect::<Vec<_>>(),
+        "listening": listening.iter().collect::<Vec<_>>(),
+        "used_by_inbounds": existing.iter().filter(|i| i.enabled)
+            .map(|i| json!({"port": i.port, "tag": i.tag}))
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// GET /api/inbounds/ports — open/available ports for the add-inbound
+/// form, each labelled with its real source, plus busy ports.
+pub async fn ports(State(state): State<crate::AppState>) -> ApiResult<Json<Value>> {
+    let pool = state.pool().await;
+    let map = settings::get_all(&pool).await;
+    let mut allocated = parse_allocated_ports(
+        &std::env::var("VIREON_ALLOCATED_PORTS").unwrap_or_default());
+    allocated.extend(parse_allocated_ports(
+        map.get("allocated_ports").map(|s| s.as_str()).unwrap_or("")));
+    let existing = list_inbounds(&pool).await;
+    Ok(Json(classify_ports(&allocated, &listening_ports(), &existing,
+                           port_free_to_bind)))
 }
 
 pub async fn create(State(state): State<crate::AppState>,
@@ -238,6 +400,7 @@ pub async fn create(State(state): State<crate::AppState>,
         return Err(ApiError::bad("invalid tag"));
     }
     let pool = state.pool().await;
+    check_port_conflict(&pool, port, enabled, None).await?;
     let now = crate::now();
     let extra = encrypt_extra_secrets(&extra)?;
     let id = sqlx::query(
@@ -265,6 +428,7 @@ pub async fn update(State(state): State<crate::AppState>,
     let cur = fetch(&pool, id).await?;
     let (protocol, transport, security, path, port, host, sni, name, enabled, extra) =
         validate(&body, Some(&cur))?;
+    check_port_conflict(&pool, port, enabled, Some(id)).await?;
     let tag = body.tag.clone().filter(|t| !t.trim().is_empty()).unwrap_or(cur.tag.clone());
     let extra = encrypt_extra_secrets(&extra)?;
     sqlx::query("UPDATE inbounds SET tag=?,name=?,protocol=?,transport=?,security=?,port=?,path=?,host=?,sni=?,enabled=?,extra_json=?,updated_at=? WHERE id=?")
@@ -313,14 +477,20 @@ pub fn inbound_link(ib: &Inbound, credential: &str, extra: &Value,
     protocols::client_link(&ib.protocol, credential, extra, &ctx)
 }
 
-async fn users_for(pool: &SqlitePool, protocol: &str)
+async fn users_for(pool: &SqlitePool, protocol: &str, inbound_id: i64)
     -> ApiResult<Vec<protocols::ServerUser>>
 {
+    // Per-user inbound selection: no user_inbounds rows = all
+    // inbounds; rows = only those inbounds carry this user.
     let rows = sqlx::query(
         "SELECT u.username AS username, up.credential AS credential, up.extra_json AS extra_json \
          FROM user_protocols up JOIN users u ON u.id=up.user_id \
-         WHERE up.protocol=? AND up.enabled=1 AND u.enabled=1 ORDER BY u.id")
-        .bind(protocol).fetch_all(pool).await?;
+         WHERE up.protocol=? AND up.enabled=1 AND u.enabled=1 \
+           AND (NOT EXISTS (SELECT 1 FROM user_inbounds ui WHERE ui.user_id=u.id) \
+                OR EXISTS (SELECT 1 FROM user_inbounds ui \
+                           WHERE ui.user_id=u.id AND ui.inbound_id=?)) \
+         ORDER BY u.id")
+        .bind(protocol).bind(inbound_id).fetch_all(pool).await?;
     // Decrypt only for core config generation; failure is a clear
     // error, never ciphertext credentials in the config.
     let mut users = Vec::new();
@@ -430,19 +600,30 @@ pub async fn core_config(State(state): State<crate::AppState>,
     let mut bridges = vec![];
     let mut stat_users: Vec<String> = vec![];
     let mut stat_inbounds: Vec<String> = vec![];
-    for ib in list_inbounds(&pool).await.iter().filter(|i| i.enabled) {
-        // SS-WS bridge inbound: terminated by host ss_ws_bridge
-        // (nginx path -> bridge port -> direct SS inbound), not by
-        // sing-box/xray. Excluding it avoids a bogus plain-SS socket
-        // on the bridge port; deploy tooling reads "bridges".
+    let all_inbounds = list_inbounds(&pool).await;
+    // Direct SS inbound the SS-WS bridge forwards to.
+    let direct_ss_port = all_inbounds.iter()
+        .find(|i| i.enabled && i.protocol == "shadowsocks" && i.transport == "tcp")
+        .map(|i| i.port);
+    for ib in all_inbounds.iter().filter(|i| i.enabled) {
+        // SS-WS bridge inbound: terminated by the real v2ray-plugin
+        // in server mode on the host (nginx path -> bridge port ->
+        // direct SS inbound), not by sing-box/xray. Excluding it
+        // avoids a bogus plain-SS socket on the bridge port; deploy
+        // tooling reads "bridges" and must run v2ray-plugin there —
+        // a plain WS frame pump breaks mux framing / SS AEAD auth.
         if ib.extra.get("bridge").and_then(|v| v.as_bool()) == Some(true) {
             bridges.push(json!({"tag": ib.tag, "protocol": ib.protocol,
                 "transport": ib.transport, "path": ib.path,
+                "kind": "v2ray-plugin",
                 "listen": format!("127.0.0.1:{}", ib.port),
+                "upstream": direct_ss_port.map(|p| format!("127.0.0.1:{p}")),
+                "server_plugin_opts": format!(
+                    "server;mode=websocket;host={};path={}", ib.host, ib.path),
                 "public_host": ib.host, "public_port": 443}));
             continue;
         }
-        let users = users_for(&pool, &ib.protocol).await?;
+        let users = users_for(&pool, &ib.protocol, ib.id).await?;
         for u in &users {
             if !stat_users.contains(&u.username) { stat_users.push(u.username.clone()); }
         }
@@ -582,6 +763,9 @@ mod tests {
         let fb = ss_ws_fallback(&[direct.clone()], "panel.example.com").unwrap();
         assert_eq!(fb.tag, "shadowsocks-ws");
         assert_eq!(fb.path, "/vireon-ss");
+        // Host must terminate WS with real v2ray-plugin (mux
+        // framing), never a plain WS pump into the SS inbound.
+        assert_eq!(fb.extra["bridge_kind"], "v2ray-plugin");
         let geo = geo::GeoInfo::default();
         let link = inbound_link(&fb, "pw", &json!({}), "x", &geo).unwrap();
         assert!(link.contains("@panel.example.com:443/?plugin="), "{link}");
@@ -611,5 +795,33 @@ mod tests {
         assert!(validate(&bad, None).is_err());
         let bad = InboundBody { security: Some("reality".into()), ..Default::default() };
         assert!(validate(&bad, None).is_err());
+    }
+    #[test]
+    fn port_detection_and_conflicts() {
+        let tcp = "  sl  local_address rem_address   st\n\
+                   0: 00000000:01BB 00000000:0000 0A\n\
+                   1: 0100007F:2AF8 00000000:0000 01\n";
+        assert_eq!(parse_proc_net_ports(tcp, true),
+                   BTreeSet::from([443]));
+        let udp = "  sl  local_address rem_address   st\n\
+                   0: 00000000:629B 00000000:0000 07\n";
+        assert_eq!(parse_proc_net_ports(udp, false),
+                   BTreeSet::from([25243]));
+        assert_eq!(parse_allocated_ports("25167, 25235/tcp 25404 99999 x"),
+                   BTreeSet::from([25167, 25235, 25404]));
+        let mut used_ib = ib("shadowsocks", "tcp", "none");
+        used_ib.id = 7; used_ib.tag = "ss".into(); used_ib.port = 25404;
+        assert_eq!(port_conflict(&[used_ib.clone()], 25404, true, None),
+                   Some("ss".into()));
+        assert!(port_conflict(&[used_ib.clone()], 25404, true, Some(7)).is_none());
+        assert!(port_conflict(&[used_ib.clone()], 25404, false, None).is_none());
+        let v = classify_ports(&BTreeSet::from([25167, 25404]),
+            &BTreeSet::from([443, 25404]), &[used_ib], |p| p == 8443);
+        let avail: Vec<i64> = v["available"].as_array().unwrap().iter()
+            .map(|a| a["port"].as_i64().unwrap()).collect();
+        assert_eq!(avail, vec![8443, 25167]);
+        assert_eq!(v["available"][1]["source"], "allocated");
+        assert_eq!(v["available"][0]["source"], "free");
+        assert_eq!(v["used_by_inbounds"][0]["tag"], "ss");
     }
 }

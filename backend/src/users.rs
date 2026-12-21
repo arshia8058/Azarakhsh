@@ -1,4 +1,4 @@
-use crate::{audit, auth::AdminCtx, now, operators, protocols, secrets, subscriptions, telegram, telemetry, ApiError, ApiResult, AppState};
+use crate::{audit, auth::AdminCtx, inbounds, now, operators, protocols, secrets, subscriptions, telegram, telemetry, ApiError, ApiResult, AppState};
 use axum::{extract::{Path, Query, State}, http::header, response::{IntoResponse, Response}, Extension, Json};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -288,6 +288,10 @@ pub async fn list(State(state): State<AppState>, Extension(ctx): Extension<Admin
             item["protocols"] = json!(protos);
         }
     }
+    for item in &mut items {
+        let uid = item["id"].as_i64().unwrap_or(0);
+        item["inbound_ids"] = json!(inbounds::user_inbound_ids(&pool, uid).await);
+    }
     telemetry::annotate_users(&pool, &mut items).await;
     if ctx.is_viewer() {
         // Viewers see online status, never IPs.
@@ -323,6 +327,8 @@ pub struct CreateUser {
     /// Owner/admin may create a user owned by another account
     /// (e.g. an operator); operators always own their users.
     pub owner_admin_id: Option<i64>,
+    /// Inbounds this user gets; absent/null/empty = all enabled.
+    pub inbound_ids: Option<Vec<i64>>,
 }
 
 pub fn validate_lifecycle(device_limit: Option<i64>, expiry_message: Option<&str>) -> ApiResult<()> {
@@ -416,6 +422,9 @@ pub async fn create(
         _ => ctx.admin_id,
     };
     operators::enforce_create_quota(&pool, owner_admin_id, volume).await?;
+    if let Some(ids) = &body.inbound_ids {
+        inbounds::validate_inbound_ids(&pool, ids).await?;
+    }
     let id = sqlx::query(
         "INSERT INTO users(username,note,enabled,expires_at,volume_limit_bytes,created_at,updated_at,\
                            owner_admin_id,start_at,device_limit,expiry_message,\
@@ -439,6 +448,7 @@ pub async fn create(
             .bind(enabled as i64)
             .execute(&pool).await?;
     }
+    inbounds::set_user_inbounds(&pool, id, body.inbound_ids.as_deref()).await?;
     // Issue initial subscription token (shown once, stored hashed)
     let token = subscriptions::issue_token(&pool, id).await?;
     audit::log(&pool, Some(ctx.admin_id), "user.create", &username, "").await;
@@ -447,6 +457,7 @@ pub async fn create(
     telegram::notify_event(&state, "user_created", format!("👤 کاربر جدید ساخته شد: {username}")).await;
     let mut user = fetch_user(&pool, id).await?;
     user["protocols"] = json!(enabled_protocols(&pool, id).await);
+    user["inbound_ids"] = json!(inbounds::user_inbound_ids(&pool, id).await);
     user["subscription_token"] = json!(token);
     user["subscription_url"] = json!(format!("/sub/{token}"));
     Ok(Json(user))
@@ -498,6 +509,7 @@ pub async fn detail(State(state): State<AppState>, Extension(ctx): Extension<Adm
         user = one.into_iter().next().unwrap();
         if ctx.is_viewer() { user["last_ip"] = json!(null); }
     }
+    user["inbound_ids"] = json!(inbounds::user_inbound_ids(&pool, id).await);
     let events = user_events(&pool, id, 50).await;
     user["events"] = json!(events);
     user["activity"] = user["events"].clone();
@@ -531,6 +543,8 @@ pub struct UpdateUser {
     pub speed_limit_down_kbps: Option<i64>,
     pub speed_limit_up_mbps: Option<f64>,
     pub speed_limit_down_mbps: Option<f64>,
+    /// Present = replace inbound selection (empty = all enabled).
+    pub inbound_ids: Option<Vec<i64>>,
 }
 
 pub async fn update(
@@ -544,6 +558,9 @@ pub async fn update(
         validate_username(name.trim())?;
     }
     if let Some(list) = &body.protocols { validate_protocol_list(list)?; }
+    if let Some(ids) = &body.inbound_ids {
+        inbounds::validate_inbound_ids(&pool, ids).await?;
+    }
     if let Some(d) = body.duration_days {
         if !(0..=36_500).contains(&d) { return Err(ApiError::bad("invalid duration_days")); }
     }
@@ -630,6 +647,9 @@ pub async fn update(
                 .bind(en as i64).bind(id).bind(proto).execute(&pool).await?;
         }
     }
+    if body.inbound_ids.is_some() {
+        inbounds::set_user_inbounds(&pool, id, body.inbound_ids.as_deref()).await?;
+    }
     sqlx::query("UPDATE users SET updated_at=? WHERE id=?").bind(now()).bind(id).execute(&pool).await?;
     audit::log(&pool, Some(ctx.admin_id), "user.update", &id.to_string(), "").await;
     let mut user = fetch_user(&pool, id).await?;
@@ -650,6 +670,7 @@ pub async fn update(
         }
     }
     user["protocols"] = json!(enabled_protocols(&pool, id).await);
+    user["inbound_ids"] = json!(inbounds::user_inbound_ids(&pool, id).await);
     Ok(Json(user))
 }
 

@@ -22,6 +22,8 @@ pub struct Proxy {
     pub host: String,
     pub path: String,
     pub plugin: String, // ss v2ray-plugin options, raw
+    pub reality_public_key: String,
+    pub reality_short_id: String,
 }
 
 fn pct_decode(s: &str) -> String {
@@ -68,6 +70,7 @@ pub fn parse_link(link: &str) -> Option<Proxy> {
             transport: if g("net").is_empty() { "tcp".into() } else { g("net") },
             security: if g("tls") == "tls" { "tls".into() } else { "none".into() },
             sni: g("sni"), host: g("host"), path: g("path"), plugin: String::new(),
+            reality_public_key: String::new(), reality_short_id: String::new(),
         });
     }
     if !matches!(scheme, "vless" | "trojan" | "ss") { return None; }
@@ -88,6 +91,8 @@ pub fn parse_link(link: &str) -> Option<Proxy> {
         host: param(&params, "host").to_string(),
         path: param(&params, "path").to_string(),
         plugin: param(&params, "plugin").to_string(),
+        reality_public_key: param(&params, "pbk").to_string(),
+        reality_short_id: param(&params, "sid").to_string(),
     };
     if p.transport.is_empty() { p.transport = "tcp".into(); }
     if p.security.is_empty() { p.security = "none".into(); }
@@ -181,14 +186,10 @@ pub fn clash_yaml(proxies: &[Proxy]) -> String {
     out
 }
 
-/// sing-box remote profile (client config with selector outbound).
-pub fn singbox_json(proxies: &[Proxy]) -> Value {
-    let mut outbounds: Vec<Value> = vec![json!({
-        "type": "selector", "tag": "Vireon",
-        "outbounds": proxies.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
-        "default": proxies.first().map(|p| p.name.clone()).unwrap_or_default(),
-    })];
-    for p in proxies {
+/// One sing-box client outbound for a proxy (shared by the sing-box
+/// subscription profile and the panel speed test, so the test runs
+/// exactly the config a client would import).
+pub fn singbox_outbound(p: &Proxy) -> Value {
         let mut o = json!({"tag": p.name, "server": p.server, "server_port": p.port});
         match p.kind.as_str() {
             "vless" => { o["type"] = json!("vless"); o["uuid"] = json!(p.credential); }
@@ -207,13 +208,18 @@ pub fn singbox_json(proxies: &[Proxy]) -> Value {
                         if p.security == "tls" { ";tls" } else { "" }));
                 }
             }
-            _ => continue,
+            _ => { o["type"] = json!(p.kind); }
         }
         if p.kind != "ss" {
             if p.security == "tls" || p.security == "reality" {
                 o["tls"] = json!({"enabled": true,
                     "server_name": if p.sni.is_empty() { &p.server } else { &p.sni },
                     "utls": {"enabled": true, "fingerprint": "chrome"}});
+                if p.security == "reality" && !p.reality_public_key.is_empty() {
+                    o["tls"]["reality"] = json!({"enabled": true,
+                        "public_key": p.reality_public_key,
+                        "short_id": p.reality_short_id});
+                }
             }
             match p.transport.as_str() {
                 "ws" => o["transport"] = json!({"type": "ws",
@@ -227,7 +233,19 @@ pub fn singbox_json(proxies: &[Proxy]) -> Value {
                 _ => {}
             }
         }
-        outbounds.push(o);
+        o
+}
+
+/// sing-box remote profile (client config with selector outbound).
+pub fn singbox_json(proxies: &[Proxy]) -> Value {
+    let mut outbounds: Vec<Value> = vec![json!({
+        "type": "selector", "tag": "Vireon",
+        "outbounds": proxies.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
+        "default": proxies.first().map(|p| p.name.clone()).unwrap_or_default(),
+    })];
+    for p in proxies {
+        if !matches!(p.kind.as_str(), "vless" | "vmess" | "trojan" | "ss") { continue; }
+        outbounds.push(singbox_outbound(p));
     }
     outbounds.push(json!({"type": "direct", "tag": "direct"}));
     json!({

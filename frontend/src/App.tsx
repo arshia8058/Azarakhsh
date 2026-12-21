@@ -16,8 +16,9 @@ import Settings from './pages/Settings';
 import Audit from './pages/Audit';
 import Operators from './pages/Operators';
 import Connections from './pages/Connections';
+import SpeedTest from './pages/SpeedTest';
 
-type Route = 'dashboard' | 'users' | 'user' | 'connections' | 'protocols' | 'inbounds' | 'subscriptions' | 'server' | 'backup' | 'settings' | 'audit' | 'operators';
+type Route = 'dashboard' | 'users' | 'user' | 'connections' | 'protocols' | 'inbounds' | 'subscriptions' | 'server' | 'speedtest' | 'backup' | 'settings' | 'audit' | 'operators';
 export type Role = 'owner' | 'admin' | 'operator' | 'viewer';
 const FULL: Role[] = ['owner', 'admin'];
 const NAV: { route: Route; key: Key; icon: string; roles: Role[] }[] = [
@@ -29,6 +30,7 @@ const NAV: { route: Route; key: Key; icon: string; roles: Role[] }[] = [
   { route: 'inbounds', key: 'inbounds', icon: '⇥', roles: FULL },
   { route: 'subscriptions', key: 'subscriptions', icon: '↗', roles: ['owner', 'admin', 'operator'] },
   { route: 'server', key: 'server', icon: '▦', roles: ['owner', 'admin', 'viewer'] },
+  { route: 'speedtest', key: 'speedtest', icon: '⚡', roles: FULL },
   { route: 'backup', key: 'backup', icon: '⧉', roles: FULL },
   { route: 'audit', key: 'audit', icon: '☰', roles: FULL },
   { route: 'settings', key: 'settings', icon: '⚙', roles: FULL },
@@ -142,6 +144,7 @@ export default function App() {
         {shownRoute === 'inbounds' && <Inbounds />}
         {shownRoute === 'subscriptions' && <Subscriptions />}
         {shownRoute === 'server' && <Server />}
+        {shownRoute === 'speedtest' && <SpeedTest />}
         {shownRoute === 'backup' && <Backup />}
         {shownRoute === 'audit' && <Audit />}
         {shownRoute === 'settings' && <Settings />}

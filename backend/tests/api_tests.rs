@@ -1069,13 +1069,13 @@ async fn inbounds_crud_config_and_sub_links() {
     // Create xhttp + reality inbounds
     let r = call(&t.app, "POST", "/api/inbounds",
         Some(json!({"tag": "vless-xhttp", "protocol": "vless", "transport": "xhttp",
-            "security": "tls", "port": 8443, "path": "/xh", "host": "cdn.example.com",
+            "security": "tls", "port": 18443, "path": "/xh", "host": "cdn.example.com",
             "sni": "cdn.example.com"})), c, s).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     let xid = r.body["id"].as_i64().unwrap();
     let r = call(&t.app, "POST", "/api/inbounds",
         Some(json!({"tag": "vless-reality", "protocol": "vless", "transport": "tcp",
-            "security": "reality", "port": 443, "sni": "www.example.com",
+            "security": "reality", "port": 18444, "sni": "www.example.com",
             "extra": {"reality_public_key": "PUB", "reality_private_key": "PRIV",
                       "reality_short_id": "ab"}})), c, s).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
@@ -1105,6 +1105,74 @@ async fn inbounds_crud_config_and_sub_links() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     let r = call(&t.app, "DELETE", &format!("/api/inbounds/{xid}"), None, c, s).await;
     assert_eq!(r.status, StatusCode::OK);
+}
+
+
+#[tokio::test]
+async fn ports_endpoint_conflict_and_user_inbound_selection() {
+    let t = test_app().await;
+    let (cookie, csrf) = setup_admin(&t.app).await;
+    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
+    // Ports endpoint: honest sources, used ports not offered.
+    let r = call(&t.app, "GET", "/api/inbounds/ports", None, c, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.body["available"].is_array() && r.body["listening"].is_array());
+    let used: Vec<i64> = r.body["used_by_inbounds"].as_array().unwrap()
+        .iter().map(|u| u["port"].as_i64().unwrap()).collect();
+    assert!(used.contains(&443), "{used:?}");
+    for a in r.body["available"].as_array().unwrap() {
+        assert!(!used.contains(&a["port"].as_i64().unwrap()));
+        assert!(["allocated", "free"].contains(&a["source"].as_str().unwrap()));
+    }
+    // Port conflict with an enabled inbound is rejected; custom free
+    // port is accepted (manual entry always allowed).
+    let r = call(&t.app, "POST", "/api/inbounds",
+        Some(json!({"tag": "dup", "protocol": "vless", "transport": "tcp",
+            "security": "tls", "port": 443})), c, s).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    let r = call(&t.app, "POST", "/api/inbounds",
+        Some(json!({"tag": "custom-port", "protocol": "trojan",
+            "transport": "tcp", "security": "tls", "port": 19090})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let custom_id = r.body["id"].as_i64().unwrap();
+    // User restricted to the custom inbound only.
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "onlycustom", "days": 30,
+            "inbound_ids": [custom_id]})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["inbound_ids"], json!([custom_id]));
+    let token = r.body["subscription_token"].as_str().unwrap().to_string();
+    let r = call_accept(&t.app, &format!("/sub/{token}"), "*/*").await;
+    let decoded = String::from_utf8(B64.decode(r.text.trim()).unwrap()).unwrap();
+    assert!(decoded.contains("trojan://") && decoded.contains(":19090"), "{decoded}");
+    assert!(!decoded.contains("vless://") && !decoded.contains("vmess://")
+        && !decoded.contains("ss://"), "{decoded}");
+    // Core config: user only inside the custom inbound.
+    let r = call(&t.app, "GET", "/api/inbounds/config?engine=singbox", None, c, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    for ib in r.body["config"]["inbounds"].as_array().unwrap() {
+        let names: Vec<&str> = ib["users"].as_array().map(|us| us.iter()
+            .filter_map(|u| u["name"].as_str()).collect()).unwrap_or_default();
+        if ib["tag"] == "custom-port" {
+            assert!(names.contains(&"onlycustom"), "{ib}");
+        } else {
+            assert!(!names.contains(&"onlycustom"), "{ib}");
+        }
+    }
+    // Unknown inbound id rejected; clearing selection = all again.
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "badib", "inbound_ids": [99999]})), c, s).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = call(&t.app, "GET", "/api/users?search=onlycustom", None, c, None).await;
+    let uid = r.body["items"][0]["id"].as_i64().unwrap();
+    assert_eq!(r.body["items"][0]["inbound_ids"], json!([custom_id]));
+    let r = call(&t.app, "PUT", &format!("/api/users/{uid}"),
+        Some(json!({"inbound_ids": []})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.body["inbound_ids"].is_null(), "{}", r.text);
+    let r = call_accept(&t.app, &format!("/sub/{token}"), "*/*").await;
+    let decoded = String::from_utf8(B64.decode(r.text.trim()).unwrap()).unwrap();
+    assert!(decoded.contains("vless://") && decoded.contains("ss://"), "{decoded}");
 }
 
 // ---------- Stage 1+2: RBAC, operators, quota, lifecycle ----------
@@ -2194,4 +2262,58 @@ async fn mtproto_shared_secret_and_sponsor_channel() {
     assert!(cfg.get("users").is_none(), "mtproto per-user entries: {cfg}");
     assert_eq!(r.body["mtg_config_toml"], cfg["mtg_config_toml"]);
     assert!(r.body["mtg_config_toml"].as_str().unwrap().contains("secret = \""));
+}
+
+#[tokio::test]
+async fn speedtest_auth_start_and_cooldown() {
+    // Point the measurement host at loopback so the background job
+    // fails fast instead of reaching the internet from tests.
+    std::env::set_var("VIREON_SPEEDTEST_HOST", "127.0.0.1");
+    let t = test_app().await;
+    // Unauthenticated: both read and start are refused.
+    let r = call(&t.app, "GET", "/api/speedtest", None, None, None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.text);
+    let r = call(&t.app, "POST", "/api/speedtest", None, None, None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.text);
+    let (cookie, csrf) = setup_admin(&t.app).await;
+    let c = Some(cookie.as_str());
+    let s = Some(csrf.as_str());
+    // Idle shape before any run.
+    let r = call(&t.app, "GET", "/api/speedtest", None, c, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["running"], false);
+    assert!(r.body["items"].is_array());
+    // Start: accepted, job running (or already finished fast).
+    let r = call(&t.app, "POST", "/api/speedtest", None, c, s).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text);
+    assert!(r.body["started_at"].is_number(), "{}", r.text);
+    // Immediate second start: conflict while running, or cooldown.
+    let r = call(&t.app, "POST", "/api/speedtest", None, c, s).await;
+    assert!(matches!(r.status, StatusCode::CONFLICT | StatusCode::TOO_MANY_REQUESTS),
+        "second start must be rate-limited: {} {}", r.status, r.text);
+    // Poll until finished (bounded): items carry honest statuses and
+    // no fabricated speeds in this no-core/no-user test environment.
+    let mut done = false;
+    for _ in 0..100 {
+        let r = call(&t.app, "GET", "/api/speedtest", None, c, None).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        if r.body["running"] == false && r.body["finished_at"].is_number() {
+            let items = r.body["items"].as_array().unwrap();
+            assert!(!items.is_empty(), "seeded configs must be listed: {}", r.text);
+            for item in items {
+                assert!(matches!(item["status"].as_str(),
+                    Some("ok" | "error" | "unsupported")), "{item}");
+                if item["status"] != "ok" {
+                    assert!(item["download_mbps"].is_null(),
+                        "no fake speed for non-ok item: {item}");
+                }
+            }
+            assert!(r.body["baseline"].is_object(), "{}", r.text);
+            done = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    assert!(done, "speed test job did not finish");
+    std::env::remove_var("VIREON_SPEEDTEST_HOST");
 }

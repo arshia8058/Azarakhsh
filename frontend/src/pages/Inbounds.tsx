@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { api, listOf } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 import { Badge, btnDanger, btnGhost, btnPrimary, Card, Confirm, Empty, ErrorBox, input, label, Modal, Spinner, useFetch, errMsg } from '../lib/ui';
@@ -14,6 +14,13 @@ export default function Inbounds() {
   const [form, setForm] = useState<any>(null);
   const [msg, setMsg] = useState(''); const [busy, setBusy] = useState(false);
   const [confirmDel, setConfirmDel] = useState<any>(null);
+  const [ports, setPorts] = useState<any[]>([]);
+  useEffect(() => {
+    if (!form) return;
+    api.get('/inbounds/ports')
+      .then((d: any) => setPorts(Array.isArray(d?.available) ? d.available : []))
+      .catch(() => setPorts([]));
+  }, [Boolean(form)]);
   const items = listOf(data);
   const set = (k: string, v: any) => setForm((f: any) => ({ ...f, [k]: v }));
   const setExtra = (k: string, v: string) => setForm((f: any) => ({ ...f, extra: { ...(f.extra ?? {}), [k]: v } }));
@@ -67,7 +74,18 @@ export default function Inbounds() {
         {select(t('protocol'), 'protocol', PROTOCOLS)}
         {select(t('transport'), 'transport', TRANSPORTS)}
         {select(t('security'), 'security', SECURITIES)}
-        {field(t('port'), 'port', 'number')}
+        <div className="sm:col-span-2"><label className={label}>{t('openPorts')}</label>
+          {ports.length > 0 && <div className="flex flex-wrap gap-2 mb-2">{ports.map((p: any) =>
+            <button type="button" key={p.port} title={p.source === 'allocated' ? t('allocatedPort') : t('freePort')}
+              className={`border rounded-xl px-2.5 py-1.5 text-xs cursor-pointer transition ${Number(form.port) === p.port ? 'border-neon/60 text-neon bg-neon/10' : 'border-line text-muted'}`}
+              onClick={() => set('port', p.port)}>
+              <span dir="ltr">{p.port}</span>{' '}
+              <span className="opacity-70">{p.source === 'allocated' ? '●' : '○'}</span>
+            </button>)}</div>}
+          <input className={input} type="number" dir="ltr" placeholder={t('customPort')}
+            value={form.port ?? ''} onChange={e => set('port', e.target.value)} />
+          <p className="text-[11px] text-muted mt-1">{t('portsHint')} ● {t('allocatedPort')} · ○ {t('freePort')}</p>
+        </div>
         {field(t('path'), 'path')}{field('Host', 'host')}{field('SNI', 'sni')}
         <div><label className={label}>{t('publicPort')}</label>
           <input className={input} type="number" dir="ltr" placeholder="443"

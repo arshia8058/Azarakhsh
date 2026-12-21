@@ -1,5 +1,5 @@
 use crate::{audit, auth, backup, dashboard, geo, inbounds, maintenance, now, operators,
-            protocols, servers, settings, subscriptions, telegram, telemetry, users, AppState};
+            protocols, servers, settings, speedtest, subscriptions, telegram, telemetry, users, AppState};
 use axum::{extract::{Request, State}, http::{header, StatusCode},
            middleware::{self, Next}, response::{IntoResponse, Response},
            routing::{delete, get, post, put}, Json, Router};
@@ -116,6 +116,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/protocols/{protocol}/service", post(protocols::service_action))
         .route("/api/inbounds", get(inbounds::list).post(inbounds::create))
         .route("/api/inbounds/config", get(inbounds::core_config))
+        .route("/api/inbounds/ports", get(inbounds::ports))
         .route("/api/inbounds/{id}", put(inbounds::update).delete(inbounds::delete))
         .route("/api/server", get(servers::server_info))
         .route("/api/server/health", get(servers::health))
@@ -148,6 +149,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/telemetry/status", get(telemetry::status))
         .route("/api/telemetry/token/rotate", post(telemetry::rotate_token))
         .route("/api/server/resources/history", get(servers::resources_history))
+        .route("/api/speedtest", get(speedtest::get).post(speedtest::start))
         .route_layer(middleware::from_fn_with_state(state.clone(), auth::require_auth));
 
     let frontend_dir = state.frontend_dir.clone();

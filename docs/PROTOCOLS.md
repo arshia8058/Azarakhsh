@@ -189,7 +189,59 @@ while the panel domain:443 works. The panel auto-ensures a second
 domain:443, name "WS") next to the direct SS inbound, so every
 subscription carries both `Shadowsocks` (direct) and
 `Shadowsocks WS` (v2ray-plugin over WSS). Host side: nginx
-`location /vireon-ss` proxies WebSocket upgrades to the
-ss_ws_bridge on 127.0.0.1:11005, which forwards to the direct SS
-inbound. Bridge inbounds are excluded from generated sing-box/xray
-config and reported under `bridges` in the config API response.
+`location /vireon-ss` proxies WebSocket upgrades to 127.0.0.1:11005,
+where the **real v2ray-plugin in server mode** must listen
+(`scripts/install_v2ray_plugin.sh`, then `scripts/ss_ws_server.sh`
+with `VIREON_SS_WS_HOST=<domain>` and
+`VIREON_SS_UPSTREAM_PORT=<direct SS port>`), forwarding demuxed
+streams to the direct SS inbound. Do NOT substitute a plain
+WebSocket frame pump: v2ray-plugin clients speak v2ray mux framing
+inside the WS stream, and pumping it raw into the SS inbound breaks
+AEAD auth (chacha20poly1305 failure — config pings, zero traffic).
+sing-box cannot terminate SS-WS either; its shadowsocks inbound has
+no `transport` field (verified 1.14.10). Bridge inbounds are
+excluded from generated sing-box/xray config and reported under
+`bridges` in the config API response (`kind: "v2ray-plugin"`,
+`upstream`, `server_plugin_opts`). Verified end-to-end locally:
+sing-box SS client + v2ray-plugin (client opts from the generated
+link) -> v2ray-plugin server -> sing-box SS inbound, 20 MiB
+download intact.
+
+## Speed test (تست سرعت)
+Hamburger menu → «تست سرعت» (owner/admin only). `POST /api/speedtest`
+starts one run (409 while running, 20s cooldown after); `GET
+/api/speedtest` polls progress/results. Each run measures, from the
+server itself: a direct egress baseline, then per enabled config a
+temporary sing-box client (mixed inbound on loopback, that config as
+the only outbound, first enabled user's credential) downloads from
+`VIREON_SPEEDTEST_HOST` (default speed.cloudflare.com) — latency is
+time-to-first-byte, throughput is measured bytes/time (25MB cap, 6s
+window). If the public endpoint is unreachable from the server
+itself, the loopback inbound is tried and labelled
+`endpoint_kind: "loopback"`. Honest limits: WireGuard throughput is
+not measured (a real peer key would steal the user's endpoint
+mapping), MTProto gets TCP-connect latency only, SS-WS needs the
+v2ray-plugin binary (`VIREON_V2RAY_PLUGIN`, PATH, or
+/opt/vireon/v2ray-plugin), and without a sing-box binary
+(`VIREON_SINGBOX_BIN`/PATH/common locations) configs report
+connect-ping only with `note_code: "no_singbox"` — never a fake
+speed. Test volume counts toward the tested user's usage. The
+phone-to-server path (e.g. from Iran) is not included.
+
+## Open ports + per-user inbounds
+Add-inbound form shows only ports that are really open/available,
+from `GET /api/inbounds/ports`, each labelled by source:
+`allocated` (host-forwarded ports from `VIREON_ALLOCATED_PORTS` env
+or the `allocated_ports` setting, e.g. Altare allocations — the only
+honest source for "open from outside" there) and `free` (common
+ports verified bindable on this server right now). Listening ports
+are read from /proc/net/*; ports used by enabled inbounds are never
+offered, and creating/updating an enabled inbound on a port another
+enabled inbound listens on is rejected. A custom port can always be
+typed manually.
+User create/edit accepts `inbound_ids` (multi-select in the form,
+default all enabled). No selection stored = all enabled inbounds
+(legacy users unchanged, new inbounds included); an explicit list
+restricts that user's subscription links and core-config presence
+to exactly those inbounds (migration 0008 `user_inbounds`).
+WireGuard/MTProto stay governed by the protocol checkboxes.

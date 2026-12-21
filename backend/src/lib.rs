@@ -12,6 +12,7 @@ pub mod protocols;
 pub mod secrets;
 pub mod servers;
 pub mod settings;
+pub mod speedtest;
 pub mod subformats;
 pub mod subscriptions;
 pub mod telemetry;
@@ -42,6 +43,8 @@ pub struct AppState {
     pub log_file: Option<PathBuf>,
     /// Actual panel port this process serves on (settings fallback).
     pub panel_port: u16,
+    /// Speed-test job state (one run at a time, in-memory only).
+    pub speedtest: speedtest::SpeedState,
 }
 impl AppState {
     pub async fn pool(&self) -> SqlitePool { self.pool.read().await.clone() }
@@ -195,6 +198,7 @@ pub async fn make_state(db_path: PathBuf, backup_dir: PathBuf) -> Result<AppStat
         log_file: std::env::var("VIREON_LOG_FILE").ok()
             .filter(|v| !v.is_empty()).map(PathBuf::from),
         panel_port,
+        speedtest: speedtest::SpeedState::default(),
     })
 }
 

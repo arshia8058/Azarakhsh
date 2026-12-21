@@ -200,7 +200,10 @@ pub async fn build_links(pool: &SqlitePool, user: &Value) -> ApiResult<Vec<(Stri
     // Every config name is "<flag> <Country> | <PROTOCOL>" from the
     // detected/manual server location (🌐 Unknown until detected).
     // Enabled inbounds drive vless/vmess/trojan/shadowsocks links.
-    for ib in crate::inbounds::list_inbounds(pool).await.iter().filter(|i| i.enabled) {
+    let selected = crate::inbounds::user_inbound_ids(
+        pool, user["id"].as_i64().unwrap_or(0)).await;
+    for ib in crate::inbounds::list_inbounds(pool).await.iter().filter(|i| i.enabled)
+        .filter(|i| selected.as_ref().is_none_or(|ids| ids.contains(&i.id))) {
         if let Some(r) = rows.iter().find(|r| r.get::<String, _>("protocol") == ib.protocol) {
             let extra: Value = serde_json::from_str(&r.get::<String, _>("extra_json")).unwrap_or(json!({}));
             match crate::inbounds::inbound_link(ib,

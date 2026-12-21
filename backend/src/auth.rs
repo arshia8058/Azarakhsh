@@ -53,6 +53,11 @@ pub fn authorize(role: &str, method: &str, path: &str) -> bool {
     }
     // Maintenance/cleanup/update-check live under settings/version.
     if path == "/api/version" { return role == "owner" || role == "admin"; }
+    // Speed test spawns a client core with a real user config and
+    // consumes server bandwidth: owner/admin only, even for reads.
+    if path.starts_with("/api/speedtest") {
+        return role == "owner" || role == "admin";
+    }
     match role {
         "owner" => true,
         "admin" => true,
@@ -493,6 +498,13 @@ mod tests {
         assert!(authorize("admin", "POST", "/api/telemetry/token/rotate"));
         assert!(authorize("owner", "GET", "/api/auth/sessions"));
         assert!(authorize("admin", "DELETE", "/api/auth/sessions/3"));
+        // Speed test: owner/admin only, reads included.
+        assert!(authorize("owner", "POST", "/api/speedtest"));
+        assert!(authorize("admin", "GET", "/api/speedtest"));
+        assert!(!authorize("operator", "POST", "/api/speedtest"));
+        assert!(!authorize("operator", "GET", "/api/speedtest"));
+        assert!(!authorize("viewer", "GET", "/api/speedtest"));
+        assert!(!authorize("viewer", "POST", "/api/speedtest"));
         assert!(!authorize("operator", "GET", "/api/auth/sessions"));
         assert!(!authorize("viewer", "GET", "/api/auth/sessions"));
         assert!(!authorize("operator", "POST", "/api/auth/force-logout"));

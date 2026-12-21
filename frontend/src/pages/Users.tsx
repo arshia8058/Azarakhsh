@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { api, unwrap, listOf, pick, num, fmtBytes, fmtDate, GB } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 import { PROTOCOLS, protoName } from '../lib/protocols';
@@ -41,6 +41,21 @@ function UserForm({ initial, onClose, onSaved }: { initial?: any; onClose: () =>
     return PROTOCOLS.map(p => p.id);
   });
   const [error, setError] = useState(''); const [busy, setBusy] = useState(false);
+  const [inbounds, setInbounds] = useState<any[]>([]);
+  const [ibSel, setIbSel] = useState<number[] | null>(
+    Array.isArray(initial?.inbound_ids) ? initial.inbound_ids : null);
+  useEffect(() => {
+    api.get('/inbounds')
+      .then((d: any) => setInbounds(listOf(d).filter((i: any) => i.enabled)))
+      .catch(() => setInbounds([]));
+  }, []);
+  const ibChecked = (id: number) => ibSel === null || ibSel.includes(id);
+  const toggleIb = (id: number, on: boolean) => {
+    const all = inbounds.map((i: any) => i.id);
+    const cur = ibSel === null ? all : ibSel;
+    const next = on ? [...new Set([...cur, id])] : cur.filter(x => x !== id);
+    setIbSel(next.length === all.length ? null : next);
+  };
   const submit = async (e: React.FormEvent) => {
     e.preventDefault(); setBusy(true); setError('');
     const body: any = {
@@ -52,6 +67,7 @@ function UserForm({ initial, onClose, onSaved }: { initial?: any; onClose: () =>
       speed_limit_up_mbps: speedUp ? Number(speedUp) : 0,
       speed_limit_down_mbps: speedDown ? Number(speedDown) : 0,
       expiry_message: expiryMessage,
+      inbound_ids: ibSel,
     };
     if (!initial && days) body.duration_days = Number(days);
     try {
@@ -81,6 +97,13 @@ function UserForm({ initial, onClose, onSaved }: { initial?: any; onClose: () =>
             <input type="checkbox" className="!w-3.5 !h-3.5" checked={protos.includes(p.id)}
               onChange={e => setProtos(e.target.checked ? [...protos, p.id] : protos.filter(x => x !== p.id))} />
             <span dir="ltr">{p.name}</span></label>)}</div></div>
+      {inbounds.length > 0 && <div><label className={label}>{t('userInbounds')}</label>
+        <div className="flex flex-wrap gap-2">{inbounds.map((ib: any) =>
+          <label key={ib.id} className={`flex items-center gap-1.5 border rounded-xl px-2.5 py-1.5 text-xs cursor-pointer transition ${ibChecked(ib.id) ? 'border-neon/60 text-neon bg-neon/10' : 'border-line text-muted'}`}>
+            <input type="checkbox" className="!w-3.5 !h-3.5" checked={ibChecked(ib.id)}
+              onChange={e => toggleIb(ib.id, e.target.checked)} />
+            <span dir="ltr">{ib.tag} · {ib.protocol} · {ib.port}</span></label>)}</div>
+        <p className="text-[11px] text-muted mt-1">{t('userInboundsHint')}</p></div>}
       <div className="grid grid-cols-2 gap-3">
         <div><label className={label}>{t('startAt')}</label>
           <input className={input} type="date" value={startAt} onChange={e => setStartAt(e.target.value)} dir="ltr" /></div>
