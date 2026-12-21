@@ -14,8 +14,17 @@ use sqlx::{Row, SqlitePool};
 use std::collections::{HashMap, HashSet};
 
 pub const ONLINE_WINDOW_SECS: i64 = 120;
+
+/// Online = seen inside the window, allowing only small clock skew.
+/// A future last_seen (agent clock ahead) must not pin a user online.
+pub fn is_online_at(last_seen: i64, at: i64) -> bool {
+    (-30..=ONLINE_WINDOW_SECS).contains(&(at - last_seen))
+}
 const TOKEN_HASH_KEY: &str = "telemetry_ingest_token_hash";
 const LAST_INGEST_KEY: &str = "telemetry_last_ingest_at";
+const ENFORCEMENT_KEY: &str = "speed_enforcement_report";
+/// Agent enforcement report older than this is stale -> "unknown".
+pub const ENFORCEMENT_FRESH_SECS: i64 = 300;
 const MAX_DELTA: i64 = 10 * 1024 * 1024 * 1024 * 1024; // 10 TiB per report
 
 /// Constant-time equality for equal-length inputs (hash comparison).
@@ -59,8 +68,11 @@ pub async fn status(State(state): State<AppState>, Extension(ctx): Extension<Adm
     let pool = state.pool().await;
     let configured = !settings::get(&pool, TOKEN_HASH_KEY).await.is_empty();
     let last: Option<i64> = settings::get(&pool, LAST_INGEST_KEY).await.parse().ok();
+    let enforcement: Value = serde_json::from_str(
+        &settings::get(&pool, ENFORCEMENT_KEY).await).unwrap_or(json!(null));
     Ok(Json(json!({"token_configured": configured, "last_ingest_at": last,
-                   "online_window_seconds": ONLINE_WINDOW_SECS})))
+                   "online_window_seconds": ONLINE_WINDOW_SECS,
+                   "speed_enforcement": enforcement})))
 }
 
 #[derive(Deserialize, Default)]
@@ -82,6 +94,55 @@ pub struct IngestConn {
 pub struct IngestBody {
     #[serde(default, alias = "events")]
     pub connections: Vec<IngestConn>,
+    /// Agent's honest speed-limit enforcement report:
+    /// {mode, enforced_users[], unenforced_users[], detail}.
+    #[serde(default)]
+    pub enforcement: Option<Value>,
+}
+
+/// Pure: derive a user's speed-enforcement state from the agent report.
+/// "unlimited" (no limit set) | "active" (agent enforces) |
+/// "not_enforced" (agent says it cannot) | "unknown" (no fresh report).
+pub fn speed_enforcement_state(up_kbps: i64, down_kbps: i64, username: &str,
+                               report: &Value, at: i64) -> &'static str {
+    if up_kbps <= 0 && down_kbps <= 0 { return "unlimited"; }
+    let reported_at = report["reported_at"].as_i64().unwrap_or(0);
+    if reported_at <= 0 || at - reported_at > ENFORCEMENT_FRESH_SECS {
+        return "unknown";
+    }
+    let listed = |key: &str| report[key].as_array().is_some_and(|a|
+        a.iter().any(|u| u.as_str() == Some(username)));
+    if listed("enforced_users") { "active" }
+    else if listed("unenforced_users") { "not_enforced" }
+    else { "unknown" }
+}
+
+/// Sanitize + persist the agent enforcement report (bounded, strings only).
+async fn store_enforcement(pool: &SqlitePool, raw: &Value, at: i64) {
+    let names = |key: &str| -> Vec<String> {
+        raw[key].as_array().map(|a| a.iter()
+            .filter_map(|u| u.as_str().map(|x| x.chars().take(64).collect()))
+            .take(5000).collect()).unwrap_or_default()
+    };
+    let mode = raw["mode"].as_str().unwrap_or("none").chars().take(32).collect::<String>();
+    let detail = raw["detail"].as_str().unwrap_or("").chars().take(300).collect::<String>();
+    let report = json!({"mode": mode, "detail": detail, "reported_at": at,
+        "enforced_users": names("enforced_users"),
+        "unenforced_users": names("unenforced_users")});
+    let _ = settings::set(pool, ENFORCEMENT_KEY, &report.to_string()).await;
+}
+
+/// Current per-user speed limits for the agent (enabled users only).
+pub async fn speed_limits(pool: &SqlitePool) -> Vec<Value> {
+    let rows = sqlx::query(
+        "SELECT username,speed_limit_up_kbps,speed_limit_down_kbps FROM users \
+         WHERE enabled=1 AND (speed_limit_up_kbps>0 OR speed_limit_down_kbps>0) \
+         ORDER BY username").fetch_all(pool).await.unwrap_or_default();
+    rows.iter().map(|r| json!({
+        "username": r.get::<String, _>("username"),
+        "up_kbps": r.get::<i64, _>("speed_limit_up_kbps"),
+        "down_kbps": r.get::<i64, _>("speed_limit_down_kbps"),
+    })).collect()
 }
 
 fn clean_opt(v: &Option<String>) -> Option<String> {
@@ -141,7 +202,10 @@ pub async fn disconnect_list(pool: &SqlitePool, at: i64) -> ApiResult<Vec<Value>
                 u.upload_bytes AS upload_bytes, u.download_bytes AS download_bytes, \
                 u.device_limit AS device_limit \
          FROM connections c JOIN users u ON u.id=c.user_id \
-         WHERE c.ended_at IS NULL ORDER BY c.started_at ASC, c.id ASC")
+         WHERE c.ended_at IS NULL \
+           AND (c.last_seen_at>=? OR c.disconnect_requested_at IS NOT NULL) \
+         ORDER BY c.started_at ASC, c.id ASC")
+        .bind(at - ONLINE_WINDOW_SECS)
         .fetch_all(pool).await?;
     // Device-limit excess per user.
     let mut excess: HashSet<i64> = HashSet::new();
@@ -214,19 +278,34 @@ pub async fn ingest(State(state): State<AppState>, headers: HeaderMap,
     let mut tx = pool.begin().await?;
     for c in &body.connections {
         if validate_conn(c).is_err() { rejected += 1; continue; }
-        let username = c.username.trim();
-        let user = sqlx::query(
-            "SELECT id,last_seen_at FROM users WHERE username=?")
-            .bind(username).fetch_optional(&mut *tx).await?;
+        let reported = c.username.trim();
+        // Canonicalize the reported name: exact username, then
+        // case-insensitive username, then the legacy core alias
+        // user<id> (stats names were user1..user6 before they became
+        // panel usernames; a stale agent username_map still sending
+        // the alias must not silently lose presence/accounting).
+        let mut user = sqlx::query(
+            "SELECT id,username,last_seen_at FROM users WHERE username=? COLLATE NOCASE")
+            .bind(reported).fetch_optional(&mut *tx).await?;
+        if user.is_none() {
+            if let Some(id) = reported.strip_prefix("user")
+                .and_then(|n| n.parse::<i64>().ok()).filter(|id| *id > 0) {
+                user = sqlx::query(
+                    "SELECT id,username,last_seen_at FROM users WHERE id=?")
+                    .bind(id).fetch_optional(&mut *tx).await?;
+            }
+        }
         let Some(user) = user else {
             rejected += 1;
-            if !rejected_usernames.iter().any(|u| u == username) {
-                rejected_usernames.push(username.to_string());
+            if !rejected_usernames.iter().any(|u| u == reported) {
+                rejected_usernames.push(reported.to_string());
             }
             continue; // unknown username: never create a user from telemetry
         };
         let user_id: i64 = user.get("id");
-        let last_seen = c.last_seen_at.filter(|t| *t > 0).unwrap_or(at).min(at + 300);
+        let username_owned: String = user.get("username");
+        let username: &str = &username_owned;
+        let last_seen = c.last_seen_at.filter(|t| *t > 0).unwrap_or(at).min(at + 30);
         let started = c.started_at.filter(|t| *t > 0).unwrap_or(last_seen).min(last_seen);
         let ip = c.ip.trim();
         let protocol = c.protocol.trim().to_ascii_lowercase();
@@ -322,7 +401,8 @@ pub async fn ingest(State(state): State<AppState>, headers: HeaderMap,
         }
         // Last-connection snapshot, only from the freshest report.
         let prev_seen: Option<i64> = user.get("last_seen_at");
-        if prev_seen.is_none_or(|p| last_seen >= p) {
+        if (!c.ended || c.upload_delta > 0 || c.download_delta > 0)
+            && prev_seen.is_none_or(|p| last_seen >= p) {
             sqlx::query(
                 "UPDATE users SET last_seen_at=?, \
                  last_ip=CASE WHEN ?='' THEN last_ip ELSE ? END, \
@@ -335,10 +415,14 @@ pub async fn ingest(State(state): State<AppState>, headers: HeaderMap,
     }
     tx.commit().await?;
     settings::set(&pool, LAST_INGEST_KEY, &at.to_string()).await?;
+    if let Some(report) = &body.enforcement {
+        store_enforcement(&pool, report, at).await;
+    }
     Ok(Json(json!({
         "ok": true, "accepted": accepted, "rejected": rejected,
         "rejected_usernames": rejected_usernames,
         "disconnect": disconnect_list(&pool, at).await?,
+        "speed_limits": speed_limits(&pool).await,
         "server_time": at,
     })))
 }
@@ -407,7 +491,12 @@ pub fn conn_json(r: &sqlx::sqlite::SqliteRow) -> Value {
         "disconnect_requested_at": r.get::<Option<i64>, _>("disconnect_requested_at"),
         "status": r.get::<String, _>("status"),
         "online": r.get::<Option<i64>, _>("ended_at").is_none()
-            && now() - r.get::<i64, _>("last_seen_at") <= ONLINE_WINDOW_SECS,
+            && is_online_at(r.get::<i64, _>("last_seen_at"), now()),
+        // Not ended but no report inside the online window: the core
+        // stopped reporting it (idle stats entry / agent down). UI
+        // must show offline, not the stored 'active' status.
+        "stale": r.get::<Option<i64>, _>("ended_at").is_none()
+            && !is_online_at(r.get::<i64, _>("last_seen_at"), now()),
     })
 }
 
@@ -429,13 +518,17 @@ pub async fn list_connections(State(state): State<AppState>, Extension(ctx): Ext
     let mut where_sql = String::from(" WHERE 1=1");
     let mut binds: Vec<String> = vec![];
     let mut scope: Vec<i64> = vec![];
+    let mut fresh_since: Option<i64> = None;
     if ctx.is_operator() {
         where_sql.push_str(" AND u.owner_admin_id=?");
         scope.push(ctx.admin_id);
     }
     match q.status.as_deref() {
         None | Some("") | Some("all") => {}
-        Some("active") => where_sql.push_str(" AND c.ended_at IS NULL"),
+        // "Active" means online now: not ended AND seen inside the
+        // window. Stale not-ended rows are history, not active.
+        Some("active") => { where_sql.push_str(" AND c.ended_at IS NULL AND c.last_seen_at>=?");
+            fresh_since = Some(now() - ONLINE_WINDOW_SECS); }
         Some("ended") => where_sql.push_str(" AND c.ended_at IS NOT NULL"),
         Some("disconnect_requested") =>
             where_sql.push_str(" AND c.status='disconnect_requested' AND c.ended_at IS NULL"),
@@ -454,6 +547,7 @@ pub async fn list_connections(State(state): State<AppState>, Extension(ctx): Ext
         "SELECT COUNT(*) FROM connections c LEFT JOIN users u ON u.id=c.user_id{where_sql}");
     let mut cq = sqlx::query_scalar::<_, i64>(&count_sql);
     for b in &scope { cq = cq.bind(b); }
+    if let Some(f) = fresh_since { cq = cq.bind(f); }
     for b in &binds { cq = cq.bind(b); }
     let total: i64 = cq.fetch_one(&pool).await?;
     let sql = format!(
@@ -461,6 +555,7 @@ pub async fn list_connections(State(state): State<AppState>, Extension(ctx): Ext
          ORDER BY c.last_seen_at DESC, c.id DESC LIMIT ? OFFSET ?");
     let mut query = sqlx::query(&sql);
     for b in &scope { query = query.bind(b); }
+    if let Some(f) = fresh_since { query = query.bind(f); }
     for b in &binds { query = query.bind(b); }
     let rows = query.bind(limit).bind(offset).fetch_all(&pool).await?;
     Ok(Json(json!({"items": rows.iter().map(conn_json).collect::<Vec<_>>(),
@@ -527,9 +622,18 @@ pub async fn request_disconnect(State(state): State<AppState>, Extension(ctx): E
 /// counts derived from fresh (<=120s) not-ended connections.
 pub async fn annotate_users(pool: &SqlitePool, items: &mut [Value]) {
     let at = now();
+    let report: Value = serde_json::from_str(
+        &settings::get(pool, ENFORCEMENT_KEY).await).unwrap_or(json!(null));
     for item in items.iter_mut() {
-        let last_seen = item["last_seen_at"].as_i64();
-        item["online"] = json!(last_seen.is_some_and(|t| at - t <= ONLINE_WINDOW_SECS));
+        item["speed_enforcement"] = json!(speed_enforcement_state(
+            item["speed_limit_up_kbps"].as_i64().unwrap_or(0),
+            item["speed_limit_down_kbps"].as_i64().unwrap_or(0),
+            item["username"].as_str().unwrap_or(""), &report, at));
+    }
+    for item in items.iter_mut() {
+        // Online comes only from a fresh not-ended connection below.
+        // users.last_seen_at alone pinned ended/idle users online.
+        item["online"] = json!(false);
         item["active_connections"] = json!(0);
         item["distinct_devices"] = json!(0);
     }
@@ -581,6 +685,19 @@ pub async fn online_counts(pool: &SqlitePool, ctx: &AdminCtx) -> (i64, i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn speed_enforcement_states() {
+        let report = json!({"reported_at": 1000, "mode": "police",
+            "enforced_users": ["alice"], "unenforced_users": ["bob"]});
+        assert_eq!(speed_enforcement_state(0, 0, "alice", &report, 1100), "unlimited");
+        assert_eq!(speed_enforcement_state(1000, 0, "alice", &report, 1100), "active");
+        assert_eq!(speed_enforcement_state(0, 1000, "bob", &report, 1100), "not_enforced");
+        assert_eq!(speed_enforcement_state(1000, 0, "carol", &report, 1100), "unknown");
+        // Stale report -> unknown, never claim active.
+        assert_eq!(speed_enforcement_state(1000, 0, "alice", &report,
+            1000 + ENFORCEMENT_FRESH_SECS + 1), "unknown");
+        assert_eq!(speed_enforcement_state(1000, 0, "alice", &json!(null), 1100), "unknown");
+    }
     #[test]
     fn ct_eq_and_validation() {
         assert!(ct_eq(b"abc", b"abc"));

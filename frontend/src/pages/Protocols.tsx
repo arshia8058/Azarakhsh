@@ -19,6 +19,8 @@ function ProtocolCard({ proto, health, onSaved }: { proto: any; health?: any; on
   const [pinnedCa256, setPinnedCa256] = useState(String(pick(s, 'pinned_ca256', 'pinnedCA256') ?? ''));
   const [obfsPassword, setObfsPassword] = useState(String(pick(s, 'obfs_password') ?? ''));
   const [wgWs, setWgWs] = useState<boolean>(Boolean(s.wg_ws));
+  const [adtag, setAdtag] = useState(String(pick(s, 'adtag') ?? ''));
+  const [sponsorChannel, setSponsorChannel] = useState(String(pick(s, 'sponsor_channel') ?? ''));
   const [msg, setMsg] = useState(''); const [busy, setBusy] = useState(false);
   useEffect(() => { setEnabled(proto.enabled ?? s.enabled ?? false); }, [proto]); // eslint-disable-line
   const save = async () => {
@@ -31,6 +33,7 @@ function ProtocolCard({ proto, health, onSaved }: { proto: any; health?: any; on
     if (host) settings.host = host;
     if (id === 'hysteria2') { settings.sni = sni; settings.insecure = insecure; settings.pinned_ca256 = pinnedCa256.trim(); settings.obfs_password = obfsPassword.trim(); }
     if (id === 'wireguard') { settings.wg_ws = wgWs; }
+    if (id === 'mtproto') { settings.sni = sni.trim(); settings.adtag = adtag.trim(); settings.sponsor_channel = sponsorChannel.trim(); }
     try { await api.put(`/protocols/${id}`, { enabled, settings, ...settings }); setMsg('✓ ' + t('saved')); onSaved(); }
     catch (e) { setMsg(errMsg(e)); } finally { setBusy(false); }
   };
@@ -66,6 +69,13 @@ function ProtocolCard({ proto, health, onSaved }: { proto: any; health?: any; on
             <span className={`absolute top-0.5 w-5 h-5 rounded-full bg-white transition-all ${insecure ? 'start-[22px]' : 'start-0.5'}`} />
           </button>
         </label>
+      </>}
+      {id === 'mtproto' && <>
+        <div className="col-span-2">{field(t('mtSni'), sni, setSni)}</div>
+        <div className="col-span-2">{field(t('sponsorChannel'), sponsorChannel, setSponsorChannel)}</div>
+        <div className="col-span-2">{field(t('adtag'), adtag, setAdtag)}</div>
+        <p className="col-span-2 text-xs text-muted">{t('sponsorHint')}
+          {' '}{s.sponsor_active ? '✓ ' + t('sponsorActive') : t('sponsorInactive')}</p>
       </>}
       {id === 'wireguard' && <label className="col-span-2 flex items-center justify-between bg-panel2 border border-line rounded-xl px-3 py-2.5 cursor-pointer text-sm">
         {t('wgWs')}

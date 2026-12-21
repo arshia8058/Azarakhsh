@@ -57,7 +57,9 @@ import ipaddress
 import json
 import logging
 import os
+import shutil
 import signal
+import subprocess
 import socket
 import ssl
 import struct
@@ -71,6 +73,7 @@ log = logging.getLogger("vireon-agent")
 
 MAX_DELTA = 10 * 1024 * 1024 * 1024 * 1024  # panel per-report cap (10 TiB)
 MAX_CONNECTIONS_PER_REPORT = 5000           # panel cap
+ONLINE_WINDOW_SECONDS = 120                 # must match panel ONLINE_WINDOW_SECS
 KNOWN_PROTOCOLS = {
     "vless", "vmess", "trojan", "shadowsocks", "wireguard", "mtproto",
     "tuic", "hysteria", "hysteria2", "socks", "http", "mixed",
@@ -129,6 +132,9 @@ class Config:
     max_backoff_seconds: float = 300.0
     max_outbox_entries: int = 20000
     panel_tls_insecure: bool = False
+    speed_police: bool = True        # token-bucket policing via Clash close
+    tc_interface: str = ""           # e.g. wg0; "" disables tc shaping
+    tc_user_ips: dict = field(default_factory=dict)  # username -> peer IP
     log_level: str = "INFO"
 
     @classmethod
@@ -152,6 +158,10 @@ class Config:
             max_backoff_seconds=float(env.get("VIREON_MAX_BACKOFF_SECONDS", "300")),
             max_outbox_entries=int(env.get("VIREON_MAX_OUTBOX_ENTRIES", "20000")),
             panel_tls_insecure=env.get("VIREON_PANEL_TLS_INSECURE", "").strip() in ("1", "true", "yes"),
+            speed_police=env.get("VIREON_SPEED_POLICE", "1").strip() not in ("0", "false", "no"),
+            tc_interface=env.get("VIREON_TC_INTERFACE", "").strip(),
+            tc_user_ips=_parse_map(env.get("VIREON_TC_USER_IPS", ""),
+                                   "VIREON_TC_USER_IPS"),
             log_level=env.get("VIREON_LOG_LEVEL", "INFO").strip().upper(),
         )
         cfg.validate()
@@ -191,6 +201,9 @@ class Config:
             "state_file": self.state_file or "<memory only>",
             "inbound_user_map_entries": len(self.inbound_user_map),
             "username_map_entries": len(self.username_map),
+            "speed_police": self.speed_police,
+            "tc_interface": self.tc_interface or "<disabled>",
+            "tc_user_ips_entries": len(self.tc_user_ips),
         }
 
 
@@ -437,6 +450,11 @@ class State:
             "pending_disconnects": {}, # external_id -> clash_id (DELETE issued)
             "known_external": {},      # external_id -> clash_id (seen/reported)
             "last_rejected": [],
+            "rejected_mapped": [],  # mapped names panel rejected; retry raw
+            "speed_limits": {},        # username -> {up_kbps, down_kbps}
+            "speed_buckets": {},       # username -> {up:{tokens,at}, down:{...}}
+            "tc_signature": "",        # last successfully applied tc config
+            "clash_user_field_seen": False,
         }
         if path:
             self._load()
@@ -928,8 +946,126 @@ def v2ray_query_stats(addr, timeout=10.0, pattern="user>>>"):
 # Agent
 # --------------------------------------------------------------------------
 
+# --------------------------------------------------------------------------
+# Per-user speed limits
+#
+# sing-box has NO native per-user rate limit (only Hysteria2 inbound
+# up/down_mbps, removed from Vireon by the owner). Real enforcement
+# here is therefore agent-side, in two honest modes:
+#
+# 1. "police" (default): a token bucket per user/direction fed by the
+#    observed byte deltas (Clash per-connection or V2Ray stats). When
+#    a user is over budget their live Clash connections are closed,
+#    and new ones are closed while the bucket is in debt, so the
+#    *average* rate is capped at the limit. This needs connections
+#    mappable to a user (metadata.user build or per-user inbound
+#    map). On shared inbounds with stock sing-box the agent cannot
+#    tell whose connection is whose, so it reports those users as
+#    unenforced instead of pretending. Smaller VIREON_POLL_SECONDS
+#    (e.g. 5) tightens bursts; the bucket burst allowance is
+#    max(128 KiB, 5s of rate).
+# 2. "tc" (opt-in, kernel WireGuard/TUN only): HTB shaping per peer
+#    IP on VIREON_TC_INTERFACE (egress = download to the peer,
+#    ingress via ifb0 = upload). Needs root + iproute2. sing-box's
+#    userspace WireGuard endpoint has no kernel interface, so tc
+#    cannot shape it; nor can tc see inside WS/TLS proxy flows
+#    behind nginx. Users not covered by tc fall back to police.
+# --------------------------------------------------------------------------
+
+SPEED_BURST_SECONDS = 5.0
+SPEED_MIN_BURST_BYTES = 128 * 1024
+
+
+def kbps_to_bytes_per_sec(kbps):
+    return max(0, int(kbps)) * 1000 // 8
+
+
+def bucket_consume(bucket, kbps, delta_bytes, now):
+    """Advance one direction's token bucket. Returns (bucket, over).
+
+    bucket: {"tokens": float, "at": epoch} or None (starts full).
+    over=True when tokens went negative (user exceeded the limit
+    including burst allowance); debt is kept so reconnecting does
+    not reset the budget.
+    """
+    rate = kbps_to_bytes_per_sec(kbps)
+    if rate <= 0:
+        return bucket, False
+    capacity = max(SPEED_MIN_BURST_BYTES, rate * SPEED_BURST_SECONDS)
+    if bucket is None:
+        tokens, at = capacity, now
+    else:
+        tokens, at = float(bucket.get("tokens", capacity)), float(bucket.get("at", now))
+    tokens = min(capacity, tokens + rate * max(0.0, now - at))
+    tokens -= max(0, int(delta_bytes))
+    return {"tokens": tokens, "at": now}, tokens < 0
+
+
+def build_tc_commands(interface, user_ips, limits):
+    """Pure: tc HTB commands shaping per-peer-IP up/down (kbit/s).
+
+    limits: {username: {"up_kbps": int, "down_kbps": int}}.
+    Only users present in user_ips with a limit get classes.
+    Download = egress on interface (dst peer IP); upload = ingress
+    redirected to ifb0 (src peer IP). Returns list of argv lists.
+    """
+    cmds = [
+        ["tc", "qdisc", "del", "dev", interface, "root"],
+        ["tc", "qdisc", "add", "dev", interface, "root", "handle", "1:",
+         "htb", "default", "999"],
+        ["tc", "class", "add", "dev", interface, "parent", "1:",
+         "classid", "1:999", "htb", "rate", "10gbit", "ceil", "10gbit"],
+        ["ip", "link", "add", "ifb0", "type", "ifb"],
+        ["ip", "link", "set", "dev", "ifb0", "up"],
+        ["tc", "qdisc", "del", "dev", interface, "ingress"],
+        ["tc", "qdisc", "add", "dev", interface, "handle", "ffff:", "ingress"],
+        ["tc", "filter", "add", "dev", interface, "parent", "ffff:",
+         "protocol", "ip", "u32", "match", "u32", "0", "0",
+         "action", "mirred", "egress", "redirect", "dev", "ifb0"],
+        ["tc", "qdisc", "del", "dev", "ifb0", "root"],
+        ["tc", "qdisc", "add", "dev", "ifb0", "root", "handle", "1:",
+         "htb", "default", "999"],
+        ["tc", "class", "add", "dev", "ifb0", "parent", "1:",
+         "classid", "1:999", "htb", "rate", "10gbit", "ceil", "10gbit"],
+    ]
+    classid = 10
+    for username in sorted(limits):
+        ip = user_ips.get(username, "")
+        lim = limits[username] or {}
+        down = int(lim.get("down_kbps") or 0)
+        up = int(lim.get("up_kbps") or 0)
+        if not ip or (down <= 0 and up <= 0):
+            continue
+        try:
+            ipaddress.ip_address(ip)
+        except ValueError:
+            continue
+        if down > 0:
+            cmds += [
+                ["tc", "class", "add", "dev", interface, "parent", "1:",
+                 "classid", f"1:{classid}", "htb",
+                 "rate", f"{down}kbit", "ceil", f"{down}kbit"],
+                ["tc", "filter", "add", "dev", interface, "parent", "1:",
+                 "protocol", "ip", "prio", "1", "u32",
+                 "match", "ip", "dst", f"{ip}/32", "flowid", f"1:{classid}"],
+            ]
+        if up > 0:
+            cmds += [
+                ["tc", "class", "add", "dev", "ifb0", "parent", "1:",
+                 "classid", f"1:{classid}", "htb",
+                 "rate", f"{up}kbit", "ceil", f"{up}kbit"],
+                ["tc", "filter", "add", "dev", "ifb0", "parent", "1:",
+                 "protocol", "ip", "prio", "1", "u32",
+                 "match", "ip", "src", f"{ip}/32", "flowid", f"1:{classid}"],
+            ]
+        classid += 1
+    return cmds
+
+
+
 class Agent:
-    def __init__(self, config, clash_client=None, stats_fn=None):
+    def __init__(self, config, clash_client=None, stats_fn=None,
+                 tc_runner=None):
         self.cfg = config
         self.state = State(config.state_file)
         self.clash = clash_client
@@ -942,15 +1078,35 @@ class Agent:
         self.panel_backoff = 0.0        # current backoff seconds
         self.panel_next_try = 0.0       # epoch; panel sends skipped before
         self._stats_disconnect_warned = set()
+        self._observed = {}   # username -> {up, down} bytes this cycle
+        self._mapped_users = set()
+        self._tc_runner = tc_runner or self._default_tc_runner
+        self._tc_error = ""
 
     # -- mapping ------------------------------------------------------
+    def resolve_username(self, raw):
+        """Map a core username to the panel username.
+
+        Stale VIREON_USERNAME_MAP entries are a real failure mode:
+        stats names changed from core aliases (user6) to panel
+        usernames (Arshia), so a leftover reverse/stale mapping sent
+        a name the panel rejects and presence never appeared. If the
+        panel has rejected the mapped name before, fall back to the
+        raw core name (which the panel can resolve/canonicalize).
+        """
+        raw = (raw or "").strip()
+        if not raw:
+            return ""
+        mapped = self.cfg.username_map.get(raw, raw).strip()
+        if mapped != raw and mapped in self.state.data.get("rejected_mapped", []):
+            return raw
+        return mapped
+
     def map_username(self, conn):
         raw = conn.get("user") or ""
         if not raw and conn.get("inbound_tag"):
             raw = self.cfg.inbound_user_map.get(conn["inbound_tag"], "")
-        if not raw:
-            return ""
-        return self.cfg.username_map.get(raw, raw).strip()
+        return self.resolve_username(raw)
 
     # -- outbox -------------------------------------------------------
     def _merge_outbox(self, entry):
@@ -1032,6 +1188,12 @@ class Agent:
                     and prev["username"] != username:
                 external_id = f"{clash_id}#{username}"[:128]
             up_delta = down_delta = 0
+            if username and prev is not None and not traffic_from_clash:
+                # Accounting comes from V2Ray stats, but per-connection
+                # deltas still feed the speed-limit buckets.
+                obs_up, _ = counter_delta(conn["upload_total"], prev.get("upload", 0))
+                obs_down, _ = counter_delta(conn["download_total"], prev.get("download", 0))
+                self._observe(username, obs_up, obs_down)
             if username and traffic_from_clash:
                 if prev is not None:
                     up_delta, reset_up = counter_delta(
@@ -1052,6 +1214,11 @@ class Agent:
                 # state loss / newly mapped): baseline only, delta 0,
                 # so already-reported bytes are never duplicated.
             if username:
+                self._mapped_users.add(username)
+                if conn.get("user"):
+                    self.state.data["clash_user_field_seen"] = True
+                if traffic_from_clash:
+                    self._observe(username, up_delta, down_delta)
                 self._merge_outbox({
                     "external_id": external_id,
                     "username": username,
@@ -1124,7 +1291,7 @@ class Agent:
             if parsed is None:
                 continue
             username, direction = parsed
-            username = self.cfg.username_map.get(username, username).strip()
+            username = self.resolve_username(username)
             if not username:
                 continue
             slot = per_user.setdefault(username, {"uplink": None, "downlink": None})
@@ -1146,17 +1313,40 @@ class Agent:
                                                   prev.get("download", 0))
             # First sight baselines at delta 0: the counter may include
             # traffic from before the agent started.
+            # Presence means "traffic within the panel window" —
+            # honest for stats, which cannot see idle connections.
+            # Report only on real delta, timestamped at that traffic,
+            # then end once after the window. Never re-report idle
+            # presence with last_seen=now: that kept pushing the
+            # panel's 120s window forward, so users stayed "online"
+            # for ~240s after disconnecting (always-online bug).
             if up_delta or down_delta:
+                self._observe(username, up_delta, down_delta)
+            last_active = (prev or {}).get("last_active_at")
+            first_sight_active = prev is None and (
+                (slot["uplink"] or 0) > 0 or (slot["downlink"] or 0) > 0)
+            if up_delta or down_delta or first_sight_active:
+                # First sight with a non-zero cumulative counter:
+                # report presence (delta 0, no accounting) so a
+                # sustained connection is online immediately instead
+                # of after baseline + next poll + UI refresh. If it
+                # was actually idle, the ended report after the
+                # window corrects it.
+                last_active = int(now)
+            presence = last_active is not None and \
+                now - last_active <= ONLINE_WINDOW_SECONDS
+            was_present = bool((prev or {}).get("presence_reported"))
+            if (up_delta or down_delta or first_sight_active) or (was_present and not presence):
                 self._merge_outbox({
                     "external_id": f"stats:{username}"[:128],
                     "username": username,
                     "ip": "",
                     "protocol": "",
                     "started_at": (prev or {}).get("first_seen") or int(now),
-                    "last_seen_at": int(now),
+                    "last_seen_at": int(last_active),
                     "upload_delta": up_delta,
                     "download_delta": down_delta,
-                    "ended": False,
+                    "ended": not presence,
                 })
             tracked[username] = {
                 "upload": slot["uplink"] if slot["uplink"] is not None
@@ -1164,6 +1354,8 @@ class Agent:
                 "download": slot["downlink"] if slot["downlink"] is not None
                             else (prev or {}).get("download", 0),
                 "first_seen": (prev or {}).get("first_seen") or int(now),
+                "last_active_at": last_active,
+                "presence_reported": presence,
             }
         summary["v2ray_users"] = len(per_user)
         return True
@@ -1210,7 +1402,124 @@ class Agent:
             out.append(tail)
         return out
 
-    def _send_ingest(self, now, summary):
+    # -- speed-limit enforcement --------------------------------------
+    def _observe(self, username, up_delta, down_delta):
+        slot = self._observed.setdefault(username, {"up": 0, "down": 0})
+        slot["up"] += max(0, int(up_delta))
+        slot["down"] += max(0, int(down_delta))
+
+    @staticmethod
+    def _default_tc_runner(cmds):
+        for argv in cmds:
+            # "del"/"add ifb0" may legitimately fail when absent/existing.
+            tolerant = argv[1:3] == ["qdisc", "del"] or argv[:3] == ["ip", "link", "add"]
+            proc = subprocess.run(argv, capture_output=True, text=True, timeout=10)
+            if proc.returncode != 0 and not tolerant:
+                raise RuntimeError(
+                    f"{' '.join(argv[:4])}... failed: {proc.stderr.strip()[:200]}")
+
+    def _apply_tc(self, limits, summary):
+        """Returns set of usernames tc-shaped; empty when tc unavailable."""
+        if not self.cfg.tc_interface:
+            return set()
+        covered = {u for u in limits if u in self.cfg.tc_user_ips}
+        if not covered:
+            return set()
+        if not shutil.which("tc") or not shutil.which("ip"):
+            self._tc_error = "tc/ip (iproute2) not found"
+            return set()
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            self._tc_error = "tc shaping needs root"
+            return set()
+        cmds = build_tc_commands(self.cfg.tc_interface,
+                                 self.cfg.tc_user_ips, limits)
+        signature = json.dumps(cmds, sort_keys=True)
+        if signature != self.state.data.get("tc_signature"):
+            try:
+                self._tc_runner(cmds)
+            except Exception as exc:
+                self._tc_error = str(exc)[:200]
+                log.warning("tc shaping failed: %s", self._tc_error)
+                return set()
+            self.state.data["tc_signature"] = signature
+            log.info("tc shaping applied on %s for %d user(s)",
+                     self.cfg.tc_interface, len(covered))
+        self._tc_error = ""
+        summary["tc_users"] = len(covered)
+        return covered
+
+    def _enforce_speed(self, now, summary):
+        """Token-bucket policing + enforcement report for the panel."""
+        limits = self.state.data.get("speed_limits") or {}
+        buckets = self.state.data.setdefault("speed_buckets", {})
+        over_users = set()
+        for username, lim in limits.items():
+            obs = self._observed.get(username, {"up": 0, "down": 0})
+            user_buckets = buckets.setdefault(username, {})
+            for direction, kbps_key, obs_key in (
+                    ("up", "up_kbps", "up"), ("down", "down_kbps", "down")):
+                kbps = int((lim or {}).get(kbps_key) or 0)
+                if kbps <= 0:
+                    user_buckets.pop(direction, None)
+                    continue
+                bucket, over = bucket_consume(
+                    user_buckets.get(direction), kbps, obs[obs_key], now)
+                user_buckets[direction] = bucket
+                if over:
+                    over_users.add(username)
+        # Drop buckets for users whose limit was removed.
+        for username in list(buckets):
+            if username not in limits:
+                del buckets[username]
+        tc_users = self._apply_tc(limits, summary)
+        # Who can we actually enforce? tc-covered users, plus police
+        # when connections are mappable to the user.
+        mappable = set(self.cfg.inbound_user_map.values())
+        if self.state.data.get("clash_user_field_seen"):
+            mappable |= set(limits)
+        mappable |= self._mapped_users
+        enforced, unenforced = [], []
+        for username in sorted(limits):
+            if username in tc_users:
+                enforced.append(username)
+            elif self.cfg.speed_police and self.clash is not None \
+                    and username in mappable:
+                enforced.append(username)
+            else:
+                unenforced.append(username)
+        closed = 0
+        if self.cfg.speed_police and self.clash is not None and over_users:
+            for clash_id, tracked in list(self.state.data["conns"].items()):
+                username = tracked.get("username") or ""
+                if username in over_users and username not in tc_users:
+                    try:
+                        self.clash.close_connection(clash_id)
+                        closed += 1
+                    except Exception as exc:
+                        log.warning("speed police: closing connection "
+                                    "of %s failed (%s)", username, exc)
+            if closed:
+                log.info("speed police: closed %d connection(s) of "
+                         "over-limit user(s) %s", closed,
+                         ", ".join(sorted(over_users)))
+        summary["speed_over_users"] = len(over_users)
+        summary["speed_closed"] = closed
+        summary["speed_enforced"] = len(enforced)
+        summary["speed_unenforced"] = len(unenforced)
+        if unenforced:
+            log.warning("speed limit NOT enforced for %s: connections "
+                        "cannot be mapped to these users (shared inbound, "
+                        "stock sing-box) and no tc shaping covers them",
+                        ", ".join(unenforced))
+        mode = "tc+police" if tc_users and enforced else \
+            "tc" if tc_users else "police" if enforced else "none"
+        detail = self._tc_error
+        if unenforced and not detail:
+            detail = "unmapped connections on shared inbounds"
+        return {"mode": mode, "enforced_users": enforced,
+                "unenforced_users": unenforced, "detail": detail}
+
+    def _send_ingest(self, now, summary, enforcement=None):
         """Send outbox (or an empty heartbeat to fetch the disconnect
         list). Returns disconnect list from the panel, or []."""
         if now < self.panel_next_try:
@@ -1235,8 +1544,11 @@ class Agent:
         for chunk in chunks:
             chunk_ids = {e["external_id"] for e in chunk}
             try:
+                payload_out = {"connections": chunk}
+                if enforcement is not None:
+                    payload_out["enforcement"] = enforcement
                 status, _h, data = self._panel_post(
-                    "/api/telemetry/ingest", {"connections": chunk})
+                    "/api/telemetry/ingest", payload_out)
             except ConnectFailed as exc:
                 log.warning("panel connect failed (%s); %d entr(ies) kept "
                             "in outbox for retry", exc, len(outbox))
@@ -1265,6 +1577,13 @@ class Agent:
                     if pieces_remaining[external_id] <= 0:
                         outbox.pop(external_id, None)
                 disconnect = payload.get("disconnect") or []
+                if isinstance(payload.get("speed_limits"), list):
+                    self.state.data["speed_limits"] = {
+                        str(e.get("username")): {
+                            "up_kbps": int(e.get("up_kbps") or 0),
+                            "down_kbps": int(e.get("down_kbps") or 0)}
+                        for e in payload["speed_limits"]
+                        if isinstance(e, dict) and e.get("username")}
                 rejected = payload.get("rejected_usernames") or []
                 if rejected and rejected != self.state.data["last_rejected"]:
                     log.warning("panel rejected unknown username(s) %s "
@@ -1272,6 +1591,10 @@ class Agent:
                                 "not accounted). Fix the mapping or create "
                                 "the user.", ", ".join(rejected))
                 self.state.data["last_rejected"] = rejected
+                known_rejected = self.state.data.setdefault("rejected_mapped", [])
+                for name in rejected:
+                    if name not in known_rejected:
+                        known_rejected.append(name)
                 summary["accepted"] = summary.get("accepted", 0) + int(payload.get("accepted") or 0)
                 summary["rejected"] = summary.get("rejected", 0) + int(payload.get("rejected") or 0)
                 self.panel_backoff = 0.0
@@ -1478,8 +1801,11 @@ class Agent:
         if use_v2ray:
             self._poll_v2ray(now, summary)
         self._cap_outbox()
+        enforcement = self._enforce_speed(now, summary)
+        self._observed = {}
+        self._mapped_users = set()
         self.state.save()  # outbox durable before sending
-        disconnect = self._send_ingest(now, summary)
+        disconnect = self._send_ingest(now, summary, enforcement)
         self._process_disconnects(disconnect, live_ids, summary)
         self._verify_pending_disconnects(summary)
         self._send_acks(now, summary)

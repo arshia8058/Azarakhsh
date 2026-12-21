@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import QRCode from 'qrcode';
 import { useI18n } from './i18n';
 
-export function useFetch<T>(fn: () => Promise<T>, deps: any[] = []) {
+export function useFetch<T>(fn: () => Promise<T>, deps: any[] = [], refreshMs = 0) {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -14,6 +14,14 @@ export function useFetch<T>(fn: () => Promise<T>, deps: any[] = []) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, deps);
   useEffect(() => { reload(); }, [reload]);
+  // Live pages (online/offline, dashboard) must not freeze on the
+  // first snapshot: re-fetch quietly on an interval when asked.
+  useEffect(() => {
+    if (!refreshMs) return;
+    const id = setInterval(() => { fn().then(setData).catch(() => {}); }, refreshMs);
+    return () => clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshMs, ...deps]);
   return { data, error, loading, reload, setData };
 }
 

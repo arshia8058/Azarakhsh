@@ -145,3 +145,51 @@ rejected — sing-box has no xhttp) or `?engine=xray` (all transports
 + reality). Reality needs `extra.reality_public_key` for links and
 `extra.reality_private_key`+`reality_short_id` for the core; the
 private key is masked in list/create/update responses.
+
+Inbound `extra.public_port`/`extra.public_host` set the client-facing
+endpoint when the core listens behind a reverse proxy (e.g. listen
+11001, clients dial domain:443); `extra.tls_mode="proxy"` means the
+proxy terminates TLS and the core inbound stays plain. The generated
+sing-box config includes loopback `clash_api` + `v2ray_api` stats so
+regenerating it does not drop telemetry/presence. Mock/unit tests are
+never claimed as real protocol proof; phone tests decide.
+
+Host sync must use `scripts/sync_inbounds.py`, which fetches the
+config from the panel API (credentials decrypted server-side) and
+refuses to write if any `enc:` ciphertext appears. Never build
+singbox.json by reading credentials from the panel DB directly —
+they are encrypted at rest, and copying ciphertext broke auth for
+every TCP protocol on 2026-12-20 while WireGuard kept working.
+VMess links carry `aid=0` + `scy=aes-128-gcm` (AEAD); the sing-box
+inbound user field is spelled `alterId` (`alter_id` is rejected).
+
+## MTProto shared secret + sponsor channel
+
+mtg serves exactly ONE secret: per-user MTProto secrets can never
+match the core (this was the "Telegram proxy doesn't work" root
+cause). The panel keeps one shared secret (`proto_mtproto_secret`,
+encrypted at rest, auto-generated, rotatable via
+`PUT /api/protocols/mtproto` `settings.mtproto_secret`); every
+user's `tg://proxy` link uses it, FakeTLS form `ee<secret><hex(sni)>`
+when `settings.sni` is set. `GET /api/protocols/mtproto/server-config`
+returns the mtg shape plus ready `mtg_config_toml`.
+
+Sponsor channel: set `settings.sponsor_channel` (@channel, panel
+display) and `settings.adtag` (32 hex from @MTProxybot, which binds
+the channel to the proxy). The adtag is emitted into the mtg TOML;
+without it `sponsor_active=false` and Telegram shows no channel —
+the panel never claims a sponsor that is not configured. Deploy:
+write the TOML to the mtg config path, restart mtg, keep nginx
+stream SNI routing for the FakeTLS domain to mtg's port.
+
+## Shadowsocks WS fallback (Iran)
+Direct SS TCP to IP:port can be blocked/no-response on Iranian ISPs
+while the panel domain:443 works. The panel auto-ensures a second
+`shadowsocks-ws` inbound (ws+tls, path `/vireon-ss`, public
+domain:443, name "WS") next to the direct SS inbound, so every
+subscription carries both `Shadowsocks` (direct) and
+`Shadowsocks WS` (v2ray-plugin over WSS). Host side: nginx
+`location /vireon-ss` proxies WebSocket upgrades to the
+ss_ws_bridge on 127.0.0.1:11005, which forwards to the direct SS
+inbound. Bridge inbounds are excluded from generated sing-box/xray
+config and reported under `bridges` in the config API response.

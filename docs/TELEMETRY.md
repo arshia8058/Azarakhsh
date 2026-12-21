@@ -123,3 +123,34 @@ Clash API are unverified.
   `status: "unknown"`, `days_left: null`. Alert when < 14 days.
 - `GET /api/server/logs?lines=&q=&level=` — substring + level
   (`error|warn|info|debug|trace`) filtering of the panel log tail.
+
+
+## Speed limits (per-user upload/download)
+
+Panel users carry `speed_limit_up_kbps` / `speed_limit_down_kbps`
+(0 = unlimited; UI/API also accept fractional Mbps). **sing-box has
+no native per-user rate limit** (only Hysteria2 inbound
+`up_mbps`/`down_mbps`, and Hysteria2 was removed from Vireon), so
+enforcement is agent-side and reported honestly:
+
+- Ingest response carries `speed_limits: [{username, up_kbps,
+  down_kbps}]` for enabled limited users.
+- Ingest request may carry `enforcement: {mode, enforced_users[],
+  unenforced_users[], detail}`. The panel stores it with a timestamp;
+  user JSON `speed_enforcement` is `unlimited` | `active` |
+  `not_enforced` | `unknown` (no report, or report older than 300s).
+  The UI shows not-enforced/unknown in amber — a limit is never
+  displayed as active unless the agent says it enforces it.
+
+Agent modes:
+
+| mode | mechanism | works for | does not work for |
+|---|---|---|---|
+| `police` (default) | token bucket per user/direction from observed deltas; over-budget users' live Clash connections are closed and new ones closed while in debt, capping the average rate. Burst allowance max(128 KiB, 5s of rate); smaller `VIREON_POLL_SECONDS` (e.g. 5) tightens bursts | VLESS/VMess/Trojan/Shadowsocks when connections are user-mappable (`metadata.user` build or per-user inbound map) | shared inbounds on stock sing-box (user unidentifiable → reported `not_enforced`); MTProto (separate process); WireGuard endpoint flows not exposed per-user in Clash |
+| `tc` (opt-in) | HTB shaping per peer IP: egress on `VIREON_TC_INTERFACE` = download, ingress via ifb0 = upload; needs root + iproute2 | kernel WireGuard / TUN with known peer IPs (`VIREON_TC_USER_IPS`) | sing-box userspace WireGuard endpoint (no kernel interface), WS/TLS proxy flows behind nginx, Altare sandbox (no root/net admin) |
+
+On the Altare sandbox (shared inbounds, stock sing-box Clash API,
+no root) speed limits are therefore stored and shown, but reported
+`not_enforced` until connections become user-mappable (per-user
+inbounds or a `metadata.user` core build) — the panel says so
+instead of pretending.

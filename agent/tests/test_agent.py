@@ -41,6 +41,8 @@ class MockPanel:
     def __init__(self):
         self.mode = "ok"           # ok | unauthorized | error500 | drop
         self.disconnect = []
+        self.speed_limits = []
+        self.enforcements = []
         self.rejected_usernames = []
         self.ingests = []          # list of connection-entry lists
         self.acks = []
@@ -81,6 +83,8 @@ class MockPanel:
                 if self.path == "/api/telemetry/ingest":
                     conns = payload.get("connections", [])
                     outer.ingests.append(conns)
+                    if "enforcement" in payload:
+                        outer.enforcements.append(payload["enforcement"])
                     rejected = [c for c in conns
                                 if c["username"] in outer.rejected_usernames]
                     return self._reply(200, {
@@ -90,6 +94,7 @@ class MockPanel:
                         "rejected_usernames": sorted(
                             {c["username"] for c in rejected}),
                         "disconnect": outer.disconnect,
+                        "speed_limits": outer.speed_limits,
                         "server_time": 0,
                     })
                 if self.path == "/api/telemetry/ack":
@@ -433,11 +438,68 @@ class TestV2RayStats(AgentTestBase):
         self.assertEqual(self.panel.total_delta("alice"), (600, 900))
         stats_entries = [e for e in self.panel.all_entries()
                          if e["external_id"] == "stats:alice"]
-        self.assertEqual(len(stats_entries), 1)
+        # first-sight presence (delta 0) + traffic delta entry
+        self.assertEqual(len(stats_entries), 2)
         counters[0] = {"user>>>alice>>>traffic>>>uplink": 50,   # core restart
                        "user>>>alice>>>traffic>>>downlink": 60}
         agent.cycle(now=1040)
         self.assertEqual(self.panel.total_delta("alice"), (650, 960))
+
+    def test_stats_presence_idle_then_ends(self):
+        # Presence = traffic within the window. Idle polls must NOT
+        # re-report with a fresh last_seen (that pinned users online
+        # ~240s after disconnect); end exactly once after the window.
+        counters = [{"user>>>alice>>>traffic>>>uplink": 100,
+                     "user>>>alice>>>traffic>>>downlink": 100}]
+        agent = self.make_stats_agent(counters)
+        agent.cycle(now=1000)  # baseline
+        counters[0] = {"user>>>alice>>>traffic>>>uplink": 300,
+                       "user>>>alice>>>traffic>>>downlink": 300}
+        agent.cycle(now=1020)  # traffic: presence starts
+        agent.cycle(now=1080)  # idle 60s: no re-report
+        agent.cycle(now=1140)  # idle 120s: still no re-report
+        entries = [e for e in self.panel.all_entries()
+                   if e["external_id"] == "stats:alice"]
+        self.assertEqual([e["last_seen_at"] for e in entries], [1000, 1020])
+        self.assertTrue(all(not e["ended"] for e in entries))
+        self.assertEqual(self.panel.total_delta("alice"), (200, 200))
+        agent.cycle(now=1200)  # idle 180s: ended once
+        agent.cycle(now=1260)  # no repeat
+        entries = [e for e in self.panel.all_entries()
+                   if e["external_id"] == "stats:alice"]
+        self.assertEqual(len(entries), 3)
+        self.assertTrue(entries[-1]["ended"])
+        self.assertEqual(entries[-1]["last_seen_at"], 1020)
+
+    def test_stats_first_sight_presence_and_stale_map_retry(self):
+        # First sight with non-zero counters reports presence at once
+        # (delta 0 accounting), so sustained traffic shows online
+        # without waiting baseline+poll+UI refresh.
+        counters = [{"user>>>alice>>>traffic>>>uplink": 5000,
+                     "user>>>alice>>>traffic>>>downlink": 9000}]
+        agent = self.make_stats_agent(counters)
+        agent.cycle(now=1000)
+        entries = [e for e in self.panel.all_entries()
+                   if e["external_id"] == "stats:alice"]
+        self.assertEqual(len(entries), 1)
+        self.assertFalse(entries[0]["ended"])
+        self.assertEqual(entries[0]["last_seen_at"], 1000)
+        self.assertEqual(self.panel.total_delta("alice"), (0, 0))
+        # Stale reverse username_map (alice->user9) rejected by panel:
+        # next cycle must fall back to the raw stats name.
+        counters2 = [{"user>>>alice>>>traffic>>>uplink": 100,
+                      "user>>>alice>>>traffic>>>downlink": 100}]
+        agent2 = self.make_stats_agent(
+            counters2, username_map={"alice": "user9"})
+        self.panel.rejected_usernames = ["user9"]
+        agent2.cycle(now=1000)  # baseline; heartbeat learns rejection? no:
+        # first-sight presence goes out as user9 and is rejected
+        counters2[0] = {"user>>>alice>>>traffic>>>uplink": 400,
+                        "user>>>alice>>>traffic>>>downlink": 400}
+        agent2.cycle(now=1020)
+        names = [e["username"] for e in self.panel.all_entries()
+                 if e["external_id"].startswith("stats:")]
+        self.assertIn("alice", names)
 
     def test_stats_poll_failure_defers_without_loss(self):
         counters = [{"user>>>alice>>>traffic>>>uplink": 100,
@@ -621,3 +683,89 @@ class TestConfig(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSpeedLimits(AgentTestBase):
+    def test_bucket_math(self):
+        # 800 kbps = 100_000 B/s; burst = max(128KiB, 5s) = 500_000.
+        bucket, over = va.bucket_consume(None, 800, 400_000, now=1000)
+        self.assertFalse(over)
+        bucket, over = va.bucket_consume(bucket, 800, 200_000, now=1000)
+        self.assertTrue(over)  # 600k > 500k burst
+        # Debt refills at rate: after 1s still over with no traffic...
+        bucket, over = va.bucket_consume(bucket, 800, 0, now=1000.5)
+        self.assertTrue(over)
+        # ...after enough time it recovers.
+        bucket, over = va.bucket_consume(bucket, 800, 0, now=1003)
+        self.assertFalse(over)
+        # Unlimited never over.
+        self.assertEqual(va.bucket_consume(None, 0, 10**9, now=0), (None, False))
+
+    def test_police_closes_over_limit_mapped_user(self):
+        self.panel.speed_limits = [
+            {"username": "alice", "up_kbps": 0, "down_kbps": 800}]
+        self.clash.connections = [clash_conn(user="alice", down=0)]
+        agent = self.make_agent()
+        agent.cycle(now=1000)  # learns limits, baseline
+        self.assertEqual(self.clash.deleted, [])
+        # 2 MB in one poll >> 500 KB burst at 800 kbps.
+        self.clash.connections = [clash_conn(user="alice", down=2_000_000)]
+        summary = agent.cycle(now=1020)
+        self.assertEqual(self.clash.deleted, ["conn-1"])
+        self.assertEqual(summary["speed_closed"], 1)
+        report = self.panel.enforcements[-1]
+        self.assertEqual(report["enforced_users"], ["alice"])
+        self.assertEqual(report["unenforced_users"], [])
+
+    def test_unmapped_shared_inbound_reported_unenforced(self):
+        self.panel.speed_limits = [
+            {"username": "alice", "up_kbps": 800, "down_kbps": 800}]
+        # Stock sing-box: no user field, no inbound map.
+        self.clash.connections = [clash_conn(user=None, down=5_000_000)]
+        agent = self.make_agent()
+        agent.cycle(now=1000)
+        agent.cycle(now=1020)
+        report = self.panel.enforcements[-1]
+        self.assertEqual(report["mode"], "none")
+        self.assertEqual(report["unenforced_users"], ["alice"])
+        self.assertEqual(self.clash.deleted, [])  # never guess whose conn
+
+    def test_tc_commands_shape_peer_ip_both_directions(self):
+        cmds = va.build_tc_commands(
+            "wg0", {"alice": "10.66.0.2", "bob": "bad-ip"},
+            {"alice": {"up_kbps": 1000, "down_kbps": 5000},
+             "bob": {"up_kbps": 1000, "down_kbps": 1000},
+             "carol": {"up_kbps": 1000, "down_kbps": 1000}})
+        flat = [" ".join(c) for c in cmds]
+        self.assertTrue(any("dev wg0" in c and "5000kbit" in c for c in flat))
+        self.assertTrue(any("match ip dst 10.66.0.2/32" in c for c in flat))
+        self.assertTrue(any("dev ifb0" in c and "1000kbit" in c for c in flat))
+        self.assertTrue(any("match ip src 10.66.0.2/32" in c for c in flat))
+        self.assertFalse(any("bad-ip" in c for c in flat))
+
+    def test_tc_applied_via_runner_and_reported(self):
+        applied = []
+        self.panel.speed_limits = [
+            {"username": "alice", "up_kbps": 1000, "down_kbps": 5000}]
+        cfg = va.Config(panel_url=self.panel.url, ingest_token=TOKEN,
+                        clash_url=self.clash.url,
+                        state_file=os.path.join(self.tmp.name, "state.json"),
+                        tc_interface="wg0",
+                        tc_user_ips={"alice": "10.66.0.2"})
+        agent = va.Agent(cfg, tc_runner=lambda cmds: applied.append(cmds))
+        # Pretend tc exists and we are root.
+        orig_which, orig_euid = va.shutil.which, getattr(va.os, "geteuid", None)
+        va.shutil.which = lambda name: "/usr/sbin/" + name
+        va.os.geteuid = lambda: 0
+        try:
+            agent.cycle(now=1000)   # learns limits
+            agent.cycle(now=1020)   # applies tc
+            agent.cycle(now=1040)   # signature unchanged: no reapply
+        finally:
+            va.shutil.which = orig_which
+            if orig_euid is not None:
+                va.os.geteuid = orig_euid
+        self.assertEqual(len(applied), 1)
+        report = self.panel.enforcements[-1]
+        self.assertEqual(report["enforced_users"], ["alice"])
+        self.assertIn("tc", report["mode"])

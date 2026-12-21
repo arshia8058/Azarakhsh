@@ -102,6 +102,15 @@ pub fn client_link(protocol: &str, credential: &str, extra: &Value, ctx: &LinkCt
     let reality_q = if security == "reality" {
         format!("&fp=chrome&pbk={}&sid={}", urlencode(ctx.reality_public_key), urlencode(ctx.reality_short_id))
     } else { String::new() };
+    // Iran/DPI: a bare Go TLS ClientHello is fingerprinted and reset
+    // on some ISPs (configs show -1ms while UDP WireGuard works).
+    // fp=chrome (uTLS) makes the handshake look like Chrome; ws over
+    // TLS must pin alpn=http/1.1 or some clients/proxies negotiate
+    // h2 and the WebSocket upgrade dies.
+    let fp_q = if security == "tls" { "&fp=chrome" } else { "" };
+    let alpn_q = if security == "tls" && matches!(transport, "ws" | "httpupgrade" | "xhttp") {
+        "&alpn=http%2F1.1"
+    } else { "" };
     if protocol == "shadowsocks" {
         // SIP002: plain SS is tcp+none; SS-over-WebSocket rides the
         // v2ray-plugin (plugin=...), anything else would emit a link
@@ -114,15 +123,24 @@ pub fn client_link(protocol: &str, credential: &str, extra: &Value, ctx: &LinkCt
         }
     }
     Ok(match protocol {
-        "vless" => format!("vless://{credential}@{h}:{p}?encryption=none&security={security}&type={transport}{sni_q}{reality_q}{host_q}{path_q}#{name}"),
+        "vless" => format!("vless://{credential}@{h}:{p}?encryption=none&security={security}&type={transport}{sni_q}{reality_q}{fp_q}{alpn_q}{host_q}{path_q}#{name}"),
         "vmess" => {
             let cfg = json!({"v":"2","ps":ctx.name,"add":h,"port":p.to_string(),"id":credential,
-                "aid":"0","scy":"auto","net":transport,"type":"none","host":h,"path":ctx.path,
+                // aid=0 selects VMess AEAD; scy must be explicit:
+                // "auto" is resolved differently per client (some
+                // pick none/chacha) and sing-box AEAD inbound then
+                // rejects the header ("bad request"). aes-128-gcm is
+                // supported by sing-box, Xray and v2rayNG alike
+                // (verified locally sing-box<->sing-box and
+                // Xray-client -> sing-box, ws transport).
+                "aid":"0","scy":"aes-128-gcm","net":transport,"type":"none","host":h,"path":ctx.path,
                 "tls": if security == "tls" { "tls" } else { "" },
-                "sni": if security == "tls" { if ctx.sni.is_empty() { h } else { ctx.sni } } else { "" }});
+                "sni": if security == "tls" { if ctx.sni.is_empty() { h } else { ctx.sni } } else { "" },
+                "fp": if security == "tls" { "chrome" } else { "" },
+                "alpn": if security == "tls" && transport == "ws" { "http/1.1" } else { "" }});
             format!("vmess://{}", B64.encode(cfg.to_string()))
         }
-        "trojan" => format!("trojan://{}@{h}:{p}?security={security}&type={transport}{sni_q}{reality_q}{host_q}{path_q}#{name}", urlencode(credential)),
+        "trojan" => format!("trojan://{}@{h}:{p}?security={security}&type={transport}{sni_q}{reality_q}{fp_q}{alpn_q}{host_q}{path_q}#{name}", urlencode(credential)),
         "shadowsocks" => {
             let method = extra.get("method").and_then(|v| v.as_str()).unwrap_or(SS_METHOD);
             let userinfo = URL_SAFE_NO_PAD.encode(format!("{method}:{credential}"));
@@ -199,10 +217,7 @@ pub fn client_link(protocol: &str, credential: &str, extra: &Value, ctx: &LinkCt
             // hex(SNI domain); a bare 32hex secret only works in plain
             // mode and Telegram silently fails against a FakeTLS core.
             // When an SNI is configured, emit the FakeTLS form.
-            let secret = if ctx.sni.is_empty() { credential.to_string() } else {
-                format!("ee{credential}{}", ctx.sni.bytes()
-                    .map(|b| format!("{b:02x}")).collect::<String>())
-            };
+            let secret = mtproto_full_secret(credential, ctx.sni);
             format!("tg://proxy?server={h}&port={p}&secret={secret}")
         }
         _ => return Err(format!("unknown protocol {protocol}")),
@@ -226,6 +241,25 @@ pub fn wireguard_client_config(credential: &str, extra: &Value, ctx: &LinkCtx) -
         if ctx.mtu > 0 { ctx.mtu } else { 1280 },
         ctx.wg_server_public, ctx.host, ctx.port,
         if ctx.keepalive > 0 { ctx.keepalive } else { 25 })
+}
+
+/// Full MTProto secret for links/mtg: FakeTLS `ee<32hex><hex(sni)>`
+/// when an SNI is set, else the plain 32hex secret.
+pub fn mtproto_full_secret(secret: &str, sni: &str) -> String {
+    if sni.is_empty() { secret.to_string() } else {
+        format!("ee{secret}{}", sni.bytes().map(|b| format!("{b:02x}")).collect::<String>())
+    }
+}
+
+/// Ready-to-use mtg v2 config.toml. Sponsor channel appears only via
+/// adtag (bound to the channel in @MTProxybot); without adtag no
+/// sponsor line is emitted — never claim a sponsor that is not set.
+pub fn mtg_config_toml(port: i64, full_secret: &str, adtag: &str) -> String {
+    let mut out = format!("secret = \"{full_secret}\"\nbind-to = \"0.0.0.0:{port}\"\n");
+    if settings::valid_adtag(adtag) {
+        out.push_str(&format!("adtag = \"{}\"\n", adtag.to_ascii_lowercase()));
+    }
+    out
 }
 
 pub struct ServerUser {
@@ -280,8 +314,21 @@ pub fn server_config_with_settings(protocol: &str, port: i64, users: &[ServerUse
                 "public_key": u.extra.get("public_key").and_then(|v| v.as_str()).unwrap_or(""),
                 "allowed_ips": [u.extra.get("address").and_then(|v| v.as_str()).unwrap_or("10.66.0.2/32")],
             })).collect::<Vec<_>>() }),
-        "mtproto" => json!({"type": "mtproto", "tag": "mtproto-in", "listen": "::", "listen_port": port,
-            "users": users.iter().map(|u| json!({"name": u.username, "secret": u.credential})).collect::<Vec<_>>() }),
+        "mtproto" => {
+            // mtg serves ONE shared secret (+ optional sponsor adtag);
+            // a per-user users[] list is a shape no MTProto core reads.
+            let (secret, adtag, sponsor) = match ps {
+                Some(ps) => (ps.mtproto_secret.clone(), ps.adtag.clone(), ps.sponsor_channel.clone()),
+                None => (String::new(), String::new(), String::new()),
+            };
+            let sni = ps.map(|p| p.sni.clone()).unwrap_or_default();
+            let full = mtproto_full_secret(&secret, &sni);
+            json!({"type": "mtproto", "tag": "mtproto-in", "listen": "::", "listen_port": port,
+                "engine": "mtg", "secret": full, "sni": sni,
+                "adtag": adtag, "sponsor_channel": sponsor,
+                "sponsor_active": settings::valid_adtag(&adtag),
+                "mtg_config_toml": mtg_config_toml(port, &full, &adtag) })
+        }
         _ => return Err(format!("unknown protocol {protocol}")),
     };
     if let Some(ps) = ps {
@@ -392,7 +439,19 @@ pub fn validate_server_config(protocol: &str, cfg: &Value) -> Result<(), String>
     if ty != expected { return Err(format!("type mismatch: {ty} != {expected}")); }
     let port = cfg.get("listen_port").and_then(|v| v.as_i64()).ok_or("missing listen_port")?;
     if !(1..=65535).contains(&port) { return Err("port out of range".into()); }
-    if protocol == "wireguard" {
+    if protocol == "mtproto" {
+        // mtg: one shared secret + ready TOML; never per-user secrets.
+        if cfg.get("engine").and_then(|v| v.as_str()) != Some("mtg") {
+            return Err("mtproto engine must be mtg".into());
+        }
+        let toml = cfg.get("mtg_config_toml").and_then(|v| v.as_str()).unwrap_or("");
+        if !toml.contains("secret = \"") || !toml.contains("bind-to = \"0.0.0.0:") {
+            return Err("mtproto mtg_config_toml missing secret/bind-to".into());
+        }
+        if cfg.get("users").is_some() {
+            return Err("mtproto config must not carry per-user entries".into());
+        }
+    } else if protocol == "wireguard" {
         if cfg.get("private_key").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
             return Err("missing private_key".into());
         }
@@ -472,6 +531,12 @@ pub struct ProtocolSettingsBody {
     #[serde(alias = "obfs-password")]
     pub obfs_password: Option<String>,
     pub wg_ws: Option<bool>,
+    /// MTProto sponsor adtag (@MTProxybot); "" clears.
+    pub adtag: Option<String>,
+    /// MTProto sponsor channel display name/@username; "" clears.
+    pub sponsor_channel: Option<String>,
+    /// MTProto shared secret rotation (32 hex); omit = keep.
+    pub mtproto_secret: Option<String>,
 }
 
 /// PUT /api/protocols/{protocol} — persist enabled + settings in the
@@ -509,6 +574,9 @@ pub async fn update_protocol(
     let down_mbps = nested.down_mbps.or(body.flat.down_mbps);
     let obfs_password = pick(nested.obfs_password, body.flat.obfs_password);
     let wg_ws = nested.wg_ws.or(body.flat.wg_ws);
+    let adtag = pick(nested.adtag, body.flat.adtag);
+    let sponsor_channel = pick(nested.sponsor_channel, body.flat.sponsor_channel);
+    let mtproto_secret = pick(nested.mtproto_secret, body.flat.mtproto_secret);
 
     let sync = (enabled, port, transport.clone(), security.clone(), path.clone(), host.clone(), sni.clone());
     let pool = state.pool().await;
@@ -606,6 +674,30 @@ pub async fn update_protocol(
         settings::set(&pool, &format!("proto_{protocol}_wg_ws"),
             if v { "1" } else { "0" }).await?;
     }
+    if let Some(v) = adtag {
+        let v = v.trim();
+        if !v.is_empty() && !settings::valid_adtag(v) {
+            return Err(ApiError::bad("adtag must be 32 hex chars (from @MTProxybot)"));
+        }
+        settings::set(&pool, &format!("proto_{protocol}_adtag"),
+            &v.to_ascii_lowercase()).await?;
+    }
+    if let Some(v) = sponsor_channel {
+        let v = v.trim();
+        if v.len() > 64 || v.contains(char::is_whitespace) {
+            return Err(ApiError::bad("invalid sponsor_channel"));
+        }
+        settings::set(&pool, &format!("proto_{protocol}_sponsor_channel"), v).await?;
+    }
+    if let Some(v) = mtproto_secret {
+        let v = v.trim();
+        if !settings::valid_mtproto_secret(v) {
+            return Err(ApiError::bad("mtproto_secret must be 32 hex chars"));
+        }
+        let stored = secrets::encrypt_secret(&v.to_ascii_lowercase())
+            .map_err(ApiError::internal)?;
+        settings::set(&pool, &format!("proto_{protocol}_secret"), &stored).await?;
+    }
     // Keep the seeded/default inbound in sync with legacy protocol
     // settings so links reflect either UI.
     if crate::inbounds::INBOUND_PROTOCOLS.contains(&protocol.as_str()) {
@@ -654,7 +746,11 @@ pub async fn get_server_config(
     // Never hand the WG server private key back over the API.
     let mut public = cfg.clone();
     if protocol == "wireguard" { public["private_key"] = json!("***"); }
-    Ok(Json(json!({"protocol": protocol, "config": public})))
+    let mut body = json!({"protocol": protocol, "config": public});
+    if protocol == "mtproto" {
+        body["mtg_config_toml"] = body["config"]["mtg_config_toml"].clone();
+    }
+    Ok(Json(body))
 }
 
 /// GET /api/protocols/diagnostics — per-protocol real state: settings,
@@ -686,6 +782,12 @@ pub async fn diagnostics(State(state): State<crate::AppState>) -> ApiResult<Json
         }
         if *p == "wireguard" && ps.wg_ws {
             warnings.push("wireguard wg_ws on: requires server-side WebSocket tunnel endpoint (wstunnel) forwarding to the WG UDP port; plain UDP endpoint alone will not connect".into());
+        }
+        if *p == "mtproto" && ps.mtproto_secret.is_empty() {
+            warnings.push("mtproto shared secret not configured: tg:// links cannot match the mtg core".into());
+        }
+        if *p == "mtproto" && !ps.sponsor_channel.is_empty() && ps.adtag.is_empty() {
+            warnings.push("sponsor channel set but no adtag: Telegram will not show it until the @MTProxybot adtag is saved".into());
         }
         if *p == "mtproto" && ps.sni.is_empty() {
             warnings.push("mtproto has no SNI: plain secret form; set sni for mtg FakeTLS cores".into());
@@ -782,6 +884,52 @@ mod tests {
                 transport: "", security: "", path: "", sni: "", insecure: true, pinned_ca256: "", mtu: 1280, keepalive: 25, dns: "1.1.1.1", up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: false, reality_public_key: "", reality_short_id: "" };
             assert!(client_link(proto, cred, extra, &ctx).unwrap().starts_with(pre), "{proto}");
         }
+    }
+    #[test]
+    fn ws_tls_links_carry_chrome_fp_and_http11_alpn() {
+        // Iran/DPI: ws/tls links need fp=chrome + alpn=http/1.1 or
+        // strict clients/ISPs reset them (-1ms) while WG works.
+        for proto in ["vless", "trojan"] {
+            let ctx = LinkCtx { host: "panel.example.com", port: 443, name: "bob",
+                wg_server_public: "", transport: "ws", security: "tls",
+                path: "/vireon-ws", sni: "", insecure: false, pinned_ca256: "",
+                mtu: 1280, keepalive: 25, dns: "1.1.1.1", up_mbps: 0, down_mbps: 0,
+                obfs_password: "", wg_ws: false, reality_public_key: "", reality_short_id: "" };
+            let cred = if proto == "vless" { "11111111-2222-3333-4444-555555555555" } else { "secretpw" };
+            let link = client_link(proto, cred, &json!({}), &ctx).unwrap();
+            for want in ["security=tls", "type=ws", "sni=panel.example.com",
+                         "host=panel.example.com", "path=%2Fvireon-ws",
+                         "fp=chrome", "alpn=http%2F1.1"] {
+                assert!(link.contains(want), "{proto} missing {want}: {link}");
+            }
+        }
+        let ctx = LinkCtx { host: "panel.example.com", port: 443, name: "bob",
+            wg_server_public: "", transport: "ws", security: "tls",
+            path: "/vireon-ws", sni: "", insecure: false, pinned_ca256: "",
+            mtu: 1280, keepalive: 25, dns: "1.1.1.1", up_mbps: 0, down_mbps: 0,
+            obfs_password: "", wg_ws: false, reality_public_key: "", reality_short_id: "" };
+        let link = client_link("vmess", "11111111-2222-3333-4444-555555555555", &json!({}), &ctx).unwrap();
+        let cfg: Value = serde_json::from_slice(
+            &B64.decode(link.trim_start_matches("vmess://")).unwrap()).unwrap();
+        // VMess AEAD contract with sing-box core: aid=0 + explicit
+        // aes-128-gcm (scy=auto/none resolved inconsistently by
+        // clients and sing-box rejected the header).
+        assert_eq!(cfg["aid"], "0");
+        assert_eq!(cfg["scy"], "aes-128-gcm");
+        assert_eq!(cfg["net"], "ws");
+        let server = server_config("vmess", 11002,
+            &[ServerUser { username: "a".into(),
+                credential: "11111111-2222-3333-4444-555555555555".into(),
+                extra: json!({}) }], "").unwrap();
+        // sing-box spelling is alterId; alter_id is an unknown field
+        // and sing-box refuses to start (verified with sing-box check).
+        assert_eq!(server["users"][0]["alterId"], 0);
+        assert!(server["users"][0].get("alter_id").is_none());
+        assert_eq!(cfg["fp"], "chrome");
+        assert_eq!(cfg["alpn"], "http/1.1");
+        assert_eq!(cfg["host"], "panel.example.com");
+        assert_eq!(cfg["sni"], "panel.example.com");
+        assert_eq!(cfg["path"], "/vireon-ws");
     }
     #[test]
     fn command_allowlist() {
@@ -921,6 +1069,15 @@ mod tests {
         validate_link("vless", &link).unwrap();
     }
     #[test]
+    #[test]
+    fn mtg_toml_sponsor_only_with_adtag() {
+        let full = mtproto_full_secret("0123456789abcdef0123456789abcdef", "dl.google.com");
+        assert!(full.starts_with("ee0123456789abcdef0123456789abcdef"));
+        let no = mtg_config_toml(25167, &full, "");
+        assert!(no.contains("bind-to = \"0.0.0.0:25167\"") && !no.contains("adtag"));
+        let yes = mtg_config_toml(25167, &full, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+        assert!(yes.contains("adtag = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""));
+    }
     fn audit_mtproto_faketls_hy2_bw_ws_server_config() {
         let base = LinkCtx { host: "203.0.113.10", port: 25167, name: "x",
             wg_server_public: "", transport: "", security: "", path: "",

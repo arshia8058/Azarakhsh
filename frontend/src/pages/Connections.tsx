@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { api, unwrap, listOf, pick, fmtBytes, fmtDate } from '../lib/api';
 import { useI18n } from '../lib/i18n';
-import { Badge, btnDanger, btnGhost, Card, CopyBtn, Empty, ErrorBox, input, Spinner, useFetch } from '../lib/ui';
+import { Badge, btnDanger, btnGhost, Card, Confirm, CopyBtn, Empty, ErrorBox, input, Spinner, useFetch } from '../lib/ui';
 
 export function ConnectionTable({ rows, onDisconnect }: {
   rows: any[]; onDisconnect?: (id: number) => void;
@@ -26,7 +26,7 @@ export function ConnectionTable({ rows, onDisconnect }: {
           <td className="p-3 whitespace-nowrap text-muted">{fmtDate(r.last_seen_at, locale)}</td>
           <td className="p-3 tabular-nums whitespace-nowrap" dir="ltr">
             ↓ {fmtBytes(r.download_bytes, locale)} · ↑ {fmtBytes(r.upload_bytes, locale)}</td>
-          <td className="p-3"><Badge value={r.online ? 'online' : String(r.status ?? 'unknown')} /></td>
+          <td className="p-3"><Badge value={r.online ? 'online' : r.ended_at ? 'ended' : 'offline'} /></td>
           <td className="p-3">
             {onDisconnect && !r.ended_at && r.status !== 'disconnect_requested' &&
               <button className={`${btnDanger} !px-2.5 !py-1.5 text-xs`}
@@ -46,11 +46,12 @@ export default function Connections({ role = 'owner' }: { role?: string }) {
   const [search, setSearch] = useState('');
   const [token, setToken] = useState<string | null>(null);
   const [notice, setNotice] = useState('');
+  const [confirmRotate, setConfirmRotate] = useState(false);
   const { data, error, loading, reload } = useFetch(async () => {
     const q = new URLSearchParams({ status: filter, limit: '200' });
     if (search.trim()) q.set('search', search.trim());
     return unwrap(await api.get(`/connections?${q}`));
-  }, [filter, search]);
+  }, [filter, search], 30000);
   const rows = listOf(data ?? {});
   const disconnect = async (id: number) => {
     try {
@@ -60,7 +61,6 @@ export default function Connections({ role = 'owner' }: { role?: string }) {
     reload();
   };
   const rotate = async () => {
-    if (!confirm(t('telemetryHint'))) return;
     try {
       const r: any = await api.post('/telemetry/token/rotate');
       setToken(String(pick(r?.data ?? r, 'token') ?? ''));
@@ -97,7 +97,9 @@ export default function Connections({ role = 'owner' }: { role?: string }) {
             <p className="text-xs break-all" dir="ltr">{token}</p>
             <div className="mt-3"><CopyBtn text={token} small /></div>
           </div>
-        : <button className={btnGhost} onClick={rotate}>{t('rotateTelemetryToken')}</button>}
+        : <button className={btnGhost} onClick={() => setConfirmRotate(true)}>{t('rotateTelemetryToken')}</button>}
     </Card>}
+    {confirmRotate && <Confirm message={t('telemetryHint')}
+      onClose={() => setConfirmRotate(false)} onOk={rotate} />}
   </div>;
 }

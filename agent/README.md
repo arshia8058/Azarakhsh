@@ -161,6 +161,9 @@ the same env vars and a persistent `VIREON_STATE_FILE` path.
 | `VIREON_TRAFFIC_SOURCE` | `auto` | `auto` (V2Ray if configured, else Clash), `clash`, or `v2ray`. Traffic always comes from exactly one source — never both. In `auto`+V2Ray, a stats outage defers deltas instead of falling back to Clash (which would double-count). |
 | `VIREON_INBOUND_USER_MAP` | — | `tag=username,...` or JSON object |
 | `VIREON_USERNAME_MAP` | — | Rename core usernames to Vireon usernames, same format |
+| `VIREON_SPEED_POLICE` | `1` | Token-bucket speed-limit policing via Clash connection close (see docs/TELEMETRY.md) |
+| `VIREON_TC_INTERFACE` | — | Kernel WG/TUN interface for tc/HTB per-peer shaping (root + iproute2) |
+| `VIREON_TC_USER_IPS` | — | `username=peer-ip,...` for tc shaping |
 | `VIREON_POLL_SECONDS` | `20` | Poll/report interval (2–600) |
 | `VIREON_HTTP_TIMEOUT` | `10` | Per-request timeout |
 | `VIREON_STATE_FILE` | `/var/lib/vireon-agent/state.json` | Counters+outbox; empty = memory only (restart loses pending deltas) |

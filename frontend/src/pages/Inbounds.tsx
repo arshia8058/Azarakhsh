@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { api, listOf } from '../lib/api';
 import { useI18n } from '../lib/i18n';
-import { Badge, btnDanger, btnGhost, btnPrimary, Card, Empty, ErrorBox, input, label, Modal, Spinner, useFetch, errMsg } from '../lib/ui';
+import { Badge, btnDanger, btnGhost, btnPrimary, Card, Confirm, Empty, ErrorBox, input, label, Modal, Spinner, useFetch, errMsg } from '../lib/ui';
 
 const PROTOCOLS = ['vless', 'vmess', 'trojan', 'shadowsocks'];
 const TRANSPORTS = ['tcp', 'ws', 'grpc', 'httpupgrade', 'xhttp'];
@@ -13,12 +13,16 @@ export default function Inbounds() {
   const { data, error, loading, reload } = useFetch(() => api.get('/inbounds'));
   const [form, setForm] = useState<any>(null);
   const [msg, setMsg] = useState(''); const [busy, setBusy] = useState(false);
+  const [confirmDel, setConfirmDel] = useState<any>(null);
   const items = listOf(data);
   const set = (k: string, v: any) => setForm((f: any) => ({ ...f, [k]: v }));
   const setExtra = (k: string, v: string) => setForm((f: any) => ({ ...f, extra: { ...(f.extra ?? {}), [k]: v } }));
   const save = async () => {
     setBusy(true); setMsg('');
-    const body = { ...form, port: Number(form.port) };
+    const extra = { ...(form.extra ?? {}) };
+    if (extra.public_port === '' || extra.public_port == null) delete extra.public_port;
+    else extra.public_port = Number(extra.public_port);
+    const body = { ...form, port: Number(form.port), extra };
     try {
       if (form.id) await api.put(`/inbounds/${form.id}`, body);
       else await api.post('/inbounds', body);
@@ -26,7 +30,7 @@ export default function Inbounds() {
     } catch (e) { setMsg(errMsg(e)); } finally { setBusy(false); }
   };
   const toggle = async (ib: any) => { await api.put(`/inbounds/${ib.id}`, { enabled: !ib.enabled }); reload(); };
-  const del = async (ib: any) => { if (confirm(t('confirm'))) { await api.del(`/inbounds/${ib.id}`); reload(); } };
+  const del = async (ib: any) => { await api.del(`/inbounds/${ib.id}`); reload(); };
   const field = (lbl: string, k: string, type = 'text') => <div><label className={label}>{lbl}</label>
     <input className={input} type={type} value={form[k] ?? ''} onChange={e => set(k, e.target.value)} dir="ltr" /></div>;
   const select = (lbl: string, k: string, opts: string[]) => <div><label className={label}>{lbl}</label>
@@ -53,7 +57,7 @@ export default function Inbounds() {
           <td className="p-2"><div className="flex gap-1.5">
             <button className={btnGhost} onClick={() => setForm({ ...ib })}>{t('edit')}</button>
             <button className={btnGhost} onClick={() => toggle(ib)}>{ib.enabled ? t('disable') : t('enable')}</button>
-            <button className={btnDanger} onClick={() => del(ib)}>{t('del')}</button>
+            <button className={btnDanger} onClick={() => setConfirmDel(ib)}>{t('del')}</button>
           </div></td></tr>)}</tbody>
       </table></div>}
     </Card>
@@ -65,6 +69,15 @@ export default function Inbounds() {
         {select(t('security'), 'security', SECURITIES)}
         {field(t('port'), 'port', 'number')}
         {field(t('path'), 'path')}{field('Host', 'host')}{field('SNI', 'sni')}
+        <div><label className={label}>{t('publicPort')}</label>
+          <input className={input} type="number" dir="ltr" placeholder="443"
+            value={form.extra?.public_port ?? ''}
+            onChange={e => setExtra('public_port', e.target.value)} /></div>
+        <div><label className={label}>{t('tlsMode')}</label>
+          <select className={input} value={form.extra?.tls_mode ?? 'core'}
+            onChange={e => setExtra('tls_mode', e.target.value)}>
+            <option value="core">core</option><option value="proxy">proxy</option>
+          </select></div>
         <label className="flex items-center gap-2 text-sm"><input type="checkbox"
           checked={Boolean(form.enabled)} onChange={e => set('enabled', e.target.checked)} />{t('enabled')}</label>
         {form.security === 'reality' && <>
@@ -85,5 +98,7 @@ export default function Inbounds() {
         <button className={btnGhost} onClick={() => setForm(null)}>{t('cancel')}</button>
       </div>
     </Modal>}
+    {confirmDel && <Confirm message={`${t('confirm')} (${confirmDel.tag})`}
+      onClose={() => setConfirmDel(null)} onOk={() => del(confirmDel)} />}
   </div>;
 }

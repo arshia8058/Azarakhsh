@@ -46,15 +46,21 @@ pub fn row_to_json(r: &sqlx::sqlite::SqliteRow) -> Value {
         "owner_admin_id": r.get::<Option<i64>,_>("owner_admin_id"),
         "start_at": r.get::<Option<i64>,_>("start_at"),
         "device_limit": r.get::<i64,_>("device_limit"),
+        "speed_limit_up_kbps": r.get::<i64,_>("speed_limit_up_kbps"),
+        "speed_limit_down_kbps": r.get::<i64,_>("speed_limit_down_kbps"),
+        "speed_limit_up_mbps": r.get::<i64,_>("speed_limit_up_kbps") as f64 / 1000.0,
+        "speed_limit_down_mbps": r.get::<i64,_>("speed_limit_down_kbps") as f64 / 1000.0,
+        // Refined by telemetry::annotate_users from the agent's last
+        // enforcement report; "unknown" until the agent reports.
+        "speed_enforcement": "unknown",
         "expiry_message": r.get::<String,_>("expiry_message"),
         "last_seen_at": r.get::<Option<i64>,_>("last_seen_at"),
         "last_ip": r.get::<Option<String>,_>("last_ip"),
         "last_protocol": r.get::<Option<String>,_>("last_protocol"),
     });
-    // Online derived from freshest telemetry report (<=120s);
-    // annotate_users refines with active-connection counts.
-    v["online"] = json!(v["last_seen_at"].as_i64()
-        .is_some_and(|t| now() - t <= telemetry::ONLINE_WINDOW_SECS));
+    // Online is set by annotate_users from fresh not-ended
+    // connections only; last_seen alone must not pin a user online.
+    v["online"] = json!(false);
     v["active_connections"] = json!(0);
     v["distinct_devices"] = json!(0);
     let used = v["upload_bytes"].as_i64().unwrap() + v["download_bytes"].as_i64().unwrap();
@@ -310,6 +316,10 @@ pub struct CreateUser {
     pub start_at: Option<FlexTime>,
     pub device_limit: Option<i64>,
     pub expiry_message: Option<String>,
+    pub speed_limit_up_kbps: Option<i64>,
+    pub speed_limit_down_kbps: Option<i64>,
+    pub speed_limit_up_mbps: Option<f64>,
+    pub speed_limit_down_mbps: Option<f64>,
     /// Owner/admin may create a user owned by another account
     /// (e.g. an operator); operators always own their users.
     pub owner_admin_id: Option<i64>,
@@ -323,6 +333,30 @@ pub fn validate_lifecycle(device_limit: Option<i64>, expiry_message: Option<&str
         return Err(ApiError::bad("expiry_message too long"));
     }
     Ok(())
+}
+
+/// Speed limits: kbps in DB, Mbps accepted from clients. 0 = unlimited.
+/// Cap 10 Gbit/s — above any real server link, catches unit mistakes.
+pub const MAX_SPEED_KBPS: i64 = 10_000_000;
+pub fn mbps_to_kbps(mbps: f64) -> ApiResult<i64> {
+    if !mbps.is_finite() || mbps < 0.0 { return Err(ApiError::bad("invalid speed limit")); }
+    let kbps = (mbps * 1000.0).round() as i64;
+    if kbps > MAX_SPEED_KBPS { return Err(ApiError::bad("speed limit too large")); }
+    Ok(kbps)
+}
+pub fn validate_speed_kbps(kbps: Option<i64>) -> ApiResult<()> {
+    if kbps.is_some_and(|k| !(0..=MAX_SPEED_KBPS).contains(&k)) {
+        return Err(ApiError::bad("invalid speed limit"));
+    }
+    Ok(())
+}
+/// Resolve a speed limit from kbps (wins) or Mbps client fields.
+pub fn resolve_speed(kbps: Option<i64>, mbps: Option<f64>) -> ApiResult<Option<i64>> {
+    validate_speed_kbps(kbps)?;
+    match kbps {
+        Some(k) => Ok(Some(k)),
+        None => mbps.map(mbps_to_kbps).transpose(),
+    }
 }
 
 fn gb_to_bytes(gb: f64) -> i64 { (gb * 1024.0 * 1024.0 * 1024.0) as i64 }
@@ -361,6 +395,8 @@ pub async fn create(
     let volume = body.volume_limit_bytes.or(body.volume_bytes)
         .or_else(|| body.volume_gb.map(gb_to_bytes)).unwrap_or(0).max(0);
     validate_lifecycle(body.device_limit, body.expiry_message.as_deref())?;
+    let speed_up = resolve_speed(body.speed_limit_up_kbps, body.speed_limit_up_mbps)?.unwrap_or(0);
+    let speed_down = resolve_speed(body.speed_limit_down_kbps, body.speed_limit_down_mbps)?.unwrap_or(0);
     operators::enforce_credit(&ctx)?;
     let pool = state.pool().await;
     // Ownership: operators own their users; owner/admin may assign.
@@ -382,14 +418,16 @@ pub async fn create(
     operators::enforce_create_quota(&pool, owner_admin_id, volume).await?;
     let id = sqlx::query(
         "INSERT INTO users(username,note,enabled,expires_at,volume_limit_bytes,created_at,updated_at,\
-                           owner_admin_id,start_at,device_limit,expiry_message) \
-         VALUES(?,?,?,?,?,?,?,?,?,?,?)")
+                           owner_admin_id,start_at,device_limit,expiry_message,\
+                           speed_limit_up_kbps,speed_limit_down_kbps) \
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")
         .bind(&username).bind(body.note.clone().unwrap_or_default())
         .bind(if body.enabled.unwrap_or(true) { 1 } else { 0 })
         .bind(expires_at).bind(volume).bind(now()).bind(now())
         .bind(owner_admin_id).bind(body.start_at.map(|f| f.0))
         .bind(body.device_limit.unwrap_or(0))
         .bind(body.expiry_message.clone().unwrap_or_default())
+        .bind(speed_up).bind(speed_down)
         .execute(&pool).await?.last_insert_rowid();
     for (proto, cred, extra) in protocols::generate_credentials(id) {
         let enabled = body.protocols.as_ref()
@@ -404,7 +442,8 @@ pub async fn create(
     // Issue initial subscription token (shown once, stored hashed)
     let token = subscriptions::issue_token(&pool, id).await?;
     audit::log(&pool, Some(ctx.admin_id), "user.create", &username, "").await;
-    log_event(&pool, Some(id), &username, Some(&ctx), "create", "").await;
+    log_event(&pool, Some(id), &username, Some(&ctx), "create",
+        &format!("speed up {speed_up} kbps down {speed_down} kbps")).await;
     telegram::notify_event(&state, "user_created", format!("👤 کاربر جدید ساخته شد: {username}")).await;
     let mut user = fetch_user(&pool, id).await?;
     user["protocols"] = json!(enabled_protocols(&pool, id).await);
@@ -488,6 +527,10 @@ pub struct UpdateUser {
     pub start_at: Option<Option<FlexTime>>,
     pub device_limit: Option<i64>,
     pub expiry_message: Option<String>,
+    pub speed_limit_up_kbps: Option<i64>,
+    pub speed_limit_down_kbps: Option<i64>,
+    pub speed_limit_up_mbps: Option<f64>,
+    pub speed_limit_down_mbps: Option<f64>,
 }
 
 pub async fn update(
@@ -505,6 +548,8 @@ pub async fn update(
         if !(0..=36_500).contains(&d) { return Err(ApiError::bad("invalid duration_days")); }
     }
     validate_lifecycle(body.device_limit, body.expiry_message.as_deref())?;
+    let speed_up = resolve_speed(body.speed_limit_up_kbps, body.speed_limit_up_mbps)?;
+    let speed_down = resolve_speed(body.speed_limit_down_kbps, body.speed_limit_down_mbps)?;
     let volume = body.volume_limit_bytes.or(body.volume_bytes)
         .or_else(|| body.volume_gb.map(gb_to_bytes));
     // Extending expiry through update is an extend: credit expiry
@@ -564,6 +609,12 @@ pub async fn update(
     if let Some(v) = volume {
         sqlx::query("UPDATE users SET volume_limit_bytes=? WHERE id=?").bind(v.max(0)).bind(id).execute(&pool).await?;
     }
+    if let Some(k) = speed_up {
+        sqlx::query("UPDATE users SET speed_limit_up_kbps=? WHERE id=?").bind(k).bind(id).execute(&pool).await?;
+    }
+    if let Some(k) = speed_down {
+        sqlx::query("UPDATE users SET speed_limit_down_kbps=? WHERE id=?").bind(k).bind(id).execute(&pool).await?;
+    }
     if let Some(list) = &body.protocols {
         // Backfill credentials for protocols added after this user was
         // created before toggling enabled flags.
@@ -584,6 +635,14 @@ pub async fn update(
     let mut user = fetch_user(&pool, id).await?;
     let uname = user["username"].as_str().unwrap_or("").to_string();
     log_event(&pool, Some(id), &uname, Some(&ctx), "update", "").await;
+    let (old_up, old_down) = (before["speed_limit_up_kbps"].as_i64().unwrap_or(0),
+                              before["speed_limit_down_kbps"].as_i64().unwrap_or(0));
+    if speed_up.is_some_and(|k| k != old_up) || speed_down.is_some_and(|k| k != old_down) {
+        let detail = format!("up {} -> {} kbps, down {} -> {} kbps",
+            old_up, speed_up.unwrap_or(old_up), old_down, speed_down.unwrap_or(old_down));
+        audit::log(&pool, Some(ctx.admin_id), "user.speed_limit", &uname, &detail).await;
+        log_event(&pool, Some(id), &uname, Some(&ctx), "speed_limit", &detail).await;
+    }
     if let Some(en) = body.enabled {
         if before["enabled"].as_bool() != Some(en) {
             log_event(&pool, Some(id), &uname, Some(&ctx),
@@ -833,7 +892,8 @@ pub fn csv_escape(field: &str) -> String {
 pub fn users_csv(users: &[Value]) -> String {
     let mut out = String::from(
         "id,username,note,status,enabled,owner_admin_id,start_at,expires_at,device_limit,\
-         volume_limit_bytes,upload_bytes,download_bytes,used_bytes,expiry_message,created_at,updated_at\n");
+         volume_limit_bytes,upload_bytes,download_bytes,used_bytes,expiry_message,\
+         speed_limit_up_kbps,speed_limit_down_kbps,created_at,updated_at\n");
     for u in users {
         let cell = |v: &Value| match v {
             Value::Null => String::new(),
@@ -845,6 +905,7 @@ pub fn users_csv(users: &[Value]) -> String {
         let fields = ["id", "username", "note", "status", "enabled", "owner_admin_id",
                       "start_at", "expires_at", "device_limit", "volume_limit_bytes",
                       "upload_bytes", "download_bytes", "used_bytes", "expiry_message",
+                      "speed_limit_up_kbps", "speed_limit_down_kbps",
                       "created_at", "updated_at"];
         out.push_str(&fields.iter().map(|f| csv_escape(&cell(&u[*f])))
             .collect::<Vec<_>>().join(","));
@@ -951,6 +1012,18 @@ mod tests {
         assert_eq!(maintenance_reason(true, None, None, 10, 10, 1000), Some("volume_exceeded"));
         assert_eq!(maintenance_reason(false, None, Some(500), 0, 0, 1000), None);
         assert_eq!(maintenance_reason(true, None, Some(5000), 10, 1, 1000), None);
+    }
+    #[test]
+    fn speed_limit_conversion() {
+        assert_eq!(mbps_to_kbps(0.0).unwrap(), 0);
+        assert_eq!(mbps_to_kbps(0.5).unwrap(), 500);
+        assert_eq!(mbps_to_kbps(10.0).unwrap(), 10_000);
+        assert!(mbps_to_kbps(-1.0).is_err());
+        assert!(mbps_to_kbps(f64::NAN).is_err());
+        assert!(mbps_to_kbps(20_000.0).is_err());
+        assert_eq!(resolve_speed(Some(250), Some(9.0)).unwrap(), Some(250));
+        assert_eq!(resolve_speed(None, None).unwrap(), None);
+        assert!(resolve_speed(Some(-5), None).is_err());
     }
     #[test]
     fn csv_escaping() {

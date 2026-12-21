@@ -74,10 +74,58 @@ pub async fn list_inbounds(pool: &SqlitePool) -> Vec<Inbound> {
 
 /// Seed default inbounds from legacy protocol settings on first run
 /// (SS enabled). Existing deployments keep their host/port/path.
+/// Iran fallback: direct SS TCP to IP:port is blocked/no-response on
+/// some ISPs while the panel domain:443 (VLESS/VMess/Trojan WS) works.
+/// Ensure an additional SS-over-WebSocket+TLS inbound exists so every
+/// subscription carries BOTH "Shadowsocks" (direct) and
+/// "Shadowsocks WS" (domain:443, path /vireon-ss, v2ray-plugin).
+/// The WS side is terminated by the host ss_ws_bridge (nginx
+/// /vireon-ss -> 127.0.0.1:11005 -> direct SS inbound); sing-box has
+/// no v2ray-plugin server, so bridge inbounds are excluded from the
+/// generated core config and reported under "bridges" instead.
+pub fn ss_ws_fallback(existing: &[Inbound], domain: &str) -> Option<Inbound> {
+    if domain.is_empty() || domain.parse::<std::net::IpAddr>().is_ok() { return None; }
+    let has_direct = existing.iter().any(|i| i.enabled
+        && i.protocol == "shadowsocks" && i.transport == "tcp");
+    let has_ws = existing.iter().any(|i|
+        i.protocol == "shadowsocks" && i.transport == "ws");
+    if !has_direct || has_ws { return None; }
+    Some(Inbound { id: 0, tag: "shadowsocks-ws".into(), name: "WS".into(),
+        protocol: "shadowsocks".into(), transport: "ws".into(),
+        security: "tls".into(), port: 11005, path: "/vireon-ss".into(),
+        host: domain.into(), sni: domain.into(), enabled: true,
+        extra: json!({"public_port": 443, "public_host": domain,
+            "tls_mode": "proxy", "bridge": true}) })
+}
+
+async fn ensure_ss_ws_fallback(pool: &SqlitePool) {
+    let existing = list_inbounds(pool).await;
+    // Domain = host/sni of an existing WS inbound (panel domain),
+    // else the global host setting when it is a hostname.
+    let mut domain = existing.iter()
+        .find(|i| i.transport == "ws" && !i.host.is_empty()
+            && i.host.parse::<std::net::IpAddr>().is_err())
+        .map(|i| i.host.clone()).unwrap_or_default();
+    if domain.is_empty() {
+        domain = settings::get_all(pool).await
+            .get("host").cloned().unwrap_or_default();
+    }
+    if let Some(ib) = ss_ws_fallback(&existing, &domain) {
+        let now = crate::now();
+        let _ = sqlx::query(
+            "INSERT OR IGNORE INTO inbounds(tag,name,protocol,transport,security,port,path,host,sni,enabled,extra_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,1,?,?,?)")
+            .bind(&ib.tag).bind(&ib.name).bind(&ib.protocol)
+            .bind(&ib.transport).bind(&ib.security).bind(ib.port)
+            .bind(&ib.path).bind(&ib.host).bind(&ib.sni)
+            .bind(ib.extra.to_string()).bind(now).bind(now)
+            .execute(pool).await;
+    }
+}
+
 pub async fn seed_defaults(pool: &SqlitePool) {
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM inbounds")
         .fetch_one(pool).await.unwrap_or(0);
-    if count > 0 { return; }
+    if count > 0 { ensure_ss_ws_fallback(pool).await; return; }
     let map = settings::get_all(pool).await;
     let now = crate::now();
     for proto in INBOUND_PROTOCOLS {
@@ -97,6 +145,7 @@ pub async fn seed_defaults(pool: &SqlitePool) {
             .bind(&ps.host).bind(&ps.sni).bind(now).bind(now)
             .execute(pool).await;
     }
+    ensure_ss_ws_fallback(pool).await;
 }
 
 fn validate(b: &InboundBody, cur: Option<&Inbound>) -> ApiResult<(String,String,String,String,i64,String,String,String,bool,Value)> {
@@ -141,6 +190,16 @@ fn validate(b: &InboundBody, cur: Option<&Inbound>) -> ApiResult<(String,String,
                 if k == "reality_private_key" && v.as_str() == Some("***") { continue; }
                 dst.insert(k.clone(), v.clone());
             }
+        }
+    }
+    if let Some(pp) = extra.get("public_port") {
+        if !pp.as_i64().is_some_and(|p| (1..=65535).contains(&p)) {
+            return Err(ApiError::bad("extra.public_port must be 1..65535"));
+        }
+    }
+    if let Some(tm) = extra.get("tls_mode").and_then(|v| v.as_str()) {
+        if !matches!(tm, "core" | "proxy") {
+            return Err(ApiError::bad("extra.tls_mode must be core or proxy"));
         }
     }
     if security == "reality" {
@@ -231,11 +290,20 @@ pub async fn delete(State(state): State<crate::AppState>,
 pub fn inbound_link(ib: &Inbound, credential: &str, extra: &Value,
     global_host: &str, geo: &geo::GeoInfo) -> Result<String, String>
 {
-    let host = if ib.host.is_empty() { global_host } else { &ib.host };
+    // Client-facing endpoint may differ from the core listen socket:
+    // behind a reverse proxy (Altare domain :443 -> nginx -> local WS
+    // inbound :11001) the link must carry the public port, not the
+    // listen port, or every config except direct-UDP WireGuard gets
+    // no ping. extra.public_port / extra.public_host override.
+    let public_host = ib.extra_str("public_host");
+    let host = if !public_host.is_empty() { public_host }
+        else if ib.host.is_empty() { global_host } else { &ib.host };
+    let public_port = ib.extra.get("public_port").and_then(|v| v.as_i64())
+        .filter(|p| (1..=65535).contains(p)).unwrap_or(ib.port);
     let base = geo::config_name(geo, &ib.protocol);
     let name = if ib.name.is_empty() || ib.name == ib.protocol { base }
         else { format!("{base} {}", ib.name) };
-    let ctx = protocols::LinkCtx { host, port: ib.port, name: &name,
+    let ctx = protocols::LinkCtx { host, port: public_port, name: &name,
         wg_server_public: "", transport: &ib.transport, security: &ib.security,
         path: &ib.path, sni: &ib.sni, insecure: false, pinned_ca256: "",
         mtu: 1280, keepalive: 25, dns: "1.1.1.1", up_mbps: 0, down_mbps: 0,
@@ -280,6 +348,19 @@ fn singbox_inbound(ib: &Inbound, users: &[protocols::ServerUser]) -> Result<Valu
     let ps = settings::protocol_settings(&ps_map, &ib.protocol);
     let mut cfg = protocols::server_config_with_settings(&ib.protocol, ib.port, users, "", Some(&ps))?;
     cfg["tag"] = json!(ib.tag);
+    if ib.extra_str("tls_mode") == "proxy" {
+        // Reverse proxy (nginx/Altare domain) terminates TLS; the
+        // core inbound is plain WS/TCP behind it. Keeping tls here
+        // pointed sing-box at cert files that do not exist on such
+        // hosts and broke every WS config while WireGuard (UDP,
+        // direct) kept working. Client link still says security=tls.
+        if let Some(o) = cfg.as_object_mut() { o.remove("tls"); }
+    } else if cfg.get("tls").is_some() {
+        let cert = ib.extra_str("cert_path");
+        let key = ib.extra_str("key_path");
+        if !cert.is_empty() { cfg["tls"]["certificate_path"] = json!(cert); }
+        if !key.is_empty() { cfg["tls"]["key_path"] = json!(key); }
+    }
     if ib.security == "reality" {
         cfg["tls"] = json!({"enabled": true, "server_name": ib.sni,
             "reality": {"enabled": true,
@@ -346,8 +427,26 @@ pub async fn core_config(State(state): State<crate::AppState>,
         return Err(ApiError::bad("engine must be singbox or xray"));
     }
     let mut inbounds = vec![];
+    let mut bridges = vec![];
+    let mut stat_users: Vec<String> = vec![];
+    let mut stat_inbounds: Vec<String> = vec![];
     for ib in list_inbounds(&pool).await.iter().filter(|i| i.enabled) {
+        // SS-WS bridge inbound: terminated by host ss_ws_bridge
+        // (nginx path -> bridge port -> direct SS inbound), not by
+        // sing-box/xray. Excluding it avoids a bogus plain-SS socket
+        // on the bridge port; deploy tooling reads "bridges".
+        if ib.extra.get("bridge").and_then(|v| v.as_bool()) == Some(true) {
+            bridges.push(json!({"tag": ib.tag, "protocol": ib.protocol,
+                "transport": ib.transport, "path": ib.path,
+                "listen": format!("127.0.0.1:{}", ib.port),
+                "public_host": ib.host, "public_port": 443}));
+            continue;
+        }
         let users = users_for(&pool, &ib.protocol).await?;
+        for u in &users {
+            if !stat_users.contains(&u.username) { stat_users.push(u.username.clone()); }
+        }
+        stat_inbounds.push(ib.tag.clone());
         if engine == "xray" {
             inbounds.push(xray_inbound(ib, &users).map_err(ApiError::internal)?);
         }
@@ -357,11 +456,38 @@ pub async fn core_config(State(state): State<crate::AppState>,
         json!({"log": {"loglevel": "warning"}, "inbounds": inbounds,
             "outbounds": [{"tag": "direct", "protocol": "freedom"}]})
     } else {
+        // Include telemetry endpoints: a sync that replaces
+        // singbox.json with this output must not silently drop
+        // clash_api/v2ray_api (that killed per-user counting and
+        // online presence). Loopback only; clash secret comes from
+        // the clash_secret setting when configured (encrypted at
+        // rest), matching the agent secret file.
+        let map = settings::get_all(&pool).await;
+        let clash_secret = secrets::decrypt_secret(
+            map.get("clash_secret").map(|s| s.as_str()).unwrap_or(""))
+            .unwrap_or_default();
+        let mut clash = json!({"external_controller": "127.0.0.1:9090"});
+        if !clash_secret.is_empty() { clash["secret"] = json!(clash_secret); }
         json!({"log": {"level": "info"}, "inbounds": inbounds,
             "outbounds": [{"type": "direct", "tag": "direct"}],
-            "route": {"final": "direct"}})
+            "route": {"final": "direct"},
+            "experimental": {
+                "clash_api": clash,
+                "v2ray_api": {"listen": "127.0.0.1:10085",
+                    "stats": {"enabled": true,
+                        "inbounds": stat_inbounds,
+                        "outbounds": ["direct"],
+                        "users": stat_users}}}})
     };
-    Ok(Json(json!({"engine": engine, "config": cfg})))
+    // Defense in depth (2026-12-20 outage): a host sync script once
+    // copied enc:-encrypted DB credentials into singbox.json and
+    // every TCP config failed auth. Generated config must never
+    // contain ciphertext; fail loudly instead of emitting it.
+    if cfg.to_string().contains(secrets::ENC_PREFIX) {
+        return Err(ApiError::internal(
+            "generated core config contains encrypted credentials; refusing"));
+    }
+    Ok(Json(json!({"engine": engine, "config": cfg, "bridges": bridges})))
 }
 
 #[cfg(test)]
@@ -420,6 +546,51 @@ mod tests {
             && link.contains("sid=ab12"), "{link}");
         // private key masked in API json
         assert_eq!(ib("vless", "tcp", "reality").to_json()["extra"]["reality_private_key"], "***");
+    }
+    #[test]
+    fn public_port_and_proxy_tls() {
+        // Behind Altare domain: listen 11001 locally, clients dial
+        // domain:443, nginx terminates TLS.
+        let geo = geo::GeoInfo::default();
+        let mut v = ib("vless", "ws", "tls");
+        v.port = 11001; v.host = "panel.example.com".into();
+        v.sni = "panel.example.com".into(); v.path = "/vireon-vless".into();
+        v.extra = json!({"public_port": 443, "tls_mode": "proxy"});
+        let cred = uuid::Uuid::new_v4().to_string();
+        let link = inbound_link(&v, &cred, &json!({}), "example.com", &geo).unwrap();
+        assert!(link.contains("@panel.example.com:443?"), "{link}");
+        assert!(link.contains("security=tls"), "{link}");
+        let users = vec![protocols::ServerUser { username: "a".into(),
+            credential: cred, extra: json!({}) }];
+        let cfg = singbox_inbound(&v, &users).unwrap();
+        assert_eq!(cfg["listen_port"], 11001);
+        assert!(cfg.get("tls").is_none(), "proxy terminates TLS: {cfg}");
+        assert_eq!(cfg["transport"]["path"], "/vireon-vless");
+        // Invalid public_port / tls_mode rejected at validation.
+        let bad = InboundBody { extra: Some(json!({"public_port": 70000})),
+            ..Default::default() };
+        assert!(validate(&bad, None).is_err());
+        let bad = InboundBody { extra: Some(json!({"tls_mode": "banana"})),
+            ..Default::default() };
+        assert!(validate(&bad, None).is_err());
+    }
+    #[test]
+    fn ss_ws_iran_fallback() {
+        // Direct SS only -> fallback WS inbound on domain:443.
+        let mut direct = ib("shadowsocks", "tcp", "none");
+        direct.port = 25404; direct.host = "195.0.2.1".into();
+        let fb = ss_ws_fallback(&[direct.clone()], "panel.example.com").unwrap();
+        assert_eq!(fb.tag, "shadowsocks-ws");
+        assert_eq!(fb.path, "/vireon-ss");
+        let geo = geo::GeoInfo::default();
+        let link = inbound_link(&fb, "pw", &json!({}), "x", &geo).unwrap();
+        assert!(link.contains("@panel.example.com:443/?plugin="), "{link}");
+        assert!(link.contains("v2ray-plugin"), "{link}");
+        assert!(link.contains("Shadowsocks%20WS"), "{link}");
+        protocols::validate_link("shadowsocks", &link).unwrap();
+        // No fallback when WS already exists or domain is an IP.
+        assert!(ss_ws_fallback(&[direct.clone(), fb], "panel.example.com").is_none());
+        assert!(ss_ws_fallback(&[direct], "195.0.2.1").is_none());
     }
     #[test]
     fn validation_combos() {

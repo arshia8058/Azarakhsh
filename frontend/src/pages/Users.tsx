@@ -30,6 +30,8 @@ function UserForm({ initial, onClose, onSaved }: { initial?: any; onClose: () =>
   const [expiry, setExpiry] = useState(() => dateInput(pick(initial ?? {}, 'expires_at', 'expiry')));
   const [startAt, setStartAt] = useState(() => dateInput(initial?.start_at));
   const [deviceLimit, setDeviceLimit] = useState(() => initial?.device_limit ? String(initial.device_limit) : '');
+  const [speedUp, setSpeedUp] = useState(() => initial?.speed_limit_up_mbps ? String(initial.speed_limit_up_mbps) : '');
+  const [speedDown, setSpeedDown] = useState(() => initial?.speed_limit_down_mbps ? String(initial.speed_limit_down_mbps) : '');
   const [expiryMessage, setExpiryMessage] = useState(initial?.expiry_message ?? '');
   const [note, setNote] = useState(initial?.note ?? '');
   const [enabled, setEnabled] = useState(initial ? userStatus(initial) !== 'disabled' : true);
@@ -47,6 +49,8 @@ function UserForm({ initial, onClose, onSaved }: { initial?: any; onClose: () =>
       expires_at: expiry ? new Date(expiry + 'T23:59:59').toISOString() : null,
       start_at: startAt ? new Date(startAt + 'T00:00:00').toISOString() : null,
       device_limit: deviceLimit ? Number(deviceLimit) : 0,
+      speed_limit_up_mbps: speedUp ? Number(speedUp) : 0,
+      speed_limit_down_mbps: speedDown ? Number(speedDown) : 0,
       expiry_message: expiryMessage,
     };
     if (!initial && days) body.duration_days = Number(days);
@@ -84,6 +88,17 @@ function UserForm({ initial, onClose, onSaved }: { initial?: any; onClose: () =>
           <input className={input} type="number" min="0" value={deviceLimit} onChange={e => setDeviceLimit(e.target.value)} dir="ltr" />
           <p className="text-[11px] text-muted mt-1">{t('unlimitedHint')}</p></div>
       </div>
+      <div className="grid grid-cols-2 gap-3">
+        <div><label className={label}>{t('speedLimitUp')}</label>
+          <input className={input} type="number" min="0" step="any" value={speedUp} onChange={e => setSpeedUp(e.target.value)} dir="ltr" /></div>
+        <div><label className={label}>{t('speedLimitDown')}</label>
+          <input className={input} type="number" min="0" step="any" value={speedDown} onChange={e => setSpeedDown(e.target.value)} dir="ltr" /></div>
+      </div>
+      <p className="text-[11px] text-muted -mt-2">{t('speedHint')}</p>
+      {initial && (initial.speed_limit_up_kbps || initial.speed_limit_down_kbps) ? (
+        <p className={`text-xs ${initial.speed_enforcement === 'active' ? 'text-neon' : 'text-amber-300'}`}>
+          {initial.speed_enforcement === 'active' ? t('speedEnforced')
+            : initial.speed_enforcement === 'not_enforced' ? t('speedNotEnforced') : t('speedUnknown')}</p>) : null}
       <div><label className={label}>{t('expiryMessage')}</label>
         <input className={input} value={expiryMessage} onChange={e => setExpiryMessage(e.target.value)} maxLength={500} /></div>
       <div><label className={label}>{t('note')}</label>
@@ -131,7 +146,7 @@ export default function Users({ openUser, role = 'owner' }: { openUser: (id: str
     if (search) q.set('search', search);
     if (status !== 'all') q.set('status', status);
     return api.get(`/users?${q}`);
-  }, [page, status, search]);
+  }, [page, status, search], 30000);
   const users = listOf(data);
   const total = num(pick(unwrap(data ?? {}), 'total', 'total_count', 'count')) ?? users.length;
   const pages = Math.max(1, Math.ceil(total / PER_PAGE));
@@ -204,10 +219,15 @@ export default function Users({ openUser, role = 'owner' }: { openUser: (id: str
                   {Array.isArray(u.protocols) && <div className="text-[11px] text-muted" dir="ltr">
                     {u.protocols.map((p: any) => protoName(String(typeof p === 'string' ? p : p.id ?? p.protocol))).join(' · ')}</div>}
                 </td>
-                <td className="p-3"><Badge value={st} /></td>
+                <td className="p-3"><div className="flex flex-wrap gap-1"><Badge value={st} /><Badge value={u.online ? 'online' : 'offline'} /></div></td>
                 <td className="p-3 min-w-[170px]">
                   <div className="text-xs mb-1 tabular-nums" dir="ltr">{fmtBytes(used, locale)} / {lim ? fmtBytes(lim, locale) : t('unlimited')}</div>
                   {lim ? <Progress percent={used !== null ? (used / lim) * 100 : null} /> : null}
+                  {(u.speed_limit_up_kbps || u.speed_limit_down_kbps) ? (
+                    <div className={`text-[11px] mt-1 ${u.speed_enforcement === 'active' ? 'text-muted' : 'text-amber-300'}`} dir="ltr">
+                      ↑{u.speed_limit_up_mbps || '∞'} ↓{u.speed_limit_down_mbps || '∞'} Mbps
+                      {u.speed_enforcement !== 'active' ? ` · ${u.speed_enforcement === 'not_enforced' ? t('speedNotEnforced') : t('speedUnknown')}` : ''}
+                    </div>) : null}
                 </td>
                 <td className="p-3 text-xs">{pick(u, 'expires_at', 'expiry') ? fmtDate(pick(u, 'expires_at', 'expiry'), locale) : t('never')}</td>
                 <td className="p-3 text-xs text-muted">{fmtDate(pick(u, 'created_at'), locale)}</td>

@@ -7,25 +7,47 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde_json::{json, Value};
 use sqlx::{Row, SqlitePool};
 
-/// Issue (or rotate) a subscription token. Plain token returned once;
-/// only its SHA-256 hash is stored.
+/// Issue (or rotate) a subscription token. The SHA-256 hash is what
+/// public lookup uses; an encrypted copy is kept alongside so admins
+/// can reveal the *existing* link/QR later without rotating (rotate
+/// invalidates the link the user already imported). Encrypted with
+/// the server secret key when configured, like user credentials.
 pub async fn issue_token(pool: &SqlitePool, user_id: i64) -> ApiResult<String> {
     let token = random_hex(24);
+    let stored = secrets::encrypt_secret(&token).map_err(ApiError::internal)?;
     sqlx::query(
-        "INSERT INTO subscriptions(user_id,token_hash,revoked,created_at,rotated_at) VALUES(?,?,0,?,?) \
-         ON CONFLICT(user_id) DO UPDATE SET token_hash=excluded.token_hash, revoked=0, rotated_at=excluded.rotated_at")
-        .bind(user_id).bind(sha256_hex(token.as_bytes())).bind(now()).bind(now())
+        "INSERT INTO subscriptions(user_id,token_hash,token_encrypted,revoked,created_at,rotated_at) VALUES(?,?,?,0,?,?) \
+         ON CONFLICT(user_id) DO UPDATE SET token_hash=excluded.token_hash, token_encrypted=excluded.token_encrypted, revoked=0, rotated_at=excluded.rotated_at")
+        .bind(user_id).bind(sha256_hex(token.as_bytes())).bind(stored).bind(now()).bind(now())
         .execute(pool).await?;
     Ok(token)
 }
 
+/// Reveal the current token from its encrypted copy. None for legacy
+/// rows issued before migration 0006 (hash only) or when the server
+/// key cannot decrypt — the admin must rotate once in that case.
+pub fn reveal_token(stored: Option<&str>) -> Option<String> {
+    let stored = stored.filter(|s| !s.is_empty())?;
+    secrets::decrypt_secret(stored).ok().filter(|t| !t.is_empty())
+}
+
 pub async fn status_json(pool: &SqlitePool, user_id: i64) -> Value {
-    let row = sqlx::query("SELECT revoked,created_at,rotated_at FROM subscriptions WHERE user_id=?")
+    let row = sqlx::query("SELECT revoked,created_at,rotated_at,token_encrypted FROM subscriptions WHERE user_id=?")
         .bind(user_id).fetch_optional(pool).await.ok().flatten();
     match row {
-        Some(r) => json!({"exists": true, "revoked": r.get::<i64,_>("revoked") != 0,
-            "created_at": r.get::<i64,_>("created_at"), "rotated_at": r.get::<Option<i64>,_>("rotated_at")}),
-        None => json!({"exists": false, "revoked": false}),
+        Some(r) => {
+            let revoked = r.get::<i64,_>("revoked") != 0;
+            let url = if revoked { None } else {
+                reveal_token(r.get::<Option<String>,_>("token_encrypted").as_deref())
+                    .map(|t| format!("/sub/{t}"))
+            };
+            json!({"exists": true, "revoked": revoked,
+                "url": url, "subscription_url": url,
+                "link_revealable": url.is_some(),
+                "created_at": r.get::<i64,_>("created_at"), "rotated_at": r.get::<Option<i64>,_>("rotated_at")})
+        },
+        None => json!({"exists": false, "revoked": false, "url": null,
+            "subscription_url": null, "link_revealable": false}),
     }
 }
 
@@ -42,8 +64,9 @@ pub async fn rotate(
                    "subscription_url": format!("/sub/{token}")})))
 }
 
-/// GET /api/subscriptions — admin list. Tokens are stored hashed, so no
-/// token/url is (or can be) included; rotate returns the new url once.
+/// GET /api/subscriptions — admin list, including the current link
+/// (from the encrypted token copy) so copy/QR work without rotating.
+/// Legacy hash-only rows return url=null until rotated once.
 pub async fn list_subscriptions(State(state): State<AppState>, Extension(ctx): Extension<AdminCtx>)
     -> ApiResult<Json<Value>>
 {
@@ -52,14 +75,14 @@ pub async fn list_subscriptions(State(state): State<AppState>, Extension(ctx): E
     let rows = if ctx.is_operator() {
         sqlx::query(
             "SELECT s.id AS id, s.user_id AS user_id, u.username AS user_name, \
-                    s.revoked AS revoked, s.created_at AS created_at, s.rotated_at AS rotated_at \
+                    s.revoked AS revoked, s.created_at AS created_at, s.rotated_at AS rotated_at, s.token_encrypted AS token_encrypted \
              FROM subscriptions s JOIN users u ON u.id = s.user_id \
              WHERE u.owner_admin_id=? ORDER BY s.id")
             .bind(ctx.admin_id).fetch_all(&pool).await?
     } else {
         sqlx::query(
             "SELECT s.id AS id, s.user_id AS user_id, u.username AS user_name, \
-                    s.revoked AS revoked, s.created_at AS created_at, s.rotated_at AS rotated_at \
+                    s.revoked AS revoked, s.created_at AS created_at, s.rotated_at AS rotated_at, s.token_encrypted AS token_encrypted \
              FROM subscriptions s JOIN users u ON u.id = s.user_id ORDER BY s.id")
             .fetch_all(&pool).await?
     };
@@ -67,7 +90,12 @@ pub async fn list_subscriptions(State(state): State<AppState>, Extension(ctx): E
         let revoked = r.get::<i64, _>("revoked") != 0;
         let created: i64 = r.get("created_at");
         let rotated: Option<i64> = r.get("rotated_at");
+        let url = if revoked { None } else {
+            reveal_token(r.get::<Option<String>, _>("token_encrypted").as_deref())
+                .map(|t| format!("/sub/{t}"))
+        };
         json!({
+            "url": url, "subscription_url": url, "link_revealable": url.is_some(),
             "id": r.get::<i64, _>("id"),
             "user_id": r.get::<i64, _>("user_id"),
             "user_name": r.get::<String, _>("user_name"),
@@ -175,9 +203,14 @@ pub async fn build_links(pool: &SqlitePool, user: &Value) -> ApiResult<Vec<(Stri
     for ib in crate::inbounds::list_inbounds(pool).await.iter().filter(|i| i.enabled) {
         if let Some(r) = rows.iter().find(|r| r.get::<String, _>("protocol") == ib.protocol) {
             let extra: Value = serde_json::from_str(&r.get::<String, _>("extra_json")).unwrap_or(json!({}));
-            if let Ok(link) = crate::inbounds::inbound_link(ib,
+            match crate::inbounds::inbound_link(ib,
                 &credentials[&ib.protocol], &extra, &host, &geo) {
-                out.push((ib.protocol.clone(), link));
+                Ok(link) => out.push((ib.protocol.clone(), link)),
+                // Never silently drop a config: a missing link with
+                // no trace is how "only WireGuard works" hid.
+                Err(e) => tracing::warn!(
+                    "subscription link skipped: inbound {} protocol {}: {e}",
+                    ib.tag, ib.protocol),
             }
         }
     }
@@ -197,8 +230,20 @@ pub async fn build_links(pool: &SqlitePool, user: &Value) -> ApiResult<Vec<(Stri
                 keepalive: ps.keepalive, dns: &ps.dns,
                 up_mbps: ps.up_mbps, down_mbps: ps.down_mbps,
                 obfs_password: &ps.obfs_password, wg_ws: ps.wg_ws, reality_public_key: "", reality_short_id: "" };
-            if let Ok(link) = protocols::client_link(proto, &credentials[proto], &extra, &ctx) {
-                out.push((proto.to_string(), link));
+            // MTProto: mtg has ONE shared secret — the per-user
+            // credential can never match the core, so every tg://
+            // link uses the shared secret from protocol settings.
+            let cred = if proto == "mtproto" {
+                if ps.mtproto_secret.is_empty() {
+                    tracing::warn!("mtproto link skipped: shared secret not configured");
+                    continue;
+                }
+                ps.mtproto_secret.clone()
+            } else { credentials[proto].clone() };
+            match protocols::client_link(proto, &cred, &extra, &ctx) {
+                Ok(link) => out.push((proto.to_string(), link)),
+                Err(e) => tracing::warn!(
+                    "subscription link skipped: protocol {proto}: {e}"),
             }
         }
     }
@@ -219,11 +264,33 @@ async fn user_by_token(pool: &SqlitePool, token: &str) -> ApiResult<Value> {
 }
 
 fn userinfo_header(user: &Value) -> String {
+    // Standard header clients (v2rayNG, Streisand, Hiddify, Clash,
+    // Shadowrocket, Happ) read to show remaining volume + time
+    // inside the app: total=0 / expire=0 mean unlimited.
     format!("upload={}; download={}; total={}; expire={}",
-        user["upload_bytes"].as_i64().unwrap_or(0),
-        user["download_bytes"].as_i64().unwrap_or(0),
-        user["volume_limit_bytes"].as_i64().unwrap_or(0),
-        user["expires_at"].as_i64().unwrap_or(0))
+        user["upload_bytes"].as_i64().unwrap_or(0).max(0),
+        user["download_bytes"].as_i64().unwrap_or(0).max(0),
+        user["volume_limit_bytes"].as_i64().unwrap_or(0).max(0),
+        user["expires_at"].as_i64().unwrap_or(0).max(0))
+}
+
+/// Smart-subscription headers on every raw format, like Arshia-Panel:
+/// usage/expiry for the client UI, profile title (base64: prefix is
+/// what clients expect), auto-update interval (hours) and the
+/// human subscription page URL.
+fn add_sub_headers(resp: &mut Response, user: &Value, token: &str, host: Option<&str>) {
+    let h = resp.headers_mut();
+    h.insert("subscription-userinfo", userinfo_header(user).parse().unwrap());
+    let title = format!("Vireon · {}", user["username"].as_str().unwrap_or(""));
+    h.insert("profile-title",
+        format!("base64:{}", B64.encode(title)).parse().unwrap());
+    h.insert("profile-update-interval", "12".parse().unwrap());
+    if let Some(host) = host.filter(|s| !s.is_empty()) {
+        if let Ok(v) = format!("https://{host}/sub/{token}").parse() {
+            h.insert("profile-web-page-url", v);
+        }
+    }
+    h.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
 }
 
 #[derive(Deserialize, Default)]
@@ -238,7 +305,8 @@ pub struct SubQuery {
 pub fn wants_html(accept: Option<&str>, format: Option<&str>) -> bool {
     match format {
         Some("html") => true,
-        Some("raw") | Some("base64") | Some("text") => false,
+        Some("raw") | Some("base64") | Some("text")
+        | Some("clash") | Some("singbox") | Some("sing-box") => false,
         _ => accept.map(|a| a.contains("text/html")).unwrap_or(false),
     }
 }
@@ -410,6 +478,10 @@ border-radius:14px;font-weight:800}}
 .qr svg{{max-width:200px;height:auto}}
 .actions{{display:grid;gap:10px}}
 .actions .ghost{{background:#16211a;color:#00ff8c;border:1px solid #1c2b22}}
+.apps{{display:grid;grid-template-columns:1fr 1fr;gap:10px}}
+.app{{background:#16211a;color:#e8f5ee;border:1px solid #1c2b22;padding:14px 10px;
+display:flex;flex-direction:column;gap:3px;align-items:center}}
+.app span{{color:#8aa598;font-size:12px;font-weight:400}}
 .guide{{background:#0e1511;border:1px solid #1c2b22;border-radius:14px;padding:12px;margin-bottom:10px}}
 .guide h3{{margin:0 0 6px;font-size:15px}}.guide p{{margin:0;line-height:1.9}}
 @media (max-width:420px){{.grid{{grid-template-columns:1fr 1fr;gap:8px}}
@@ -437,6 +509,17 @@ border-radius:14px;font-weight:800}}
 <div class="kv"><div class="k">موقعیت سرور</div><div class="v">{location}</div></div>
 <div class="kv"><div class="k">آپلود</div><div class="v">{upload_s}</div></div>
 <div class="kv"><div class="k">دانلود</div><div class="v">{download_s}</div></div>
+</div></div>
+<div class="card"><h2>ورود خودکار به برنامه</h2>
+<p class="muted" style="margin:0 0 12px">برنامه‌ات رو انتخاب کن تا اشتراک خودش وارد بشه و حجم و زمان باقی‌مانده رو داخل برنامه ببینی. اگه برنامه باز نشد، «کپی لینک اشتراک» رو بزن و دستی واردش کن.</p>
+<div class="apps">
+<button type="button" class="app" onclick="importApp('v2rayng',this)">v2rayNG<span>اندروید</span></button>
+<button type="button" class="app" onclick="importApp('hiddify',this)">Hiddify<span>همه دستگاه‌ها</span></button>
+<button type="button" class="app" onclick="importApp('streisand',this)">Streisand<span>آیفون</span></button>
+<button type="button" class="app" onclick="importApp('shadowrocket',this)">Shadowrocket<span>آیفون</span></button>
+<button type="button" class="app" onclick="importApp('happ',this)">Happ<span>آیفون · اندروید</span></button>
+<button type="button" class="app" onclick="importApp('clashmeta',this)">Clash Meta<span>اندروید</span></button>
+<button type="button" class="app" onclick="importApp('singbox',this)">sing-box<span>همه دستگاه‌ها</span></button>
 </div></div>
 <div class="card"><h2>کانفیگ‌ها</h2>
 {servers}</div>
@@ -466,6 +549,24 @@ copyText(el.value,btn)}}
 function copyAll(btn){{copyText(document.getElementById('all-links').value,btn)}}
 function toggleQr(i){{var el=document.getElementById('qr-'+i);
 if(el)el.hidden=!el.hidden}}
+function importApp(app,btn){{
+var base=location.origin+location.pathname;
+var enc=encodeURIComponent;
+var name=enc('Vireon');
+var url={{
+v2rayng:'v2rayng://install-sub?url='+enc(base),
+hiddify:'hiddify://import/'+base+'#'+name,
+streisand:'streisand://import/'+enc(base),
+shadowrocket:'shadowrocket://add/sub://'+btoa(base).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'')+'?remark='+name,
+happ:'happ://add/'+base,
+clashmeta:'clashmeta://install-config?url='+enc(base+'?format=clash')+'&name='+name,
+singbox:'sing-box://import-remote-profile?url='+enc(base+'?format=singbox')+'#'+name
+}}[app];
+if(!url)return;
+/* Copy first: if the app is not installed the deep link goes
+   nowhere, and the user still has the link to paste manually. */
+copyText(base,btn);
+setTimeout(function(){{location.href=url}},350)}}
 </script>
 </body></html>"#,
         used_s = fmt_bytes(used),
@@ -502,20 +603,31 @@ pub async fn public_sub(
         resp.headers_mut().insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
         return Ok(resp);
     }
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok())
+        .map(|s| s.split(':').next().unwrap_or(s).to_string());
     if status != "active" {
         let mut resp = (StatusCode::FORBIDDEN,
             format!("subscription {status}")).into_response();
-        resp.headers_mut().insert("subscription-userinfo",
-            userinfo_header(&user).parse().unwrap());
+        add_sub_headers(&mut resp, &user, &token, host.as_deref());
         return Ok(resp);
     }
     let links = build_links(&pool, &user).await?;
-    let body = B64.encode(links.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>().join("\n"));
+    // ?format=clash -> Mihomo YAML, ?format=singbox -> sing-box JSON
+    // profile; default stays the base64 link list every other
+    // client imports. All carry the smart headers above.
+    let (body, ctype) = match q.format.as_deref() {
+        Some("clash") => (crate::subformats::clash_yaml(
+            &crate::subformats::parse_links(&links)), "text/yaml; charset=utf-8"),
+        Some("singbox") | Some("sing-box") => (serde_json::to_string(
+            &crate::subformats::singbox_json(
+                &crate::subformats::parse_links(&links))).unwrap_or_default(),
+            "application/json; charset=utf-8"),
+        _ => (B64.encode(links.iter().map(|(_, l)| l.as_str())
+            .collect::<Vec<_>>().join("\n")), "text/plain; charset=utf-8"),
+    };
     let mut resp = body.into_response();
-    resp.headers_mut().insert(header::CONTENT_TYPE, "text/plain; charset=utf-8".parse().unwrap());
-    resp.headers_mut().insert("subscription-userinfo", userinfo_header(&user).parse().unwrap());
-    resp.headers_mut().insert("profile-title",
-        B64.encode(format!("Vireon-{}", user["username"].as_str().unwrap_or(""))).parse().unwrap());
+    resp.headers_mut().insert(header::CONTENT_TYPE, ctype.parse().unwrap());
+    add_sub_headers(&mut resp, &user, &token, host.as_deref());
     Ok(resp)
 }
 

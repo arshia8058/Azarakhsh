@@ -12,6 +12,7 @@ pub mod protocols;
 pub mod secrets;
 pub mod servers;
 pub mod settings;
+pub mod subformats;
 pub mod subscriptions;
 pub mod telemetry;
 pub mod telegram;
@@ -114,7 +115,15 @@ async fn pre_migration_backup(pool: &SqlitePool, path: &Path) -> Result<(), sqlx
         "SELECT MAX(version) FROM _sqlx_migrations WHERE success=1")
         .fetch_one(pool).await?;
     let applied = applied.unwrap_or(0);
-    if applied >= latest { return Ok(()); }
+    // Pending = any bundled migration not recorded as applied. MAX
+    // alone misses a missing middle version (snapshot skipped, then
+    // the migration ran unprotected).
+    let applied_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM _sqlx_migrations WHERE success=1")
+        .fetch_one(pool).await?;
+    if applied >= latest && applied_count >= migrator.migrations.len() as i64 {
+        return Ok(());
+    }
     let dest = PathBuf::from(format!("{}.pre-upgrade-v{}-{}.bak",
         path.display(), applied, now()));
     let dest_str = dest.to_string_lossy().to_string();

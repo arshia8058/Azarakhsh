@@ -244,6 +244,40 @@ async fn subscription_output_revoke_rotate() {
     for prefix in ["vless://", "vmess://", "trojan://", "ss://", "wireguard://", "tg://proxy?"] {
         assert!(decoded.contains(prefix), "missing {prefix} in:\n{decoded}");
     }
+    // Smart headers: title with base64: prefix + update interval,
+    // so clients show remaining volume/time and auto-refresh.
+    let title = r.headers.get("profile-title").unwrap().to_str().unwrap().to_string();
+    assert!(title.starts_with("base64:"), "{title}");
+    let title = String::from_utf8(B64.decode(&title["base64:".len()..]).unwrap()).unwrap();
+    assert!(title.contains("dave"), "{title}");
+    assert_eq!(r.headers.get("profile-update-interval").unwrap(), "12");
+    // Clash + sing-box formats carry the same headers and proxies.
+    let r = call(&t.app, "GET", &format!("/sub/{token}?format=clash"), None, None, None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.headers.contains_key("subscription-userinfo"));
+    for needle in ["proxies:", "type: vless", "type: vmess", "type: trojan",
+                   "type: ss", "proxy-groups:", "MATCH,Vireon"] {
+        assert!(r.text.contains(needle), "clash missing {needle}:\n{}", r.text);
+    }
+    let r = call(&t.app, "GET", &format!("/sub/{token}?format=singbox"), None, None, None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.headers.contains_key("subscription-userinfo"));
+    let cfg: Value = serde_json::from_str(&r.text).unwrap();
+    let types: Vec<&str> = cfg["outbounds"].as_array().unwrap().iter()
+        .filter_map(|o| o["type"].as_str()).collect();
+    for ty in ["selector", "vless", "vmess", "trojan", "shadowsocks"] {
+        assert!(types.contains(&ty), "singbox missing {ty}: {types:?}");
+    }
+    // Subscription page: one-tap app import buttons with deep links.
+    let r = call(&t.app, "GET", &format!("/sub/{token}?format=html"), None, None, None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    for needle in ["ورود خودکار به برنامه", "v2rayng://install-sub?url=",
+                   "hiddify://import/", "streisand://import/",
+                   "shadowrocket://add/sub://", "happ://add/",
+                   "clashmeta://install-config?url=",
+                   "sing-box://import-remote-profile?url="] {
+        assert!(r.text.contains(needle), "page missing {needle}");
+    }
     // Public info JSON
     let r = call(&t.app, "GET", &format!("/api/sub/{token}/info"), None, None, None).await;
     assert_eq!(r.body["username"], "dave");
@@ -388,7 +422,8 @@ async fn healthz_and_frontend_aliases() {
     let user_id = r.body["id"].as_i64().unwrap();
     let old_token = r.body["subscription_token"].as_str().unwrap().to_string();
 
-    // Subscriptions list: id/user/status/updated_at, never token or url.
+    // Subscriptions list: current link revealed (encrypted copy) so
+    // copy/QR work without rotating; raw token/hash never exposed.
     let r = call(&t.app, "GET", "/api/subscriptions", None, c, None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     let items = r.body["items"].as_array().unwrap();
@@ -398,8 +433,11 @@ async fn healthz_and_frontend_aliases() {
     assert_eq!(sub["user_name"], "ivan");
     assert_eq!(sub["status"], "active");
     assert!(sub["updated_at"].as_i64().unwrap() > 0);
-    assert!(sub.get("token").is_none() && sub.get("url").is_none()
-        && sub.get("token_hash").is_none(), "list must not leak token/url: {sub}");
+    assert!(sub.get("token").is_none() && sub.get("token_hash").is_none()
+        && sub.get("token_encrypted").is_none(), "list must not leak token/hash: {sub}");
+    assert_eq!(sub["url"], format!("/sub/{old_token}"),
+        "existing link must be revealable without rotate: {sub}");
+    assert_eq!(sub["link_revealable"], true);
     let sub_id = sub["id"].as_i64().unwrap();
 
     // Rotate by subscription id returns the new url once; old token dies.
@@ -422,6 +460,7 @@ async fn healthz_and_frontend_aliases() {
     assert_eq!(r.status, StatusCode::NOT_FOUND);
     let r = call(&t.app, "GET", "/api/subscriptions", None, c, None).await;
     assert_eq!(r.body["items"][0]["status"], "revoked");
+    assert!(r.body["items"][0]["url"].is_null(), "revoked link not revealed");
     let r = call(&t.app, "POST", "/api/subscriptions/99999/rotate", None, c, s).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
 
@@ -867,9 +906,10 @@ async fn subscription_page_negotiation_and_geo_naming() {
                    "id=\"all-links\"", "<svg", "🌐 Unknown | VLESS"] {
         assert!(r.text.contains(needle), "sub page missing {needle}");
     }
-    // One copy button per active config (6 protocols).
-    assert_eq!(r.text.matches("data-copy-target=").count(), 6);
-    assert_eq!(r.text.matches("class=\"cfg\"").count(), 6);
+    // One copy button per active config (6 protocols + SS-WS fallback).
+    assert_eq!(r.text.matches("data-copy-target=").count(), 7);
+    assert_eq!(r.text.matches("class=\"cfg\"").count(), 7);
+    assert!(r.text.contains("plugin=") && r.text.contains("Shadowsocks%20WS"), "SS-WS fallback missing");
 
     // Client Accept -> base64 (unchanged), names carry flag+country.
     let r = call_accept(&t.app, &format!("/sub/{token}"), "*/*").await;
@@ -948,7 +988,7 @@ async fn subscription_page_negotiation_and_geo_naming() {
 
     // Public info carries geo + counts.
     let r = call(&t.app, "GET", &format!("/api/sub/{token}/info"), None, None, None).await;
-    assert_eq!(r.body["active_configs"], 6);
+    assert_eq!(r.body["active_configs"], 7);
     assert_eq!(r.body["geo"]["status"], "unknown");
     assert!(r.body["days_left"].as_i64().unwrap() >= 29);
 }
@@ -1022,7 +1062,9 @@ async fn inbounds_crud_config_and_sub_links() {
     let r = call(&t.app, "GET", "/api/inbounds", None, c, None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     let items = r.body["items"].as_array().unwrap();
-    assert_eq!(items.len(), 4, "{items:?}");
+    assert_eq!(items.len(), 5, "{items:?}");
+    assert!(items.iter().any(|i| i["tag"] == "shadowsocks-ws"
+        && i["transport"] == "ws" && i["path"] == "/vireon-ss"));
     assert!(items.iter().any(|i| i["protocol"] == "shadowsocks" && i["enabled"] == true));
     // Create xhttp + reality inbounds
     let r = call(&t.app, "POST", "/api/inbounds",
@@ -1498,6 +1540,91 @@ async fn telemetry_ingest_auth_usage_device_limit_expired_ack() {
 }
 
 #[tokio::test]
+async fn presence_idle_goes_offline_everywhere() {
+    // Regression: online/offline always showed online. A user whose
+    // last traffic is older than the 120s window (or whose entry
+    // ended) must be offline in detail, list, connections and
+    // dashboard; fresh traffic flips them back online.
+    let t = test_app().await;
+    let (cookie, csrf) = setup_admin(&t.app).await;
+    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "idle"})), c, s).await;
+    let idle = r.body["id"].as_i64().unwrap();
+    let token = rotate_telemetry_token(&t.app, c, s).await;
+    let now = vireon::now();
+    // Stale not-ended stats entry (traffic 10 minutes ago).
+    let r = call_ingest(&t.app, "/api/telemetry/ingest", json!({"connections": [
+        {"external_id": "stats:idle", "username": "idle",
+         "started_at": now - 900, "last_seen_at": now - 600,
+         "upload_delta": 10, "download_delta": 10},
+    ]}), Some(&token)).await;
+    assert_eq!(r.body["accepted"], 1);
+    let r = call(&t.app, "GET", &format!("/api/users/{idle}"), None, c, None).await;
+    assert_eq!(r.body["online"], false, "stale user online: {}", r.text);
+    assert_eq!(r.body["active_connections"], 0);
+    let r = call(&t.app, "GET", "/api/users?search=idle", None, c, None).await;
+    assert_eq!(r.body["items"][0]["online"], false);
+    let r = call(&t.app, "GET", "/api/connections?status=active", None, c, None).await;
+    assert_eq!(r.body["total"], 0, "stale row in active list: {}", r.text);
+    let r = call(&t.app, "GET", "/api/connections?status=all", None, c, None).await;
+    assert_eq!(r.body["items"][0]["online"], false);
+    assert_eq!(r.body["items"][0]["stale"], true);
+    let r = call(&t.app, "GET", "/api/dashboard", None, c, None).await;
+    assert_eq!(r.body["online_users"], 0);
+    assert_eq!(r.body["active_connections"], 0);
+    // Fresh traffic -> online everywhere.
+    let r = call_ingest(&t.app, "/api/telemetry/ingest", json!({"connections": [
+        {"external_id": "stats:idle", "username": "idle",
+         "last_seen_at": vireon::now(), "upload_delta": 5, "download_delta": 5},
+    ]}), Some(&token)).await;
+    assert_eq!(r.body["accepted"], 1);
+    let r = call(&t.app, "GET", &format!("/api/users/{idle}"), None, c, None).await;
+    assert_eq!(r.body["online"], true);
+    let r = call(&t.app, "GET", "/api/dashboard", None, c, None).await;
+    assert_eq!(r.body["online_users"], 1);
+    // Ended (even with a fresh timestamp) -> offline immediately.
+    let r = call_ingest(&t.app, "/api/telemetry/ingest", json!({"connections": [
+        {"external_id": "stats:idle", "username": "idle", "ended": true,
+         "last_seen_at": vireon::now(), "upload_delta": 0, "download_delta": 0},
+    ]}), Some(&token)).await;
+    assert_eq!(r.body["accepted"], 1);
+    let r = call(&t.app, "GET", &format!("/api/users/{idle}"), None, c, None).await;
+    assert_eq!(r.body["online"], false, "ended user online: {}", r.text);
+    let r = call(&t.app, "GET", "/api/dashboard", None, c, None).await;
+    assert_eq!(r.body["online_users"], 0);
+    // Legacy core alias user<id> (stale agent username_map) and
+    // case-different panel username both canonicalize to the user:
+    // traffic delta -> online in Connections, ended -> offline.
+    let r = call_ingest(&t.app, "/api/telemetry/ingest", json!({"connections": [
+        {"external_id": format!("stats:user{idle}"), "username": format!("user{idle}"),
+         "last_seen_at": vireon::now(), "upload_delta": 7, "download_delta": 8},
+    ]}), Some(&token)).await;
+    assert_eq!(r.body["accepted"], 1, "alias ingest: {}", r.text);
+    assert_eq!(r.body["rejected"], 0);
+    let r = call(&t.app, "GET", "/api/connections?status=active", None, c, None).await;
+    assert_eq!(r.body["total"], 1, "alias user not active: {}", r.text);
+    assert_eq!(r.body["items"][0]["username"], "idle");
+    assert_eq!(r.body["items"][0]["online"], true);
+    let r = call_ingest(&t.app, "/api/telemetry/ingest", json!({"connections": [
+        {"external_id": "stats:IDLE", "username": "IDLE", "ended": true,
+         "last_seen_at": vireon::now(), "upload_delta": 0, "download_delta": 0},
+    ]}), Some(&token)).await;
+    assert_eq!(r.body["accepted"], 1);
+    // The alias row is still fresh; end it too, then offline.
+    let r = call_ingest(&t.app, "/api/telemetry/ingest", json!({"connections": [
+        {"external_id": format!("stats:user{idle}"), "username": format!("user{idle}"),
+         "ended": true, "last_seen_at": vireon::now(),
+         "upload_delta": 0, "download_delta": 0},
+    ]}), Some(&token)).await;
+    assert_eq!(r.body["accepted"], 1);
+    let r = call(&t.app, "GET", "/api/connections?status=active", None, c, None).await;
+    assert_eq!(r.body["total"], 0, "ended alias still active: {}", r.text);
+    let r = call(&t.app, "GET", &format!("/api/users/{idle}"), None, c, None).await;
+    assert_eq!(r.body["online"], false);
+}
+
+#[tokio::test]
 async fn telemetry_rbac_scoping_and_disconnect_request() {
     let t = test_app().await;
     let (cookie, csrf) = setup_admin(&t.app).await;
@@ -1948,4 +2075,123 @@ async fn stage8_pre_migration_backup_snapshot() {
     let result = vireon::connect_db(&db_path).await;
     assert!(result.is_err(), "re-running 0005 must fail on duplicate column");
     assert_eq!(snapshots(&t.dir), 1, "pre-upgrade snapshot written first");
+}
+
+#[tokio::test]
+async fn speed_limits_crud_ingest_and_enforcement_honesty() {
+    let t = test_app().await;
+    let (cookie, csrf) = setup_admin(&t.app).await;
+    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
+    // Create with Mbps (fractional) -> stored kbps, echoed both ways.
+    let r = call(&t.app, "POST", "/api/users", Some(json!({
+        "username": "slow", "speed_limit_up_mbps": 0.5, "speed_limit_down_mbps": 5
+    })), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "create: {}", r.text);
+    assert_eq!(r.body["speed_limit_up_kbps"], 500);
+    assert_eq!(r.body["speed_limit_down_kbps"], 5000);
+    assert_eq!(r.body["speed_limit_down_mbps"], 5.0);
+    // No agent report yet: must not claim active.
+    assert_eq!(r.body["speed_enforcement"], "unknown");
+    let id = r.body["id"].as_i64().unwrap();
+    // Invalid limits rejected, nothing mutated.
+    for bad in [json!({"speed_limit_up_mbps": -1}), json!({"speed_limit_down_kbps": -5}),
+                json!({"speed_limit_up_mbps": 99999})] {
+        let r = call(&t.app, "PUT", &format!("/api/users/{id}"), Some(bad), c, s).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "bad limit: {}", r.text);
+    }
+    // Update down limit; change log records it.
+    let r = call(&t.app, "PUT", &format!("/api/users/{id}"),
+        Some(json!({"speed_limit_down_mbps": 2})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "update: {}", r.text);
+    assert_eq!(r.body["speed_limit_down_kbps"], 2000);
+    let r = call(&t.app, "GET", &format!("/api/users/{id}/events"), None, c, s).await;
+    assert!(r.body["items"].as_array().unwrap().iter()
+        .any(|e| e["action"] == "speed_limit"), "speed_limit event: {}", r.text);
+    // Unlimited user.
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "fast"})), c, s).await;
+    assert_eq!(r.body["speed_limit_up_kbps"], 0);
+    // Ingest returns limits for the agent; agent reports cannot enforce.
+    let token = rotate_telemetry_token(&t.app, c, s).await;
+    let r = call_ingest(&t.app, "/api/telemetry/ingest", json!({
+        "connections": [],
+        "enforcement": {"mode": "none", "enforced_users": [],
+                        "unenforced_users": ["slow"], "detail": "unmapped"}
+    }), Some(&token)).await;
+    assert_eq!(r.status, StatusCode::OK, "ingest: {}", r.text);
+    let limits = r.body["speed_limits"].as_array().unwrap();
+    assert_eq!(limits.len(), 1, "only limited users: {}", r.text);
+    assert_eq!(limits[0]["username"], "slow");
+    assert_eq!(limits[0]["up_kbps"], 500);
+    assert_eq!(limits[0]["down_kbps"], 2000);
+    // Panel now honestly shows not_enforced for slow, unlimited for fast.
+    let r = call(&t.app, "GET", "/api/users", None, c, s).await;
+    let items = r.body["items"].as_array().unwrap();
+    let slow = items.iter().find(|u| u["username"] == "slow").unwrap();
+    let fast = items.iter().find(|u| u["username"] == "fast").unwrap();
+    assert_eq!(slow["speed_enforcement"], "not_enforced");
+    assert_eq!(fast["speed_enforcement"], "unlimited");
+    // Agent then reports enforcement active.
+    let r = call_ingest(&t.app, "/api/telemetry/ingest", json!({
+        "connections": [],
+        "enforcement": {"mode": "police", "enforced_users": ["slow"],
+                        "unenforced_users": [], "detail": ""}
+    }), Some(&token)).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = call(&t.app, "GET", &format!("/api/users/{id}"), None, c, s).await;
+    assert_eq!(r.body["speed_enforcement"], "active", "detail: {}", r.text);
+    // Clearing limits back to unlimited.
+    let r = call(&t.app, "PUT", &format!("/api/users/{id}"), Some(json!({
+        "speed_limit_up_mbps": 0, "speed_limit_down_mbps": 0})), c, s).await;
+    assert_eq!(r.body["speed_limit_up_kbps"], 0);
+    let r = call(&t.app, "GET", &format!("/api/users/{id}"), None, c, s).await;
+    assert_eq!(r.body["speed_enforcement"], "unlimited");
+}
+
+#[tokio::test]
+async fn mtproto_shared_secret_and_sponsor_channel() {
+    let t = test_app().await;
+    let (cookie, csrf) = setup_admin(&t.app).await;
+    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
+    // Sponsor channel + adtag + FakeTLS SNI save; bad adtag rejected.
+    let r = call(&t.app, "PUT", "/api/protocols/mtproto",
+        Some(json!({"settings": {"sni": "dl.google.com",
+            "sponsor_channel": "@mychannel", "adtag": "not-hex"}})), c, s).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    let adtag = "ab".repeat(16);
+    let r = call(&t.app, "PUT", "/api/protocols/mtproto",
+        Some(json!({"settings": {"sni": "dl.google.com",
+            "sponsor_channel": "@mychannel", "adtag": adtag}})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["settings"]["sponsor_channel"], "@mychannel");
+    assert_eq!(r.body["settings"]["sponsor_active"], true);
+    assert_eq!(r.body["settings"]["mtproto_secret_configured"], true);
+    assert!(!r.text.contains("proto_mtproto_secret"), "{}", r.text);
+    // Two users get the SAME tg secret (shared core secret).
+    let mut secrets = vec![];
+    for name in ["mtuser1", "mtuser2"] {
+        let r = call(&t.app, "POST", "/api/users",
+            Some(json!({"username": name})), c, s).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        let id = r.body["id"].as_i64().unwrap();
+        let r = call(&t.app, "GET", &format!("/api/users/{id}/links"), None, c, None).await;
+        let link = r.body["links"]["mtproto"].as_str().unwrap().to_string();
+        assert!(link.contains("secret=ee"), "{link}");
+        secrets.push(link.split("secret=").nth(1).unwrap().to_string());
+    }
+    assert_eq!(secrets[0], secrets[1], "mtproto secret must be shared");
+    // Server config = mtg shape with sponsor adtag in TOML.
+    let r = call(&t.app, "GET", "/api/protocols/mtproto/server-config", None, c, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let cfg = &r.body["config"];
+    assert_eq!(cfg["engine"], "mtg");
+    assert_eq!(cfg["sponsor_active"], true);
+    assert!(cfg["mtg_config_toml"].as_str().unwrap()
+        .contains(&format!("adtag = \"{}\"", "ab".repeat(16))), "{cfg}");
+    assert!(cfg["secret"].as_str().unwrap().starts_with("ee"));
+    assert!(cfg["secret"].as_str().unwrap().contains(&secrets[0][2..34]));
+    // No per-user shape/secrets; TOML also at top level for deploy tooling.
+    assert!(cfg.get("users").is_none(), "mtproto per-user entries: {cfg}");
+    assert_eq!(r.body["mtg_config_toml"], cfg["mtg_config_toml"]);
+    assert!(r.body["mtg_config_toml"].as_str().unwrap().contains("secret = \""));
 }

@@ -134,7 +134,10 @@ async fn secrets_encrypted_at_rest_migration_and_errors() {
     let wg_priv_enc = wg_priv.replace('+', "%2B").replace('/', "%2F").replace('=', "%3D");
     assert!(links["wireguard"].contains(&wg_priv_enc), "{}", links["wireguard"]);
     assert!(links["wireguard"].contains("publickey="), "{}", links["wireguard"]);
-    assert!(links["mtproto"].contains("0123456789abcdef0123456789abcdef"));
+    // MTProto: link carries the SHARED core secret (mtg = one
+    // secret), never the per-user credential.
+    assert!(links["mtproto"].starts_with("tg://proxy?"), "{}", links["mtproto"]);
+    assert!(!links["mtproto"].contains("0123456789abcdef0123456789abcdef"));
     for link in links.values() {
         assert!(!link.contains("enc:v1:"), "ciphertext leaked into link: {link}");
     }

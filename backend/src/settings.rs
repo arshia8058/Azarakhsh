@@ -72,6 +72,16 @@ pub struct ProtocolSettings {
     /// WG packets ride a WSS tunnel (wstunnel/udp2raw style) to the
     /// panel domain. Requires the matching server-side WS endpoint.
     pub wg_ws: bool,
+    /// MTProto SHARED secret (32 hex). mtg serves exactly ONE secret;
+    /// per-user secrets can never match the core (root cause of
+    /// "Telegram proxy doesn't work" for every user). All tg:// links
+    /// use this; encrypted at rest, never returned via protocol_json.
+    pub mtproto_secret: String,
+    /// Sponsor-channel adtag from @MTProxybot (32 hex); empty = off.
+    pub adtag: String,
+    /// Sponsor channel display name/@username shown in panel only;
+    /// Telegram shows the channel bound to the adtag by MTProxybot.
+    pub sponsor_channel: String,
 }
 
 /// Normalize a cert SHA256 fingerprint to 64 lowercase hex chars.
@@ -133,8 +143,25 @@ pub fn protocol_settings(map: &HashMap<String, String>, p: &str) -> ProtocolSett
         },
         wg_ws: matches!(map.get(&format!("proto_{p}_wg_ws")).map(|v| v.as_str()),
             Some("1") | Some("true")),
+        mtproto_secret: match crate::secrets::decrypt_secret(
+            &get(format!("proto_{p}_secret"))) {
+            Ok(v) if valid_mtproto_secret(&v) => v.to_ascii_lowercase(),
+            Ok(_) => String::new(),
+            Err(e) => { tracing::error!("mtproto secret unavailable: {e}"); String::new() }
+        },
+        adtag: { let v = get(format!("proto_{p}_adtag"));
+            if valid_adtag(&v) { v.to_ascii_lowercase() } else { String::new() } },
+        sponsor_channel: get(format!("proto_{p}_sponsor_channel")),
     }
 }
+
+/// MTProto core secret: exactly 16 bytes hex (FakeTLS ee… form is
+/// built from it + SNI at link/config generation time).
+pub fn valid_mtproto_secret(v: &str) -> bool {
+    v.len() == 32 && v.chars().all(|c| c.is_ascii_hexdigit())
+}
+/// @MTProxybot sponsor adtag: 32 hex chars.
+pub fn valid_adtag(v: &str) -> bool { valid_mtproto_secret(v) }
 
 /// Frontend-shaped protocol object (also keeps the legacy name/port fields).
 pub fn protocol_json(map: &HashMap<String, String>, p: &str) -> serde_json::Value {
@@ -163,6 +190,10 @@ pub fn protocol_json(map: &HashMap<String, String>, p: &str) -> serde_json::Valu
             "down_mbps": s.down_mbps,
             "obfs_password": s.obfs_password,
             "wg_ws": s.wg_ws,
+            "adtag": s.adtag,
+            "sponsor_channel": s.sponsor_channel,
+            "sponsor_active": valid_adtag(&s.adtag),
+            "mtproto_secret_configured": valid_mtproto_secret(&s.mtproto_secret),
         },
     })
 }
@@ -200,6 +231,16 @@ pub async fn ensure_defaults(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         let stored = crate::secrets::encrypt_secret(&B64.encode(secret.to_bytes()))
             .map_err(|e| sqlx::Error::Configuration(e.into()))?;
         sqlx::query("INSERT OR IGNORE INTO settings(key,value) VALUES('wg_server_private',?)")
+            .bind(stored).execute(pool).await?;
+    }
+    // Shared MTProto secret (mtg = one secret for all users).
+    let exists: Option<String> = sqlx::query_scalar(
+        "SELECT value FROM settings WHERE key='proto_mtproto_secret'")
+        .fetch_optional(pool).await?;
+    if exists.is_none() {
+        let stored = crate::secrets::encrypt_secret(&crate::random_hex(16))
+            .map_err(|e| sqlx::Error::Configuration(e.into()))?;
+        sqlx::query("INSERT OR IGNORE INTO settings(key,value) VALUES('proto_mtproto_secret',?)")
             .bind(stored).execute(pool).await?;
     }
     // Pre-existing plaintext secret rows (telegram token, WG server

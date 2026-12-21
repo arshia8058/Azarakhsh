@@ -40,7 +40,7 @@ function Chart({ rows }: { rows: any[] }) {
 
 export default function Dashboard() {
   const { t, locale } = useI18n();
-  const { data, error, loading, reload } = useFetch(async () => unwrap(await api.get('/dashboard')));
+  const { data, error, loading, reload } = useFetch(async () => unwrap(await api.get('/dashboard')), [], 30000);
   const history = useFetch(async () => {
     try { return listOf(unwrap(await api.get('/server/resources/history?hours=24'))); }
     catch { return []; }

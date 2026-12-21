@@ -54,6 +54,9 @@ export default function UserDetail({ id, back, role = 'owner' }: { id: string | 
     [t('startAt'), pick(u, 'start_at') ? fmtDate(u.start_at, locale) : '—'],
     [t('expiry'), pick(u, 'expires_at', 'expiry') ? fmtDate(pick(u, 'expires_at', 'expiry'), locale) : t('never')],
     [t('deviceLimit'), num(u.device_limit) ? String(u.device_limit) : t('unlimited')],
+    [t('speedLimit'), (u.speed_limit_up_kbps || u.speed_limit_down_kbps)
+      ? <span dir="ltr">↑{u.speed_limit_up_mbps || '∞'} ↓{u.speed_limit_down_mbps || '∞'} Mbps · {u.speed_enforcement === 'active' ? t('speedEnforced') : u.speed_enforcement === 'not_enforced' ? t('speedNotEnforced') : t('speedUnknown')}</span>
+      : t('unlimited')],
     ...(u.expiry_message ? [[t('expiryMessage'), u.expiry_message] as [string, React.ReactNode]] : []),
     [t('online'), <Badge value={u.online ? 'online' : 'offline'} />],
     [t('lastSeen'), pick(u, 'last_seen_at') ? fmtDate(u.last_seen_at, locale) : '—'],
