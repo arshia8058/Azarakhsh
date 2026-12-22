@@ -17,8 +17,9 @@ import Audit from './pages/Audit';
 import Operators from './pages/Operators';
 import Connections from './pages/Connections';
 import SpeedTest from './pages/SpeedTest';
+import Update from './pages/Update';
 
-type Route = 'dashboard' | 'users' | 'user' | 'connections' | 'protocols' | 'inbounds' | 'subscriptions' | 'server' | 'speedtest' | 'backup' | 'settings' | 'audit' | 'operators';
+type Route = 'dashboard' | 'users' | 'user' | 'connections' | 'protocols' | 'inbounds' | 'subscriptions' | 'server' | 'speedtest' | 'update' | 'backup' | 'settings' | 'audit' | 'operators';
 export type Role = 'owner' | 'admin' | 'operator' | 'viewer';
 const FULL: Role[] = ['owner', 'admin'];
 const NAV: { route: Route; key: Key; icon: string; roles: Role[]; group: Key }[] = [
@@ -31,6 +32,7 @@ const NAV: { route: Route; key: Key; icon: string; roles: Role[]; group: Key }[]
   { route: 'subscriptions', group: 'groupNetwork', key: 'subscriptions', icon: '↗', roles: ['owner', 'admin', 'operator'] },
   { route: 'server', group: 'groupSystem', key: 'server', icon: '▦', roles: ['owner', 'admin', 'viewer'] },
   { route: 'speedtest', group: 'groupSystem', key: 'speedtest', icon: '⚡', roles: FULL },
+  { route: 'update', group: 'groupSystem', key: 'update', icon: '⬆', roles: ['owner'] },
   { route: 'backup', group: 'groupSystem', key: 'backup', icon: '⧉', roles: FULL },
   { route: 'audit', group: 'groupSystem', key: 'audit', icon: '☰', roles: FULL },
   { route: 'settings', group: 'groupSystem', key: 'settings', icon: '⚙', roles: FULL },
@@ -152,6 +154,7 @@ export default function App() {
         {shownRoute === 'subscriptions' && <Subscriptions />}
         {shownRoute === 'server' && <Server />}
         {shownRoute === 'speedtest' && <SpeedTest />}
+        {shownRoute === 'update' && <Update />}
         {shownRoute === 'backup' && <Backup />}
         {shownRoute === 'audit' && <Audit />}
         {shownRoute === 'settings' && <Settings />}

@@ -18,6 +18,7 @@ pub mod subscriptions;
 pub mod telemetry;
 pub mod telegram;
 pub mod users;
+pub mod updater;
 
 use axum::{http::StatusCode, response::{IntoResponse, Response}, Json};
 use rand::RngCore;
@@ -45,6 +46,8 @@ pub struct AppState {
     pub panel_port: u16,
     /// Speed-test job state (one run at a time, in-memory only).
     pub speedtest: speedtest::SpeedState,
+    /// Self-update job state (one at a time, in-memory only).
+    pub update: updater::UpdateState,
 }
 impl AppState {
     pub async fn pool(&self) -> SqlitePool { self.pool.read().await.clone() }
@@ -210,6 +213,7 @@ pub async fn make_state(db_path: PathBuf, backup_dir: PathBuf) -> Result<AppStat
             .filter(|v| !v.is_empty()).map(PathBuf::from),
         panel_port,
         speedtest: speedtest::SpeedState::default(),
+        update: updater::UpdateState::default(),
     })
 }
 

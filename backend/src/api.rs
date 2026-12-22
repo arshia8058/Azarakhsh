@@ -1,5 +1,5 @@
 use crate::{audit, auth, backup, dashboard, geo, inbounds, maintenance, now, operators,
-            protocols, servers, settings, speedtest, subscriptions, telegram, telemetry, users, AppState};
+            protocols, servers, settings, speedtest, subscriptions, telegram, telemetry, updater, users, AppState};
 use axum::{extract::{Request, State}, http::{header, StatusCode},
            middleware::{self, Next}, response::{IntoResponse, Response},
            routing::{delete, get, post, put}, Json, Router};
@@ -152,6 +152,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/telemetry/token/rotate", post(telemetry::rotate_token))
         .route("/api/server/resources/history", get(servers::resources_history))
         .route("/api/speedtest", get(speedtest::get).post(speedtest::start))
+        .route("/api/update/status", get(updater::status))
+        .route("/api/update/check", post(updater::check))
+        .route("/api/update/apply", post(updater::apply))
         .route_layer(middleware::from_fn_with_state(state.clone(), auth::require_auth));
 
     let frontend_dir = state.frontend_dir.clone();

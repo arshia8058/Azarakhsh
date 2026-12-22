@@ -47,6 +47,8 @@ impl AdminCtx {
 pub fn authorize(role: &str, method: &str, path: &str) -> bool {
     let read = matches!(method, "GET" | "HEAD" | "OPTIONS");
     if path.starts_with("/api/operators") { return role == "owner"; }
+    // Self-update replaces the panel binary: owner only, even reads.
+    if path.starts_with("/api/update") { return role == "owner"; }
     // Structured logs carry usernames/detail: owner/admin only.
     if path == "/api/logs" { return role == "owner" || role == "admin"; }
     // Session management: owner/admin only (scope checked in handlers).
