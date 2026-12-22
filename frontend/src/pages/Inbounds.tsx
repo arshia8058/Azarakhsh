@@ -100,7 +100,7 @@ export default function Inbounds() {
           <div className="grid grid-cols-2 gap-2">
             {(['domain', 'direct'] as const).map(m =>
               <button type="button" key={m}
-                className={`border rounded-md px-3 py-2.5 text-sm cursor-pointer transition ${form.mode === m ? 'border-primary/60 text-primaryText bg-primary/10' : 'border-line text-muted'}`}
+                className={`border rounded-xl px-3 py-2.5 text-sm cursor-pointer transition ${form.mode === m ? 'border-primary/60 text-primaryText bg-primary/10' : 'border-line text-muted'}`}
                 onClick={() => setForm((f: any) => ({ ...f, mode: m,
                   transport: m === 'domain' && !DOMAIN_TRANSPORTS.includes(f.transport) ? 'ws' : f.transport,
                   security: m === 'domain' ? 'tls' : f.security }))}>
@@ -120,7 +120,7 @@ export default function Inbounds() {
         <div className="sm:col-span-2"><label className={label}>{t('openPorts')}</label>
           {ports.length > 0 && <div className="flex flex-wrap gap-2 mb-2">{ports.map((p: any) =>
             <button type="button" key={p.port} title={p.source === 'allocated' ? t('allocatedPort') : t('freePort')}
-              className={`border rounded-md px-2.5 py-1.5 text-xs cursor-pointer transition ${Number(form.port) === p.port ? 'border-primary/60 text-primaryText bg-primary/10' : 'border-line text-muted'}`}
+              className={`border rounded-xl px-2.5 py-1.5 text-xs cursor-pointer transition ${Number(form.port) === p.port ? 'border-primary/60 text-primaryText bg-primary/10' : 'border-line text-muted'}`}
               onClick={() => set('port', p.port)}>
               <span dir="ltr">{p.port}</span>{' '}
               <span className="opacity-70">{p.source === 'allocated' ? '●' : '○'}</span>

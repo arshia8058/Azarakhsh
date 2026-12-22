@@ -1,4 +1,4 @@
-# Vireon Security Notes
+# ADRAKHSH Security Notes
 
 Scope: the panel, its installer (`installer/install.sh`), the management CLI
 (`scripts/vireonctl.sh`, installed as `vireonctl`) and the systemd unit.
@@ -112,7 +112,7 @@ Protocol-level status is in `docs/PROTOCOLS.md`; install steps in
   `VIREON_BACKUP_PASSPHRASE` for encrypted backups (or encrypt before
   storing anywhere shared), keep the passphrase separate, and test
   restores before you need them.
-- **Updates.** Keep Ubuntu patched (`apt-get upgrade`), and update Vireon
+- **Updates.** Keep Ubuntu patched (`apt-get upgrade`), and update ADRAKHSH
   with `vireonctl update` from a checksum-verified source.
 - **Logs.** `vireonctl logs` reads the journal. Audit logs of admin actions
   are a backend responsibility (see architecture doc); review them after

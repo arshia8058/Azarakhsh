@@ -19,9 +19,9 @@ function StatusBadge({ status }: { status: string }) {
   const map: Record<string, [Key, string]> = {
     ok: ['speedtestOk', 'bg-success/15 text-success border-success/40'],
     error: ['speedtestError', 'bg-red-500/15 text-red-300 border-red-500/40'],
-    unsupported: ['speedtestUnsupported', 'bg-amber-500/15 text-amber-300 border-amber-500/40'],
+    unsupported: ['speedtestUnsupported', 'bg-warning/15 text-warning border-warning/40'],
     running: ['speedtestRunning', 'bg-sky-500/15 text-sky-300 border-sky-500/40'],
-    pending: ['speedtestPending', 'bg-zinc-500/15 text-zinc-300 border-zinc-500/40'],
+    pending: ['speedtestPending', 'bg-panel2 text-muted border-line'],
   };
   const [key, cls] = map[status] ?? map.pending;
   return <span className={`inline-flex px-2 py-0.5 rounded-full border text-xs whitespace-nowrap ${cls}`}>
@@ -35,18 +35,18 @@ function ResultCard({ item, title }: { item: any; title?: string }) {
   return <Card className="!p-4">
     <div className="flex items-start justify-between gap-3">
       <div className="min-w-0">
-        <p className="font-bold text-slate-100 truncate" dir="auto">{title ?? item.name}</p>
+        <p className="font-bold text-text truncate" dir="auto">{title ?? item.name}</p>
         {item.endpoint && <p className="text-[11px] text-muted truncate" dir="ltr">{item.endpoint}</p>}
       </div>
       <StatusBadge status={item.status} />
     </div>
     <div className="grid grid-cols-2 gap-3 mt-4">
-      <div className="bg-ink border border-line rounded-md px-3 py-2.5">
+      <div className="bg-ink border border-line rounded-xl px-3 py-2.5">
         <p className="text-[11px] text-muted">{t('speedtestPing')}</p>
         <p className="text-lg font-extrabold tabular-nums" dir="ltr">
           {item.latency_ms != null ? `${Number(item.latency_ms).toLocaleString(locale)} ms` : '—'}</p>
       </div>
-      <div className="bg-ink border border-line rounded-md px-3 py-2.5">
+      <div className="bg-ink border border-line rounded-xl px-3 py-2.5">
         <p className="text-[11px] text-muted">{t('speedtestDownload')}</p>
         <p className="text-lg font-extrabold tabular-nums text-primaryText" dir="ltr">
           {item.download_mbps != null ? `${Number(item.download_mbps).toLocaleString(locale)} Mbps` : '—'}</p>
@@ -55,7 +55,7 @@ function ResultCard({ item, title }: { item: any; title?: string }) {
     {item.bytes != null && <p className="text-[11px] text-muted mt-2" dir="auto">
       {fmtBytes(item.bytes, locale)}
       {item.duration_ms != null && <> · {(item.duration_ms / 1000).toLocaleString(locale)}s</>}</p>}
-    {noteKey && <p className="text-xs text-amber-200/90 mt-2">{t(noteKey)}</p>}
+    {noteKey && <p className="text-xs text-warning/90 mt-2">{t(noteKey)}</p>}
     {item.error && <p className="text-xs text-red-300 mt-2 break-words" dir="ltr">{item.error}</p>}
   </Card>;
 }
@@ -97,7 +97,7 @@ export default function SpeedTest() {
           <h2 className="font-extrabold text-lg">{t('speedtest')}</h2>
           <p className="text-sm text-muted mt-1">{t('speedtestHint')}</p>
           {job?.tested_with && <p className="text-xs text-muted mt-2">
-            {t('speedtestTestedWith')}: <span dir="auto" className="text-slate-200">{job.tested_with}</span>
+            {t('speedtestTestedWith')}: <span dir="auto" className="text-text">{job.tested_with}</span>
             {' · '}{t('speedtestNote')}</p>}
           {job?.finished_at && !job.running && <p className="text-xs text-muted mt-1">
             {t('speedtestLastRun')}: {fmtDate(job.finished_at, locale)}</p>}

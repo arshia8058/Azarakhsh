@@ -1,15 +1,15 @@
-# Vireon core telemetry agent
+# ADRAKHSH core telemetry agent
 
 Single-file Python 3 (stdlib only, no pip dependencies) agent that runs
 next to sing-box on the proxy server and reports real connections and
-traffic to the Vireon panel (`POST /api/telemetry/ingest`, contract in
+traffic to the ADRAKHSH panel (`POST /api/telemetry/ingest`, contract in
 [`../docs/TELEMETRY.md`](../docs/TELEMETRY.md)). It also executes the
 panel's disconnect list and acks only after verifying a connection is
 actually closed.
 
 ```
 sing-box ── Clash API /connections ──┐
-         └─ V2Ray stats gRPC (opt.) ─┤─ vireon-agent ──▶ Vireon panel
+         └─ V2Ray stats gRPC (opt.) ─┤─ vireon-agent ──▶ ADRAKHSH panel
                                      │   ◀── disconnect list ──┘
                                      └─ DELETE /connections/{id} ─▶ sing-box
 ```
@@ -107,7 +107,7 @@ secret):
 ```
 
 V2Ray stats (only if your sing-box was built with `with_v2ray_api`;
-`stats.users` must list every Vireon username — your config sync must
+`stats.users` must list every ADRAKHSH username — your config sync must
 regenerate this list when users change, and new users are uncounted
 until it does):
 
@@ -169,7 +169,7 @@ the same env vars and a persistent `VIREON_STATE_FILE` path.
 | `VIREON_SUDOKU_SECRET_FILE` / `VIREON_SUDOKU_SECRET` | — | Sudoku controller Bearer secret (file preferred) |
 | `VIREON_TRAFFIC_SOURCE` | `auto` | `auto` (V2Ray if configured, else Clash), `clash`, or `v2ray`. Traffic always comes from exactly one source — never both. In `auto`+V2Ray, a stats outage defers deltas instead of falling back to Clash (which would double-count). |
 | `VIREON_INBOUND_USER_MAP` | — | `tag=username,...` or JSON object |
-| `VIREON_USERNAME_MAP` | — | Rename core usernames to Vireon usernames, same format |
+| `VIREON_USERNAME_MAP` | — | Rename core usernames to ADRAKHSH usernames, same format |
 | `VIREON_SPEED_POLICE` | `1` | Token-bucket speed-limit policing via Clash connection close (see docs/TELEMETRY.md) |
 | `VIREON_TC_INTERFACE` | — | Kernel WG/TUN interface for tc/HTB per-peer shaping (root + iproute2) |
 | `VIREON_TC_USER_IPS` | — | `username=peer-ip,...` for tc shaping |

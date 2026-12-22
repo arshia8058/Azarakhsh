@@ -1,6 +1,6 @@
-# راه‌اندازی Vireon روی Altare — آموزش کامل قدم‌به‌قدم
+# راه‌اندازی ADRAKHSH روی Altare — آموزش کامل قدم‌به‌قدم
 
-این پوشه آموزش کامل اجرای Vireon روی **Altare** است: ساخت Sandbox،
+این پوشه آموزش کامل اجرای ADRAKHSH روی **Altare** است: ساخت Sandbox،
 پورت‌ها (Allocation)، دامنه HTTPS رایگان، دستور شروع (Startup)،
 چیدمان پروتکل‌ها روی پورت‌های محدود، و رفع اشکال. برای نصب روی
 سرور واقعی Ubuntu به [README اصلی](../../README.md) و
@@ -23,7 +23,7 @@
 - [قدم ۱ — ساخت Sandbox اوبونتو](#قدم-۱--ساخت-sandbox-اوبونتو)
 - [قدم ۲ — پورت‌ها (Allocation)](#قدم-۲--پورتها-allocation)
 - [قدم ۳ — دامنه HTTPS رایگان](#قدم-۳--دامنه-https-رایگان)
-- [قدم ۴ — نصب Vireon و هسته‌ها](#قدم-۴--نصب-vireon-و-هستهها)
+- [قدم ۴ — نصب ADRAKHSH و هسته‌ها](#قدم-۴--نصب-vireon-و-هستهها)
 - [قدم ۵ — چیدمان پروتکل‌ها روی پورت‌های محدود](#قدم-۵--چیدمان-پروتکلها-روی-پورتهای-محدود)
 - [قدم ۶ — دستور شروع (Startup) و ماندگاری](#قدم-۶--دستور-شروع-startup-و-ماندگاری)
 - [قدم ۷ — تنظیم پنل و اولین کاربر](#قدم-۷--تنظیم-پنل-و-اولین-کاربر)
@@ -34,7 +34,7 @@
 
 1. وارد [console.altare.gg](https://console.altare.gg) شوید.
 2. یک اپ جدید از نوع **Ubuntu 24.04 Sandbox** بسازید (نه Node/Python؛
-   Vireon باینری مستقل است و به nginx و sing-box و ابزار سیستمی نیاز
+   ADRAKHSH باینری مستقل است و به nginx و sing-box و ابزار سیستمی نیاز
    دارد).
 3. منابع رایگان معمول: ۱٫۲۵ هسته CPU، ‏۴ گیگابایت RAM، ‏۱۵ گیگابایت
    دیسک — برای پنل و چند کاربر کافی است.
@@ -98,12 +98,12 @@ apt-get install -y curl ca-certificates nginx jq openssl \
    دامنه را با `$http_x_forwarded_host` انجام دهید، نه `server_name`
    تنها؛ وگرنه درخواست به سرور پیش‌فرض اشتباه می‌رود.
 
-## قدم ۴ — نصب Vireon و هسته‌ها
+## قدم ۴ — نصب ADRAKHSH و هسته‌ها
 
 نصب‌کننده Ubuntu ‏(`installer/install.sh`) برای سرور واقعی با systemd
 است؛ روی Altare دستی نصب کنید:
 
-1. باینری Vireon و فرانت‌اند بیلدشده را روی سندباکس بیاورید (دانلود از
+1. باینری ADRAKHSH و فرانت‌اند بیلدشده را روی سندباکس بیاورید (دانلود از
    لینک موقت + بررسی SHA-256 قبل از استخراج؛ با `bsdtar` باز کنید).
    مسیر پیشنهادی: `/opt/vireon-test/` با `app/vireon` و
    `app/frontend/`.
@@ -130,7 +130,7 @@ curl http://127.0.0.1:18080/healthz   # باید ok برگردد
    FakeTLS پروکسی تلگرام به mtg، بقیه به HTTP داخلی) و یک لایه HTTP
    داخلی که مسیرهای WebSocket هر پروتکل (`/vireon-vless` و…) را به
    اینباند محلی sing-box و بقیه را به پنل (18080) می‌رساند. مسیر
-   `/sub/` حتماً باید به خود Vireon برسد، نه فایل استاتیک.
+   `/sub/` حتماً باید به خود ADRAKHSH برسد، نه فایل استاتیک.
 
 ## قدم ۵ — چیدمان پروتکل‌ها روی پورت‌های محدود
 
@@ -171,7 +171,7 @@ curl http://127.0.0.1:18080/healthz   # باید ok برگردد
 
 1. پروسه SSH آلتار (`altare-sshd`) را بکشد تا پورت اصلی آزاد شود.
 2. وارد محیط proot شود و به‌ترتیب nginx، ‏sing-box، ‏mtg، پل
-   Shadowsocks و خود Vireon را با `nohup` بالا بیاورد.
+   Shadowsocks و خود ADRAKHSH را با `nohup` بالا بیاورد.
 3. سلامت را چک کند (`curl 127.0.0.1:18080/healthz`).
 
 قانون‌های طلایی ماندگاری:
@@ -222,7 +222,7 @@ curl http://127.0.0.1:18080/healthz   # باید ok برگردد
 
 ## English summary
 
-Run Vireon on an **Ubuntu 24.04 Sandbox** (proot: no systemd, no
+Run ADRAKHSH on an **Ubuntu 24.04 Sandbox** (proot: no systemd, no
 `/dev/net/tun`). Only
 **Allocation ports** (random 25xxx, TCP+UDP; extra slot = 11.25 Bolts
 once) are reachable from the internet; 443/8443/8080/51820 cannot be
@@ -234,7 +234,7 @@ primary port, WireGuard direct on a second allocation's UDP (some
 Iranian ISPs block high-port UDP — server-healthy but no direct ping).
 Hysteria2 was removed from the panel by owner request. Files persist
 across restarts, processes do not: the Startup Command must kill
-`altare-sshd` and relaunch nginx/sing-box/mtg/Vireon from local files
+`altare-sshd` and relaunch nginx/sing-box/mtg/ADRAKHSH from local files
 only (never an expiring download link), and never delete the live
 binary before a verified replacement exists. Use `bsdtar` for
 extraction inside proot. Full protocol status:

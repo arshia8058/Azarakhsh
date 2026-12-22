@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sync sing-box inbounds + WireGuard endpoint from the Vireon panel.
+"""Sync sing-box inbounds + WireGuard endpoint from the ADRAKHSH panel.
 
 Root cause this prevents (2026-12-20): a sandbox sync script read
 credentials straight from the panel SQLite DB and copied them into

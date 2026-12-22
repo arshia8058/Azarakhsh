@@ -1,4 +1,4 @@
-# Vireon Frontend — API assumptions
+# ADRAKHSH Frontend — API assumptions
 
 Base `/api`, cookie auth (`credentials: include`). CSRF: token captured from
 `csrf_token`/`csrfToken` in `/auth/me`, `/auth/login`, `/auth/setup` responses

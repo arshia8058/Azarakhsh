@@ -1,5 +1,5 @@
 [Unit]
-Description=Vireon xray sidecar (xhttp inbounds only; sing-box serves the rest)
+Description=ADRAKHSH xray sidecar (xhttp inbounds only; sing-box serves the rest)
 After=network-online.target
 Wants=network-online.target
 

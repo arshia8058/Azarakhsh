@@ -272,7 +272,7 @@ pub fn wireguard_client_config(credential: &str, extra: &Value, ctx: &LinkCtx) -
     // on some ISPs. With wg_ws on, run a local wstunnel client and
     // point Endpoint at it; the server WS endpoint forwards to WG.
     let ws_note = if ctx.wg_ws {
-        format!("# Vireon WG-over-WebSocket enabled: wstunnel client -L udp://127.0.0.1:{}:{}:{} wss://{}/{} \n# then set Endpoint = 127.0.0.1:{} below.\n",
+        format!("# ADRAKHSH WG-over-WebSocket enabled: wstunnel client -L udp://127.0.0.1:{}:{}:{} wss://{}/{} \n# then set Endpoint = 127.0.0.1:{} below.\n",
             ctx.port, ctx.host, ctx.port, ctx.host,
             if ctx.path.is_empty() { "wg-ws" } else { ctx.path.trim_start_matches('/') }, ctx.port)
     } else { String::new() };

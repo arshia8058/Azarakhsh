@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Install the official SUDOKU-ASCII/sudoku sidecar binary.
 #
-# Sudoku in Vireon is an INDEPENDENT protocol served by the official
+# Sudoku in ADRAKHSH is an INDEPENDENT protocol served by the official
 # sidecar only -- not sing-box Sudoku and not Xray's incompatible
 # Sudoku/finalmask. The upstream binary is GPL-3.0 and is installed
 # as a separate executable; no Sudoku code or binary is vendored
-# into Vireon.
+# into ADRAKHSH.
 #
 # Pinned release: v0.5.2-1
 # Pinned commit:  b1d1f0e767653d2c70e2ff814a01264c7dedf1f4

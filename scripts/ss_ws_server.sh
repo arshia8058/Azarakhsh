@@ -1,7 +1,7 @@
 #!/bin/sh
 # POSIX sh on purpose: deploy/startup may invoke this with `sh`,
 # where bashisms (pipefail, [[ ]]) fail.
-# Vireon Shadowsocks-over-WebSocket server side.
+# ADRAKHSH Shadowsocks-over-WebSocket server side.
 #
 # Client configs carry SIP003 v2ray-plugin options
 # (mode=websocket;host=<domain>;path=<inbound path>;mux=0;tls). The

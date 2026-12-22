@@ -313,7 +313,7 @@ fn userinfo_header(user: &Value) -> String {
 fn add_sub_headers(resp: &mut Response, user: &Value, token: &str, host: Option<&str>) {
     let h = resp.headers_mut();
     h.insert("subscription-userinfo", userinfo_header(user).parse().unwrap());
-    let title = format!("Vireon · {}", user["username"].as_str().unwrap_or(""));
+    let title = format!("ADRAKHSH · {}", user["username"].as_str().unwrap_or(""));
     h.insert("profile-title",
         format!("base64:{}", B64.encode(title)).parse().unwrap());
     h.insert("profile-update-interval", "12".parse().unwrap());
@@ -370,7 +370,7 @@ fn qr_svg(link: &str) -> String {
     match qrcode::QrCode::new(link.as_bytes()) {
         Ok(code) => code.render::<svg::Color>()
             .min_dimensions(180, 180)
-            .dark_color(svg::Color("#04120a"))
+            .dark_color(svg::Color("#080711"))
             .light_color(svg::Color("#ffffff"))
             .build(),
         Err(_) => String::new(),
@@ -476,55 +476,55 @@ pub fn render_sub_page(user: &Value, links: &[(String, String)], geo: &geo::GeoI
 <html lang="fa" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex,nofollow">
-<title>Vireon — اشتراک {username}</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 64 64%27%3E%3Crect width=%2764%27 height=%2764%27 rx=%2712%27 fill=%27%233182ce%27/%3E%3Cpath d=%27M22 22l10 19 10-19%27 fill=%27none%27 stroke=%27%23ffffff%27 stroke-width=%275%27 stroke-linecap=%27round%27/%3E%3C/svg%3E">
+<title>ADRAKHSH — اشتراک {username}</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 64 64%27%3E%3Crect width=%2764%27 height=%2764%27 rx=%2716%27 fill=%27%230B0918%27/%3E%3Cpath d=%27M39 4L16 39h12l-3 21 25-35H37z%27 fill=%27%23FFB224%27 stroke=%27%23FFB224%27 stroke-width=%273%27 stroke-linejoin=%27round%27/%3E%3C/svg%3E">
 <style>
-*{{box-sizing:border-box}}body{{margin:0;background:#161a22;color:#edf2f7;
+*{{box-sizing:border-box}}body{{margin:0;background:#080711;color:#F5F3FF;
 font-family:"Vazirmatn Variable",Vazirmatn,Tahoma,system-ui,-apple-system,"Segoe UI",sans-serif;padding:20px 14px}}
 .wrap{{max-width:560px;margin:0 auto}}
-.card{{background:#1f2531;border:1px solid #2d3647;border-radius:8px;padding:22px;margin-bottom:14px}}
-h1{{font-size:22px;margin:0 0 4px}}.muted{{color:#a0aec0;font-size:13px}}
+.card{{background:#121024;border:1px solid #2B2450;border-radius:18px;padding:22px;margin-bottom:14px}}
+h1{{font-size:22px;margin:0 0 4px}}.muted{{color:#AAA3C7;font-size:13px}}
 .badge{{display:inline-block;padding:3px 12px;border-radius:999px;font-size:13px;font-weight:700}}
-.ok{{background:rgba(56,161,105,.16);color:#68d391}}.bad{{background:rgba(255,80,80,.14);color:#ff7b7b}}
-.bar{{height:12px;background:#242c3b;border-radius:999px;overflow:hidden;margin:12px 0 6px}}
-.fill{{height:100%;background:#3182ce;border-radius:999px;width:{percent:.1}%}}
+.ok{{background:rgba(52,211,153,.16);color:#34D399}}.bad{{background:rgba(255,80,80,.14);color:#ff7b7b}}
+.bar{{height:12px;background:#1A1633;border-radius:999px;overflow:hidden;margin:12px 0 6px}}
+.fill{{height:100%;background:#FFB224;border-radius:999px;width:{percent:.1}%}}
 .grid{{display:grid;grid-template-columns:1fr 1fr;gap:12px}}
-.kv{{background:#242c3b;border:1px solid #2d3647;border-radius:6px;padding:12px}}
-.kv .k{{color:#a0aec0;font-size:12px;margin-bottom:4px}}.kv .v{{font-weight:700;font-size:16px}}
-button{{width:100%;padding:14px;border:none;border-radius:6px;background:#3182ce;color:#fff;
+.kv{{background:#1A1633;border:1px solid #2B2450;border-radius:14px;padding:12px}}
+.kv .k{{color:#AAA3C7;font-size:12px;margin-bottom:4px}}.kv .v{{font-weight:700;font-size:16px}}
+button{{width:100%;padding:14px;border:none;border-radius:14px;background:#FFB224;color:#080711;
 font-size:16px;font-weight:800;cursor:pointer;font-family:inherit}}button:active{{transform:scale(.99)}}
 h2{{font-size:16px;margin:0 0 10px}}
-.cfg{{background:#242c3b;border:1px solid #2d3647;border-radius:8px;padding:14px;margin-bottom:12px}}
+.cfg{{background:#1A1633;border:1px solid #2B2450;border-radius:18px;padding:14px;margin-bottom:12px}}
 .cfg:last-child{{margin-bottom:0}}
 .cfg-head{{display:flex;justify-content:space-between;gap:10px;margin-bottom:10px}}
 .cfg-name{{font-weight:800}}
-.cfg-link{{width:100%;background:#161a22;color:#63b3ed;border:1px solid #2d3647;border-radius:6px;
+.cfg-link{{width:100%;background:#080711;color:#FFCF6B;border:1px solid #2B2450;border-radius:14px;
 padding:10px;font-size:12px;resize:none;word-break:break-all;font-family:ui-monospace,monospace}}
 .cfg-actions{{display:flex;gap:8px;margin-top:10px}}
 .cfg-actions .copy{{flex:1;padding:12px;font-size:15px}}
-.cfg-actions .ghost{{width:auto;padding:12px 18px;background:#242c3b;color:#63b3ed;
-border:1px solid #2d3647;font-size:15px}}
+.cfg-actions .ghost{{width:auto;padding:12px 18px;background:#1A1633;color:#FFCF6B;
+border:1px solid #2B2450;font-size:15px}}
 .cfg-actions a.dl{{display:inline-flex;align-items:center;text-decoration:none;
-border-radius:6px;font-weight:800}}
-.qr{{margin-top:12px;background:#fff;border-radius:8px;padding:10px;text-align:center}}
+border-radius:14px;font-weight:800}}
+.qr{{margin-top:12px;background:#fff;border-radius:18px;padding:10px;text-align:center}}
 .qr svg{{max-width:200px;height:auto}}
 .actions{{display:grid;gap:10px}}
-.actions .ghost{{background:#242c3b;color:#63b3ed;border:1px solid #2d3647}}
+.actions .ghost{{background:#1A1633;color:#FFCF6B;border:1px solid #2B2450}}
 .apps{{display:grid;grid-template-columns:1fr 1fr;gap:10px}}
-.app{{background:#242c3b;color:#edf2f7;border:1px solid #2d3647;padding:14px 10px;
+.app{{background:#1A1633;color:#F5F3FF;border:1px solid #2B2450;padding:14px 10px;
 display:flex;flex-direction:column;gap:3px;align-items:center}}
-.app span{{color:#a0aec0;font-size:12px;font-weight:400}}
-.guide{{background:#242c3b;border:1px solid #2d3647;border-radius:6px;padding:12px;margin-bottom:10px}}
+.app span{{color:#AAA3C7;font-size:12px;font-weight:400}}
+.guide{{background:#1A1633;border:1px solid #2B2450;border-radius:14px;padding:12px;margin-bottom:10px}}
 .guide h3{{margin:0 0 6px;font-size:15px}}.guide p{{margin:0;line-height:1.9}}
 @media (max-width:420px){{.grid{{grid-template-columns:1fr 1fr;gap:8px}}
 .cfg-actions{{flex-wrap:wrap}}body{{padding:14px 10px}}}}
 </style></head><body><div class="wrap">
 <div style="display:flex;align-items:center;gap:12px;margin-bottom:16px">
-<svg width="48" height="48" viewBox="0 0 64 64" role="img" aria-label="Vireon"><rect width="64" height="64" rx="12" fill="rgb(49,130,206)"/><path d="M32 9l15 5.5V28c0 10.5-6.5 19-15 25C23.5 47 17 38.5 17 28V14.5z" fill="none" stroke="rgb(255,255,255)" stroke-width="3.5" stroke-linejoin="round"/><path d="M23 23l9 17 9-17" fill="none" stroke="rgb(255,255,255)" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/></svg>
-<div><div style="font-weight:800;font-size:20px" dir="ltr">Vireon</div><div class="muted">پنل مدیریت اشتراک</div></div></div>
+<svg width='48' height='48' viewBox='0 0 64 64' role='img' aria-label='ADRAKHSH'><defs><linearGradient id='adrakhsh-bg' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='#2B2450'/><stop offset='.55' stop-color='#1A1633'/><stop offset='1' stop-color='#0B0918'/></linearGradient><linearGradient id='adrakhsh-bolt' x1='0' y1='0' x2='.6' y2='1'><stop offset='0' stop-color='#FFCF6B'/><stop offset='.55' stop-color='#FFB224'/><stop offset='1' stop-color='#FF8A3D'/></linearGradient></defs><rect x='.75' y='.75' width='62.5' height='62.5' rx='17.5' fill='url(#adrakhsh-bg)' stroke='#8B5CF6' stroke-opacity='.45' stroke-width='1.5'/><path d='M38 6L18 38h11l-3 20 22-32H36z' fill='url(#adrakhsh-bolt)' stroke='url(#adrakhsh-bolt)' stroke-width='3' stroke-linejoin='round'/></svg>
+<div><div style="font-weight:800;font-size:20px" dir="ltr">ADRAKHSH</div><div class="muted">پنل مدیریت اشتراک</div></div></div>
 <div class="card">
 <h1 dir="ltr">{username}</h1>
-<p class="muted">اشتراک Vireon</p>
+<p class="muted">اشتراک ADRAKHSH</p>
 <span class="badge {status_cls}">{status_fa}</span>
 {expiry_block}
 <div class="bar"><div class="fill"></div></div>
@@ -584,7 +584,7 @@ if(el)el.hidden=!el.hidden}}
 function importApp(app,btn){{
 var base=location.origin+location.pathname;
 var enc=encodeURIComponent;
-var name=enc('Vireon');
+var name=enc('ADRAKHSH');
 var url={{
 v2rayng:'v2rayng://install-sub?url='+enc(base),
 hiddify:'hiddify://import/'+base+'#'+name,
@@ -725,7 +725,7 @@ async fn public_wg_conf(
     resp.headers_mut().insert(header::CONTENT_TYPE,
         "text/plain; charset=utf-8".parse().unwrap());
     resp.headers_mut().insert(header::CONTENT_DISPOSITION,
-        format!("attachment; filename=\"vireon-{safe_name}.conf\"").parse().unwrap());
+        format!("attachment; filename=\"adrakhsh-{safe_name}.conf\"").parse().unwrap());
     resp.headers_mut().insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
     Ok(resp)
 }

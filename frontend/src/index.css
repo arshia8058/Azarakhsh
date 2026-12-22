@@ -1,18 +1,19 @@
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
-/* Approved design: PasarGuard/Marzban-like flat neutral gray, blue primary #3182ce,
-   green only for online/success, no gradients or glows. */
+/* ADRAKHSH (آدرخش = lightning) identity: deep violet-black surfaces,
+   electric-amber primary (#FFB224, the bolt), violet accent (#8B5CF6),
+   success decoupled to #34D399, rounded corners, clean Iranian brand. */
 html { color-scheme: dark; }
-body { background:#161a22; color:#edf2f7; font-family:'Vazirmatn Variable',Vazirmatn,Tahoma,system-ui,-apple-system,'Segoe UI',sans-serif; font-size:14.5px; line-height:1.65; -webkit-font-smoothing:antialiased; }
-::selection { background:rgba(49,130,206,.35); }
-* { scrollbar-width:thin; scrollbar-color:#2d3647 transparent; }
-input[type='checkbox'] { accent-color:#3182ce; width:1rem; height:1rem; }
-select option { background:#1f2531; }
+body { background:#080711; color:#F5F3FF; font-family:'Vazirmatn Variable',Vazirmatn,Tahoma,system-ui,-apple-system,'Segoe UI',sans-serif; font-size:14.5px; line-height:1.65; -webkit-font-smoothing:antialiased; }
+::selection { background:rgba(255,178,36,.35); }
+* { scrollbar-width:thin; scrollbar-color:#2B2450 transparent; }
+input[type='checkbox'] { accent-color:#FFB224; width:1rem; height:1rem; }
+select option { background:#121024; }
 table { border-collapse:collapse; width:100%; }
-thead th { font-size:11.5px; font-weight:700; color:#a0aec0; padding:11px 14px; border-bottom:1px solid #2d3647; background:#242c3b; white-space:nowrap; text-align:start; }
-tbody td { padding:11px 14px; border-bottom:1px solid #262f3f; vertical-align:middle; }
+thead th { font-size:11.5px; font-weight:700; color:#AAA3C7; padding:11px 14px; border-bottom:1px solid #2B2450; background:#1A1633; white-space:nowrap; text-align:start; }
+tbody td { padding:11px 14px; border-bottom:1px solid #1E1A38; vertical-align:middle; }
 tbody tr { transition:background .15s ease; }
-tbody tr:hover { background:#262f3f; }
-:focus-visible { outline:2px solid #3182ce; outline-offset:1px; }
+tbody tr:hover { background:#1E1A38; }
+:focus-visible { outline:2px solid #FFB224; outline-offset:1px; }
 @media (prefers-reduced-motion:reduce){ *{transition:none!important; animation:none!important} }

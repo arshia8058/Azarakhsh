@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Vireon panel installer — Ubuntu 22.04 / 24.04, x86_64 or arm64.
+# ADRAKHSH panel installer — Ubuntu 22.04 / 24.04, x86_64 or arm64.
 #
 # Idempotent: re-running upgrades the binary/frontend in place and keeps the
 # existing config, database, secret key and admin account untouched.
@@ -71,9 +71,9 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(dirname -- "${SCRIPT_DIR}")"
 TMP_WORK=""
 
-log()  { printf '[vireon] %s\n' "$*"; }
-warn() { printf '[vireon] WARNING: %s\n' "$*" >&2; }
-die()  { printf '[vireon] ERROR: %s\n' "$*" >&2; exit 1; }
+log()  { printf '[adrakhsh] %s\n' "$*"; }
+warn() { printf '[adrakhsh] WARNING: %s\n' "$*" >&2; }
+die()  { printf '[adrakhsh] ERROR: %s\n' "$*" >&2; exit 1; }
 
 cleanup() {
     if [[ -n "${TMP_WORK}" && -d "${TMP_WORK}" ]]; then
@@ -131,7 +131,7 @@ check_os() {
         if [[ "${VIREON_ALLOW_UNSUPPORTED_OS:-0}" == "1" ]]; then
             warn "Unsupported OS '${os_id} ${os_version}' — continuing because VIREON_ALLOW_UNSUPPORTED_OS=1."
         else
-            die "Unsupported OS '${os_id} ${os_version}'. Vireon supports Ubuntu 22.04 and 24.04."
+            die "Unsupported OS '${os_id} ${os_version}'. ADRAKHSH supports Ubuntu 22.04 and 24.04."
         fi
     fi
     log "OS check passed: Ubuntu ${os_version}."
@@ -316,7 +316,7 @@ write_config_if_absent() {
     else
         umask 027
         cat > "${CONFIG_FILE}" <<EOF
-# Vireon panel configuration. Created by installer/install.sh.
+# ADRAKHSH panel configuration. Created by installer/install.sh.
 # Re-running the installer never overwrites this file.
 [panel]
 bind = "${PANEL_BIND}"
@@ -372,7 +372,7 @@ write_systemd_unit() {
     else
         cat > "${UNIT_PATH}" <<'UNIT'
 [Unit]
-Description=Vireon panel
+Description=ADRAKHSH panel
 After=network-online.target
 Wants=network-online.target
 
@@ -552,11 +552,11 @@ configure_firewall() {
     fi
     # Only ports that are actually enabled get a rule: the panel port plus
     # whatever the operator listed in VIREON_ENABLED_PORTS.
-    ufw allow "${PANEL_PORT}/tcp" comment 'Vireon panel' >/dev/null
+    ufw allow "${PANEL_PORT}/tcp" comment 'ADRAKHSH panel' >/dev/null
     log "ufw: allowed ${PANEL_PORT}/tcp (panel)."
     local entry
     for entry in ${VIREON_ENABLED_PORTS:-}; do
-        ufw allow "${entry}" comment 'Vireon enabled port' >/dev/null
+        ufw allow "${entry}" comment 'ADRAKHSH enabled port' >/dev/null
         log "ufw: allowed ${entry}."
     done
 }
@@ -579,7 +579,7 @@ health_check() {
     done
     warn "Health check failed after 30s. Recent logs:"
     journalctl -u vireon.service -n 50 --no-pager >&2 || true
-    die "Vireon did not become healthy. Fix the error above, then re-run the installer (it is idempotent)."
+    die "ADRAKHSH did not become healthy. Fix the error above, then re-run the installer (it is idempotent)."
 }
 
 print_login_info() {
@@ -591,7 +591,7 @@ print_login_info() {
         [[ -n "${host}" ]] || host="<server-ip>"
     fi
     printf '\n============================================================\n'
-    printf ' Vireon panel is installed and healthy.\n'
+    printf ' ADRAKHSH panel is installed and healthy.\n'
     printf ' URL:      http://%s:%s/\n' "${host}" "${PANEL_PORT}"
     if [[ "${ADMIN_CREATED}" == "yes" ]]; then
         printf ' Username: %s\n' "${ADMIN_USERNAME}"

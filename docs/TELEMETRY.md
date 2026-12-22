@@ -1,4 +1,4 @@
-# Vireon core telemetry — agent contract
+# ADRAKHSH core telemetry — agent contract
 
 Stage 3. The panel does **not** run or probe a proxy core itself.
 A small **core agent** next to sing-box/xray reports connections to the
@@ -35,7 +35,7 @@ Each connection:
 | field | required | meaning |
 |---|---|---|
 | `external_id` | yes | stable unique id for this connection (core's connection id / uuid). Reusing an id for a different user is rejected. |
-| `username` | yes | Vireon username. Unknown usernames are counted in `rejected`/`rejected_usernames`; **no user is created** from telemetry. |
+| `username` | yes | ADRAKHSH username. Unknown usernames are counted in `rejected`/`rejected_usernames`; **no user is created** from telemetry. |
 | `ip` | no | client source IP (must parse as an IP if present). |
 | `protocol` | no | e.g. `vless`, `trojan`, `shadowsocks`, `wireguard`, `mtproto`. |
 | `app` | no | client app name **only if the core really knows it**. |
@@ -177,7 +177,7 @@ Clash API are unverified.
 Panel users carry `speed_limit_up_kbps` / `speed_limit_down_kbps`
 (0 = unlimited; UI/API also accept fractional Mbps). **sing-box has
 no native per-user rate limit** (only Hysteria2 inbound
-`up_mbps`/`down_mbps`, and Hysteria2 was removed from Vireon), so
+`up_mbps`/`down_mbps`, and Hysteria2 was removed from ADRAKHSH), so
 enforcement is agent-side and reported honestly:
 
 - Ingest response carries `speed_limits: [{username, up_kbps,

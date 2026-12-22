@@ -14,9 +14,9 @@ pub fn manifest_path(backup_file: &FsPath) -> PathBuf {
 
 pub fn new_backup_filename() -> String {
     if crate::secrets::backup_encryption_configured() {
-        format!("vireon-backup-{}-{}.db.enc", now(), crate::random_hex(3))
+        format!("adrakhsh-backup-{}-{}.db.enc", now(), crate::random_hex(3))
     } else {
-        format!("vireon-backup-{}-{}.db", now(), crate::random_hex(3))
+        format!("adrakhsh-backup-{}-{}.db", now(), crate::random_hex(3))
     }
 }
 
@@ -642,7 +642,7 @@ pub async fn cli_restore(cfg: &Config, input: &FsPath) -> ApiResult<()> {
     // vireonctl also takes a full bundle backup before calling restore).
     let mut safety: Option<(String, i64, String)> = None;
     if cfg.db_path.exists() {
-        let name = format!("vireon-pre-restore-{}-{}.db", now(), crate::random_hex(3));
+        let name = format!("adrakhsh-pre-restore-{}-{}.db", now(), crate::random_hex(3));
         let dest = cfg.backup_dir.join(&name);
         if std::fs::copy(&cfg.db_path, &dest).is_ok() {
             for suffix in ["-wal", "-shm"] {

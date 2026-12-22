@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """AWG userspace proxy: translation units + simulated handshake
 against a mock plain-WireGuard UDP endpoint (no TUN, no core)."""
+import base64
+import hashlib
 import os
 import socket
 import struct
@@ -72,6 +74,103 @@ class Translation(unittest.TestCase):
         self.assertEqual((params.s1, params.h4, params.listen_port),
                          (37, 444444, 25410))
         self.assertEqual(upstream, 25235)
+
+
+def expected_mac1(recipient_public, prefix):
+    key = hashlib.blake2s(b"mac1----" + recipient_public,
+                          digest_size=32).digest()
+    return hashlib.blake2s(prefix, digest_size=16, key=key).digest()
+
+
+SERVER_PRIV = bytes(range(1, 33))
+CLIENT_PRIV = bytes(range(101, 133))
+BASE9 = (9).to_bytes(32, "little")
+SERVER_PUB = awg_proxy.x25519(SERVER_PRIV, BASE9)
+CLIENT_PUB = awg_proxy.x25519(CLIENT_PRIV, BASE9)
+PK = awg_proxy.AwgParams(s1=37, s2=71, h1=111111, h2=222222,
+                         h3=333333, h4=444444, listen_port=25410,
+                         server_private=SERVER_PRIV,
+                         peer_publics=[CLIENT_PUB])
+
+
+def build_init():
+    """Real Noise IK initiation (plain WG form) from CLIENT to
+    SERVER, built with the module primitives as a mock client."""
+    eph_priv = bytes(range(201, 233))
+    eph_pub = awg_proxy.x25519(eph_priv, BASE9)
+    ck = awg_proxy._hash(b"Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s")
+    h = awg_proxy._hash(ck + b"WireGuard v1 zx2c4 Jason@zx2c4.com")
+    h = awg_proxy._hash(h + SERVER_PUB)
+    h = awg_proxy._hash(h + eph_pub)
+    ck, k = awg_proxy._hkdf2(ck, awg_proxy.x25519(eph_priv, SERVER_PUB))
+
+    def aead_encrypt(key, nonce, plaintext, ad):
+        body = awg_proxy._chacha20_xor(key, 1, nonce, plaintext)
+        poly_key = awg_proxy._chacha20_block(key, 0, nonce)[:32]
+        pad = lambda x: b"\x00" * ((16 - len(x) % 16) % 16)  # noqa: E731
+        mac_data = (ad + pad(ad) + body + pad(body)
+                    + struct.pack("<QQ", len(ad), len(body)))
+        return body + awg_proxy._poly1305_mac(poly_key, mac_data)
+
+    enc_static = aead_encrypt(k, b"\x00" * 12, CLIENT_PUB, h)
+    packet = (struct.pack("<I", 1) + b"\x07\x00\x00\x00" + eph_pub
+              + enc_static + b"\x00" * 28 + b"\x00" * 32)
+    assert len(packet) == 148
+    return packet
+
+
+class Mac1(unittest.TestCase):
+    def test_x25519_rfc7748_vector(self):
+        # RFC 7748 Alice: private -> public.
+        alice_priv = bytes.fromhex(
+            "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+        alice_pub = bytes.fromhex(
+            "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")
+        self.assertEqual(awg_proxy.x25519(alice_priv, BASE9), alice_pub)
+
+    def test_init_mac1_recomputed_for_server(self):
+        plain_init = build_init()
+        # AWG client: mac1 over obfuscated (padding + H1) packet.
+        obfuscated = bytearray(b"\x5a" * PK.s1
+                               + struct.pack("<I", PK.h1) + plain_init[4:])
+        obfuscated[PK.s1 + 116:PK.s1 + 132] = expected_mac1(
+            SERVER_PUB, bytes(obfuscated[:PK.s1 + 116]))
+        out = awg_proxy.client_to_wg(bytes(obfuscated), PK)
+        self.assertEqual(out[:116], plain_init[:116])
+        self.assertEqual(out[116:132],
+                         expected_mac1(SERVER_PUB, out[:116]))
+        self.assertNotEqual(out[116:132],
+                            bytes(obfuscated[PK.s1 + 116:PK.s1 + 132]))
+
+    def test_peer_identified_from_init(self):
+        peer = awg_proxy.peer_public_from_init(build_init(), SERVER_PRIV,
+                                               SERVER_PUB)
+        self.assertEqual(peer, CLIENT_PUB)
+
+    def test_response_mac1_recomputed_for_peer(self):
+        plain_resp = wg_packet(2, 92, 0xCD)
+        out = awg_proxy.wg_to_client(plain_resp, PK,
+                                     rand=lambda n: b"\x11" * n,
+                                     peer_public=CLIENT_PUB)
+        self.assertEqual(len(out), PK.s2 + 92)
+        self.assertEqual(out[PK.s2 + 60:PK.s2 + 76],
+                         expected_mac1(CLIENT_PUB, out[:PK.s2 + 60]))
+        # Without a known peer the packet is passed through as-is.
+        out2 = awg_proxy.wg_to_client(plain_resp, PK,
+                                      rand=lambda n: b"\x11" * n)
+        self.assertEqual(out2[PK.s2 + 60:PK.s2 + 76], b"\xcd" * 16)
+
+    def test_parse_conf_keys(self):
+        conf = ("[Interface]\nPrivateKey = "
+                + base64.b64encode(SERVER_PRIV).decode()
+                + "\nListenPort = 25410\nS1 = 37\nS2 = 71\n"
+                "H1 = 111111\nH2 = 222222\nH3 = 333333\nH4 = 444444\n"
+                "\n[Peer]\nPublicKey = "
+                + base64.b64encode(CLIENT_PUB).decode()
+                + "\nAllowedIPs = 10.66.0.8/32\n")
+        params, _ = awg_proxy.parse_awg_conf(conf)
+        self.assertEqual(params.server_public, SERVER_PUB)
+        self.assertEqual(params.peer_publics, (CLIENT_PUB,))
 
 
 class SimulatedHandshake(unittest.TestCase):

@@ -1,0 +1,14 @@
+{
+  "name": "ADRAKHSH Panel — پنل آدرخش",
+  "short_name": "آدرخش",
+  "description": "پنل مدیریت آدرخش (ADRAKHSH)",
+  "lang": "fa",
+  "dir": "rtl",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#080711",
+  "theme_color": "#080711",
+  "icons": [
+    { "src": "/logo.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}

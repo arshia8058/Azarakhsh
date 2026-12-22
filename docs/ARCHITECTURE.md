@@ -1,4 +1,4 @@
-# Vireon Architecture
+# ADRAKHSH Architecture
 
 Independent VPN/Proxy management panel, built from scratch. No code or database copied from Arshia-Panel or any other panel.
 

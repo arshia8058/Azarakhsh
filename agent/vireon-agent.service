@@ -1,5 +1,5 @@
 [Unit]
-Description=Vireon core telemetry agent (sing-box -> panel)
+Description=ADRAKHSH core telemetry agent (sing-box -> panel)
 Documentation=file:/opt/vireon/agent-README.md
 After=network-online.target
 Wants=network-online.target

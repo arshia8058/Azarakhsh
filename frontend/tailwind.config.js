@@ -1,10 +1,23 @@
 /** @type {import('tailwindcss').Config} */
+// ADRAKHSH (آدرخش = lightning) identity: deep violet-black surfaces,
+// electric-amber primary (the bolt), violet accent, decoupled success.
 export default {
   content: ['./index.html', './src/**/*.{ts,tsx}'],
   theme: { extend: {
-    colors: { ink:'#161a22', sidebar:'#1b2029', panel:'#1f2531', panel2:'#242c3b', line:'#2d3647', primary:'#3182ce', primaryHover:'#2b6cb0', primaryText:'#63b3ed', success:'#68d391', muted:'#a0aec0' },
+    colors: {
+      ink: '#080711', sidebar: '#0B0918', panel: '#121024', panel2: '#1A1633',
+      line: '#2B2450', lineSoft: '#1E1A38',
+      primary: '#FFB224', primaryHover: '#FFC24D', primaryText: '#FFCF6B',
+      accent: '#8B5CF6', accentText: '#C4B5FD',
+      success: '#34D399', warning: '#FF8A3D',
+      muted: '#AAA3C7', faint: '#7E76A3', input: '#0A0817', text: '#F5F3FF',
+    },
     fontFamily: { sans: ['Vazirmatn Variable','Vazirmatn','Tahoma','system-ui','sans-serif'] },
-    boxShadow: { card:'0 1px 3px rgba(0,0,0,.35)' },
+    borderRadius: { lg: '12px', xl: '14px', '2xl': '18px', '3xl': '24px' },
+    boxShadow: {
+      card: '0 10px 30px rgba(0,0,0,.35), inset 0 1px 0 rgba(196,181,253,.06)',
+      glow: '0 0 24px rgba(255,178,36,.22)',
+    },
     keyframes: { fadeUp:{from:{opacity:'0',transform:'translateY(6px)'},to:{opacity:'1',transform:'none'}} },
     animation: { fadeUp:'fadeUp .2s ease both' }
   }},

@@ -121,7 +121,7 @@ export default function Operators() {
             <tbody>{operators.map((o: any) => {
               const quota = num(o.quota_volume_bytes), alloc = num(o.allocated_volume_bytes) ?? 0;
               return <tr key={o.id} className="border-b border-line/60 hover:bg-panel2/60 transition">
-                <td className="p-3 font-bold text-slate-100" dir="ltr">{o.username}</td>
+                <td className="p-3 font-bold text-text" dir="ltr">{o.username}</td>
                 <td className="p-3"><Badge value={String(o.role)} /></td>
                 <td className="p-3"><Badge value={o.enabled ? 'enabled' : 'disabled'} /></td>
                 <td className="p-3 tabular-nums" dir="ltr">

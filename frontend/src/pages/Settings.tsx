@@ -210,7 +210,7 @@ export default function Settings() {
       <h3 className="font-bold mb-4">{t('sessions')}</h3>
       <div className="space-y-2">
         {(sessionsData ?? []).map((sess: any) =>
-          <div key={sess.id} className="flex flex-wrap items-center gap-2 border border-line rounded-md px-3 py-2 text-sm">
+          <div key={sess.id} className="flex flex-wrap items-center gap-2 border border-line rounded-xl px-3 py-2 text-sm">
             <span className="font-medium" dir="ltr">{sess.username}</span>
             <span className="text-muted text-xs" dir="ltr">{sess.ip || '—'}</span>
             <span className="text-muted text-xs">{fmtDate(sess.created_at, lang === 'fa' ? 'fa-IR' : 'en-US')}</span>

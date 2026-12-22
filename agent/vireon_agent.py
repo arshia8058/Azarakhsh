@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Vireon core telemetry agent (single file, Python 3 stdlib only).
+"""ADRAKHSH core telemetry agent (single file, Python 3 stdlib only).
 
 Runs next to sing-box on the proxy server. Polls the sing-box Clash API
 (/connections) and, when configured, the V2Ray stats gRPC service
 (per-user counters), converts cumulative counters to per-connection
-deltas, and reports them to the Vireon panel
+deltas, and reports them to the ADRAKHSH panel
 (POST /api/telemetry/ingest, see docs/TELEMETRY.md). Executes the
 panel's disconnect list via Clash API DELETE /connections/{id} and
 acks only after verifying the connection is actually gone.
@@ -1015,7 +1015,7 @@ def v2ray_query_stats(addr, timeout=10.0, pattern="user>>>"):
 # Per-user speed limits
 #
 # sing-box has NO native per-user rate limit (only Hysteria2 inbound
-# up/down_mbps, removed from Vireon by the owner). Real enforcement
+# up/down_mbps, removed from ADRAKHSH by the owner). Real enforcement
 # here is therefore agent-side, in two honest modes:
 #
 # 1. "police" (default): a token bucket per user/direction fed by the
@@ -1780,7 +1780,7 @@ class Agent:
                 rejected = payload.get("rejected_usernames") or []
                 if rejected and rejected != self.state.data["last_rejected"]:
                     log.warning("panel rejected unknown username(s) %s "
-                                "(no such Vireon user; their deltas were "
+                                "(no such ADRAKHSH user; their deltas were "
                                 "not accounted). Fix the mapping or create "
                                 "the user.", ", ".join(rejected))
                 self.state.data["last_rejected"] = rejected
@@ -2053,7 +2053,7 @@ class Agent:
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="Vireon core telemetry agent (sing-box Clash API + "
+        description="ADRAKHSH core telemetry agent (sing-box Clash API + "
                     "V2Ray stats -> panel ingest)")
     parser.add_argument("--once", action="store_true",
                         help="run one poll/report cycle and exit")

@@ -107,23 +107,23 @@ export default function App() {
         const items = nav.filter(n => n.group === g);
         if (!items.length) return null;
         return <div key={g} className="mb-1">
-          <p className="px-3 pt-4 pb-1.5 text-[11px] font-bold text-[#718096]">{t(g)}</p>
+          <p className="px-3 pt-4 pb-1.5 text-[11px] font-bold text-faint">{t(g)}</p>
           {items.map(n =>
             <button key={n.route} onClick={() => go(n.route)}
-              className={`w-full flex items-center gap-3 rounded-md px-3 py-2 min-h-[40px] text-sm transition text-start ${
-                activeNav === n.route ? 'bg-primary/15 text-primaryText font-bold' : 'text-muted font-medium hover:bg-panel2 hover:text-slate-100'}`}>
+              className={`w-full flex items-center gap-3 rounded-xl px-3 py-2 min-h-[40px] text-sm transition text-start ${
+                activeNav === n.route ? 'bg-primary/15 text-primaryText font-bold' : 'text-muted font-medium hover:bg-panel2 hover:text-text'}`}>
               <span className="w-5 text-center shrink-0">{n.icon}</span>{t(n.key)}
             </button>)}
         </div>;
       })}
     </nav>
-    <div className="px-3.5 py-3 border-t border-[#262f3f] space-y-2">
+    <div className="px-3.5 py-3 border-t border-lineSoft space-y-2">
       {admin && <p className="text-xs text-muted px-2 truncate" dir="auto">
         {pick(admin, 'username', 'name') ?? ''} · {t(('role' + role[0].toUpperCase() + role.slice(1)) as Key)}</p>}
       <div className="flex gap-2">
-        <button className="flex-1 border border-line rounded-md py-2 text-xs hover:text-primaryText transition"
+        <button className="flex-1 border border-line rounded-xl py-2 text-xs hover:text-primaryText transition"
           onClick={() => setLang(lang === 'fa' ? 'en' : 'fa')}>{lang === 'fa' ? 'English' : 'فارسی'}</button>
-        <button className="flex-1 border border-line rounded-md py-2 text-xs hover:text-red-300 transition" onClick={logout}>{t('logout')}</button>
+        <button className="flex-1 border border-line rounded-xl py-2 text-xs hover:text-red-300 transition" onClick={logout}>{t('logout')}</button>
       </div>
     </div>
   </div>;
@@ -135,10 +135,10 @@ export default function App() {
       <aside className="absolute inset-y-0 start-0 w-[242px] max-w-[85vw] bg-sidebar border-e border-line animate-fadeUp">{sidebar}</aside>
     </div>}
     <div className="lg:ps-[242px]">
-      <header className="sticky top-0 z-20 bg-ink/90 backdrop-blur border-b border-[#262f3f] px-4 sm:px-6 py-3 flex items-center gap-3">
-        <button className="lg:hidden border border-line rounded-md w-10 h-10 grid place-items-center" onClick={() => setMenuOpen(true)} aria-label="menu">☰</button>
+      <header className="sticky top-0 z-20 bg-ink/90 backdrop-blur border-b border-lineSoft px-4 sm:px-6 py-3 flex items-center gap-3">
+        <button className="lg:hidden border border-line rounded-xl w-10 h-10 grid place-items-center" onClick={() => setMenuOpen(true)} aria-label="menu">☰</button>
         <h1 className="text-[19px] font-extrabold">{shownRoute === 'user' ? t('detail') : t(title)}</h1>
-        <button className="ms-auto lg:hidden border border-line rounded-md px-3 py-2 text-xs"
+        <button className="ms-auto lg:hidden border border-line rounded-xl px-3 py-2 text-xs"
           onClick={() => setLang(lang === 'fa' ? 'en' : 'fa')}>{lang === 'fa' ? 'EN' : 'فا'}</button>
       </header>
       <main className="p-4 sm:p-6 max-w-[1380px] mx-auto">
@@ -156,6 +156,7 @@ export default function App() {
         {shownRoute === 'audit' && <Audit />}
         {shownRoute === 'settings' && <Settings />}
       </main>
+      <footer className="px-4 sm:px-6 pb-6 text-center text-xs text-muted">آدرخش · <span dir="ltr">ADRAKHSH Panel</span></footer>
     </div>
   </div>;
 }

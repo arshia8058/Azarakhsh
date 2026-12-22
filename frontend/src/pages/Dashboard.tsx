@@ -27,9 +27,9 @@ function Chart({ rows }: { rows: any[] }) {
   const line = coords.map(c => c.join(',')).join(' ');
   return <div dir="ltr">
     <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-48" role="img">
-      <polygon points={`${pad},${H - 24} ${line} ${W - pad},${H - 24}`} fill="rgba(49,130,206,.12)" />
-      <polyline points={line} fill="none" stroke="#3182ce" strokeWidth="2.5" strokeLinejoin="round" />
-      {coords.map(([x, y], i) => <circle key={i} cx={x} cy={y} r="3" fill="#1f2531" stroke="#3182ce" strokeWidth="2">
+      <polygon points={`${pad},${H - 24} ${line} ${W - pad},${H - 24}`} fill="rgba(255,178,36,.14)" />
+      <polyline points={line} fill="none" stroke="#FFB224" strokeWidth="2.5" strokeLinejoin="round" />
+      {coords.map(([x, y], i) => <circle key={i} cx={x} cy={y} r="3" fill="#121024" stroke="#FFB224" strokeWidth="2">
         <title>{pts[i].label}: {fmtBytes(pts[i].value, locale)}</title></circle>)}
     </svg>
     <div className="flex justify-between text-[11px] text-muted" dir="ltr">
@@ -88,10 +88,10 @@ export default function Dashboard() {
       </Card>
     </div>
 
-    {alerts.length > 0 && <Card className="!border-amber-500/40">
-      <h3 className="font-bold mb-3 text-amber-300">⚠ {t('alerts')}</h3>
+    {alerts.length > 0 && <Card className="!border-warning/40">
+      <h3 className="font-bold mb-3 text-warning">⚠ {t('alerts')}</h3>
       <ul className="space-y-2 text-sm">{alerts.map((a: any, i: number) =>
-        <li key={i} className="bg-amber-500/10 border border-amber-500/30 rounded-md px-3 py-2">
+        <li key={i} className="bg-warning/10 border border-warning/30 rounded-xl px-3 py-2">
           {typeof a === 'string' ? a : pick(a, 'message', 'title', 'text') ?? JSON.stringify(a)}</li>)}</ul>
     </Card>}
 
@@ -99,7 +99,7 @@ export default function Dashboard() {
       <Card className="lg:col-span-3"><h3 className="font-bold mb-3">{t('dailyTraffic')}</h3><Chart rows={daily} /></Card>
       <Card className="lg:col-span-2"><h3 className="font-bold mb-3">{t('services')}</h3>
         {services.length === 0 ? <Empty /> : <ul className="space-y-2">{services.map((s: any, i: number) =>
-          <li key={i} className="flex items-center justify-between gap-2 bg-panel2 border border-line rounded-md px-3 py-2.5 text-sm">
+          <li key={i} className="flex items-center justify-between gap-2 bg-panel2 border border-line rounded-xl px-3 py-2.5 text-sm">
             <span dir="ltr" className="font-medium">{pick(s, 'name', 'protocol', 'id') ?? '—'}</span>
             <Badge value={String(pick(s, 'status', 'state') ?? (s.enabled === false ? 'disabled' : s.enabled ? 'active' : 'unknown'))} />
           </li>)}</ul>}

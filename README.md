@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="frontend/public/logo.svg" alt="Vireon logo" width="120" height="120">
+  <img src="frontend/public/logo.svg" alt="ADRAKHSH logo" width="120" height="120">
 </p>
 
-<h1 align="center">Vireon</h1>
+<h1 align="center">ADRAKHSH</h1>
 
 <p align="center">
   پنل مستقل مدیریت VPN و Proxy — سبک، فارسی، بدون آمار ساختگی<br>
@@ -12,14 +12,14 @@
   <a href="#english">English</a>
 </p>
 
-## Vireon چیست؟
+## ADRAKHSH چیست؟
 
-Vireon یک پنل مدیریت مستقل و از صفر ساخته‌شده برای VPN/Proxy است:
+ADRAKHSH یک پنل مدیریت مستقل و از صفر ساخته‌شده برای VPN/Proxy است:
 بک‌اند **Rust + Axum + Tokio + SQLx + SQLite (WAL)**، فرانت‌اند
 **React + TypeScript + Tailwind** با طراحی Premium Dark (مشکی و سبز نئونی)،
 فارسی راست‌چین به‌صورت پیش‌فرض و English چپ‌چین با یک کلیک.
 
-هدف Vireon یک داشبورد قشنگِ نمایشی نیست؛ هر دکمه و هر عدد باید به
+هدف ADRAKHSH یک داشبورد قشنگِ نمایشی نیست؛ هر دکمه و هر عدد باید به
 بک‌اند واقعی وصل باشد: مدیریت کاربر، لینک اشتراک، صفحه اختصاصی هر کاربر،
 تولید کانفیگ پروتکل‌ها و اینباندها، تشخیص کشور سرور، بررسی سلامت، بکاپ/بازیابی و
 اعلان تلگرام — همه با داده واقعی دیتابیس و سرور، بدون آمار ساختگی.
@@ -538,7 +538,7 @@ sudo vireonctl restore <file>         # تایپ RESTORE لازم است
 - اگر مرورگر به‌جای صفحه، متن base64 نشان می‌دهد با `?format=html`
   باز کنید؛ اگر کلاینت صفحه HTML می‌گیرد `?format=raw` را امتحان کنید.
 - اگر مسیر `/sub/` در ریورس‌پروکسی به جای دیگری (مثلاً فایل استاتیک
-  پنل دیگری) اشاره کند، صفحه پنل نمی‌رسد؛ مسیر باید به خود Vireon
+  پنل دیگری) اشاره کند، صفحه پنل نمی‌رسد؛ مسیر باید به خود ADRAKHSH
   پروکسی شود.
 
 ### پنل بالا نمی‌آید
@@ -556,7 +556,7 @@ curl http://127.0.0.1:8080/healthz
 
 ## پرسش‌های متداول
 
-**آیا Vireon خودش VPN است؟**
+**آیا ADRAKHSH خودش VPN است؟**
 نه؛ پنل مدیریت است. کانفیگ سرور و کلاینت تولید می‌کند و کاربران و
 اشتراک‌ها را مدیریت می‌کند؛ هسته عبور ترافیک (sing-box و…) جدا اجرا
 می‌شود و نصب‌کننده آن را نصب نمی‌کند.
@@ -629,7 +629,7 @@ bash tests/installer_static_test.sh
 
 ## English
 
-**Vireon** is an independent, from-scratch VPN/Proxy management panel:
+**ADRAKHSH** is an independent, from-scratch VPN/Proxy management panel:
 **Rust + Axum + Tokio + SQLx + SQLite (WAL)** backend and a
 **React + TypeScript + Tailwind** Premium Dark frontend, Persian RTL by
 default with an English LTR switch. Every button and number is wired to

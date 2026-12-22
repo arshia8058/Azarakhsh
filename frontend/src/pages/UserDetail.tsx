@@ -80,7 +80,7 @@ export default function UserDetail({ id, back, role = 'owner' }: { id: string | 
           <div key={k} className="flex items-center justify-between gap-3"><dt className="text-muted">{k}</dt><dd className="font-medium">{v}</dd></div>)}</dl>
         {lim ? <div className="mt-4"><Progress percent={used !== null ? (used / lim) * 100 : null} /></div> : null}
         {readOnly ? null : subLink
-          ? <div className="mt-4 bg-ink border border-line rounded-md p-3">
+          ? <div className="mt-4 bg-ink border border-line rounded-xl p-3">
               <p className="text-xs text-muted mb-1">{t('link')}</p>
               <p className="text-xs break-all" dir="ltr">{subLink}</p>
               <div className="flex gap-2 mt-3"><CopyBtn text={String(subLink)} small />
@@ -110,7 +110,7 @@ export default function UserDetail({ id, back, role = 'owner' }: { id: string | 
         <button className={btnGhost} onClick={() => { conns.reload(); reload(); }}>↻ {t('refresh')}</button>
       </div>
       <p className="text-xs text-muted mb-3">{t('disconnectHint')}</p>
-      {notice && <p className="text-sm text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-md px-3 py-2 mb-3">{notice}</p>}
+      {notice && <p className="text-sm text-warning bg-warning/10 border border-warning/30 rounded-xl px-3 py-2 mb-3">{notice}</p>}
       {conns.loading ? <Spinner /> : <ConnectionTable rows={conns.data ?? []} onDisconnect={disconnect} />}
     </Card>}
     {!readOnly && <Card>
@@ -118,14 +118,14 @@ export default function UserDetail({ id, back, role = 'owner' }: { id: string | 
       {configs.length === 0 ? <Empty /> : <div className="grid md:grid-cols-2 gap-3">{configs.map((c: any, i: number) => {
         const text = String(pick(c, 'config', 'link', 'url', 'uri', 'value') ?? '');
         const proto = String(pick(c, 'protocol', 'name', 'id') ?? '');
-        return <div key={i} className="bg-panel2 border border-line rounded-lg p-4">
+        return <div key={i} className="bg-panel2 border border-line rounded-2xl p-4">
           <div className="flex items-center justify-between mb-2">
             <span className="font-bold" dir="ltr">{protoName(proto)}</span>
             {pick(c, 'status', 'enabled') !== undefined &&
               <Badge value={String(pick(c, 'status') ?? (c.enabled ? 'enabled' : 'disabled'))} />}
           </div>
           {text
-            ? <><p className="text-xs break-all bg-ink border border-line rounded-md p-2.5 max-h-28 overflow-y-auto" dir="ltr">{text}</p>
+            ? <><p className="text-xs break-all bg-ink border border-line rounded-xl p-2.5 max-h-28 overflow-y-auto" dir="ltr">{text}</p>
                 <div className="flex gap-2 mt-3"><CopyBtn text={text} small />
                   <button className={`${btnGhost} !px-2.5 !py-1.5 text-xs`} onClick={() => setQr(text)}>{t('qr')}</button></div></>
             : <p className="text-muted text-sm">{t('empty')}</p>}

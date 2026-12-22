@@ -96,14 +96,14 @@ function UserForm({ initial, onClose, onSaved }: { initial?: any; onClose: () =>
       </div>
       <div><label className={label}>{t('protocol')}</label>
         <div className="flex flex-wrap gap-2">{PROTOCOLS.map(p =>
-          <label key={p.id} className={`flex items-center gap-1.5 border rounded-md px-2.5 py-1.5 text-xs cursor-pointer transition ${protos.includes(p.id) ? 'border-primary/60 text-primaryText bg-primary/10' : 'border-line text-muted'}`}>
+          <label key={p.id} className={`flex items-center gap-1.5 border rounded-xl px-2.5 py-1.5 text-xs cursor-pointer transition ${protos.includes(p.id) ? 'border-primary/60 text-primaryText bg-primary/10' : 'border-line text-muted'}`}>
             <input type="checkbox" className="!w-3.5 !h-3.5" checked={protos.includes(p.id)}
               onChange={e => setProtos(e.target.checked ? [...protos, p.id] : protos.filter(x => x !== p.id))} />
             <span dir="ltr">{p.name}{p.id === 'sudoku' ? ' (experimental)' : ''}</span></label>)}</div>
-        <p className="text-[11px] text-amber-300 mt-1">{t('sudokuExperimental')}</p></div>
+        <p className="text-[11px] text-warning mt-1">{t('sudokuExperimental')}</p></div>
       {inbounds.length > 0 && <div><label className={label}>{t('userInbounds')}</label>
         <div className="flex flex-wrap gap-2">{inbounds.map((ib: any) =>
-          <label key={ib.id} className={`flex items-center gap-1.5 border rounded-md px-2.5 py-1.5 text-xs cursor-pointer transition ${ibChecked(ib.id) ? 'border-primary/60 text-primaryText bg-primary/10' : 'border-line text-muted'}`}>
+          <label key={ib.id} className={`flex items-center gap-1.5 border rounded-xl px-2.5 py-1.5 text-xs cursor-pointer transition ${ibChecked(ib.id) ? 'border-primary/60 text-primaryText bg-primary/10' : 'border-line text-muted'}`}>
             <input type="checkbox" className="!w-3.5 !h-3.5" checked={ibChecked(ib.id)}
               onChange={e => toggleIb(ib.id, e.target.checked)} />
             <span dir="ltr">{ib.tag} · {ib.protocol} · {ib.port}</span></label>)}</div>
@@ -123,7 +123,7 @@ function UserForm({ initial, onClose, onSaved }: { initial?: any; onClose: () =>
       </div>
       <p className="text-[11px] text-muted -mt-2">{t('speedHint')}</p>
       {initial && (initial.speed_limit_up_kbps || initial.speed_limit_down_kbps) ? (
-        <p className={`text-xs ${initial.speed_enforcement === 'active' ? 'text-success' : 'text-amber-300'}`}>
+        <p className={`text-xs ${initial.speed_enforcement === 'active' ? 'text-success' : 'text-warning'}`}>
           {initial.speed_enforcement === 'active' ? t('speedEnforced')
             : initial.speed_enforcement === 'not_enforced' ? t('speedNotEnforced') : t('speedUnknown')}</p>) : null}
       <div><label className={label}>{t('expiryMessage')}</label>
@@ -206,7 +206,7 @@ export default function Users({ openUser, role = 'owner' }: { openUser: (id: str
           const res = await fetch('/api/users/export.csv', { credentials: 'include' });
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const url = URL.createObjectURL(await res.blob());
-          const a = document.createElement('a'); a.href = url; a.download = 'vireon-users.csv'; a.click();
+          const a = document.createElement('a'); a.href = url; a.download = 'adrakhsh-users.csv'; a.click();
           URL.revokeObjectURL(url);
         } catch (e) { setActionError(errMsg(e)); }
       }}>{t('exportCsv')}</button>
@@ -243,7 +243,7 @@ export default function Users({ openUser, role = 'owner' }: { openUser: (id: str
               return <tr key={u.id} className="border-b border-line/60 hover:bg-panel2/60 transition">
                 {!readOnly && <td className="p-3"><input type="checkbox" checked={selected.has(u.id)} onChange={() => toggle(u.id)} /></td>}
                 <td className="p-3">
-                  <button className="font-bold text-slate-100 hover:text-primaryText" dir="ltr" onClick={() => openUser(u.id)}>{u.name ?? u.username ?? u.id}</button>
+                  <button className="font-bold text-text hover:text-primaryText" dir="ltr" onClick={() => openUser(u.id)}>{u.name ?? u.username ?? u.id}</button>
                   {Array.isArray(u.protocols) && <div className="text-[11px] text-muted" dir="ltr">
                     {u.protocols.map((p: any) => protoName(String(typeof p === 'string' ? p : p.id ?? p.protocol))).join(' · ')}</div>}
                 </td>
@@ -254,7 +254,7 @@ export default function Users({ openUser, role = 'owner' }: { openUser: (id: str
                   <div className="text-xs mb-1 tabular-nums" dir="ltr">{fmtBytes(used, locale)} / {lim ? fmtBytes(lim, locale) : t('unlimited')}</div>
                   {lim ? <Progress percent={used !== null ? (used / lim) * 100 : null} /> : null}
                   {(u.speed_limit_up_kbps || u.speed_limit_down_kbps) ? (
-                    <div className={`text-[11px] mt-1 ${u.speed_enforcement === 'active' ? 'text-muted' : 'text-amber-300'}`} dir="ltr">
+                    <div className={`text-[11px] mt-1 ${u.speed_enforcement === 'active' ? 'text-muted' : 'text-warning'}`} dir="ltr">
                       ↑{u.speed_limit_up_mbps || '∞'} ↓{u.speed_limit_down_mbps || '∞'} Mbps
                       {u.speed_enforcement !== 'active' ? ` · ${u.speed_enforcement === 'not_enforced' ? t('speedNotEnforced') : t('speedUnknown')}` : ''}
                     </div>) : null}

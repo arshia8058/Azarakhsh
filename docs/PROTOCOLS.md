@@ -1,4 +1,4 @@
-# Vireon Protocols — Honest Status
+# ADRAKHSH Protocols — Honest Status
 
 This document states exactly what is and is not proven for each protocol.
 It must be updated whenever real testing happens; until then, nothing here
@@ -135,8 +135,12 @@ healthy (HY2 server-side E2E 179-197ms while the phone client got -1).
   re-added, H1-H4 magic headers translated to/from plain WG types
   1-4, packets relayed to the sing-box WireGuard endpoint (port
   from the `# VireonWGUpstreamPort` comment in awg0.conf or
-  `VIREON_WG_UPSTREAM`). Noise crypto stays end-to-end client <->
-  sing-box; the proxy holds no keys. Force with
+  `VIREON_WG_UPSTREAM`). The AWG client computes handshake mac1
+  over the obfuscated packet, so the proxy recomputes mac1 after
+  stripping (server public key) and on replies after re-adding
+  S2/H2 (peer public key, peer identified by decrypting the
+  initiation static key); keys are read from awg0.conf. Session
+  crypto stays end-to-end client <-> sing-box. Force with
   `VIREON_AWG_MODE=proxy|tun`. Client must support AmneziaWG
   (ZedSecure and the official AmneziaWG app do; plain WireGuard
   apps do not).
@@ -424,7 +428,7 @@ Sudoku is an independent protocol served **only** by the official
 [SUDOKU-ASCII/sudoku](https://github.com/SUDOKU-ASCII/sudoku) sidecar.
 It is **not** sing-box Sudoku and **not** Xray's incompatible
 Sudoku/finalmask. The upstream binary is GPL-3.0 and stays a separate
-executable; no Sudoku code or binary is vendored into Vireon.
+executable; no Sudoku code or binary is vendored into ADRAKHSH.
 
 - **Install:** `scripts/install_sudoku.sh [dest]` downloads the pinned
   official release **v0.5.2-1** (commit

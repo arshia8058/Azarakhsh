@@ -236,7 +236,7 @@ pub fn clash_yaml(proxies: &[Proxy]) -> String {
     }
     let names: Vec<String> = proxies.iter().map(|p| yaml_str(&p.name)).collect();
     out.push_str(&format!(
-        "proxy-groups:\n  - name: \"Vireon\"\n    type: select\n    proxies: [{}]\nrules:\n  - MATCH,Vireon\n",
+        "proxy-groups:\n  - name: \"ADRAKHSH\"\n    type: select\n    proxies: [{}]\nrules:\n  - MATCH,ADRAKHSH\n",
         names.join(", ")));
     out
 }
@@ -305,7 +305,7 @@ pub fn singbox_json(proxies: &[Proxy]) -> Value {
             && p.transport != "xhttp")
         .collect();
     let mut outbounds: Vec<Value> = vec![json!({
-        "type": "selector", "tag": "Vireon",
+        "type": "selector", "tag": "ADRAKHSH",
         "outbounds": usable.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
         "default": usable.first().map(|p| p.name.clone()).unwrap_or_default(),
     })];
@@ -321,12 +321,12 @@ pub fn singbox_json(proxies: &[Proxy]) -> Value {
     json!({
         "log": {"level": "info"},
         "dns": {"servers": [{"tag": "dns-remote", "address": "https://1.1.1.1/dns-query",
-                             "detour": "Vireon"}],
+                             "detour": "ADRAKHSH"}],
                 "final": "dns-remote"},
         "inbounds": [{"type": "tun", "tag": "tun-in", "address": ["172.19.0.1/30"],
                       "auto_route": true, "strict_route": true}],
         "outbounds": outbounds,
-        "route": {"final": "Vireon", "auto_detect_interface": true},
+        "route": {"final": "ADRAKHSH", "auto_detect_interface": true},
     })
 }
 
@@ -365,7 +365,7 @@ mod tests {
         let ps = parse_links(&sample());
         let yaml = clash_yaml(&ps);
         for needle in ["type: vless", "type: trojan", "type: ss", "plugin: v2ray-plugin",
-                       "network: ws", "MATCH,Vireon"] {
+                       "network: ws", "MATCH,ADRAKHSH"] {
             assert!(yaml.contains(needle), "clash missing {needle}:\n{yaml}");
         }
         let cfg = singbox_json(&ps);

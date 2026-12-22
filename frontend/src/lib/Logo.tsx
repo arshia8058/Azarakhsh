@@ -1,7 +1,24 @@
+import { useId } from 'react';
+
+/** ADRAKHSH mark: one bold lightning bolt (amber gradient) heroed on a
+ * violet squircle — the bolt alone is the brand. */
 export default function Logo({ size = 40 }: { size?: number }) {
-  return <svg width={size} height={size} viewBox="0 0 64 64" role="img" aria-label="Vireon" className="shrink-0">
-    <rect width="64" height="64" rx="12" fill="#3182ce" />
-    <path d="M32 9l15 5.5V28c0 10.5-6.5 19-15 25C23.5 47 17 38.5 17 28V14.5z" fill="none" stroke="#ffffff" strokeWidth="3.5" strokeLinejoin="round" />
-    <path d="M23 23l9 17 9-17" fill="none" stroke="#ffffff" strokeWidth="5" strokeLinecap="round" strokeLinejoin="round" />
+  const uid = useId().replace(/[^a-zA-Z0-9]/g, '');
+  const bg = `adrakhsh-bg-${uid}`, boltGrad = `adrakhsh-bolt-${uid}`;
+  return <svg width={size} height={size} viewBox="0 0 64 64" role="img" aria-label="ADRAKHSH آدرخش" className="shrink-0">
+    <defs>
+      <linearGradient id={bg} x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0" stopColor="#2B2450" />
+        <stop offset=".55" stopColor="#1A1633" />
+        <stop offset="1" stopColor="#0B0918" />
+      </linearGradient>
+      <linearGradient id={boltGrad} x1="0" y1="0" x2=".6" y2="1">
+        <stop offset="0" stopColor="#FFCF6B" />
+        <stop offset=".55" stopColor="#FFB224" />
+        <stop offset="1" stopColor="#FF8A3D" />
+      </linearGradient>
+    </defs>
+    <rect x=".75" y=".75" width="62.5" height="62.5" rx="17.5" fill={`url(#${bg})`} stroke="#8B5CF6" strokeOpacity=".45" strokeWidth="1.5" />
+    <path d="M38 6L18 38h11l-3 20 22-32H36z" fill={`url(#${boltGrad})`} stroke={`url(#${boltGrad})`} strokeWidth="3" strokeLinejoin="round" />
   </svg>;
 }

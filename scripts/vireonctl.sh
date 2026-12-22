@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# vireonctl — management CLI for an installed Vireon panel.
+# vireonctl — management CLI for an installed ADRAKHSH panel.
 #
 # Usage:
 #   vireonctl status
@@ -182,9 +182,9 @@ do_backup() {
     local output="${1:-}"
     if [[ -z "${output}" ]]; then
         mkdir -p "${BACKUP_DIR}"
-        output="${BACKUP_DIR}/vireon-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
+        output="${BACKUP_DIR}/adrakhsh-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
     fi
-    [[ -x "${BINARY}" ]] || die "Binary not found: ${BINARY}. Is Vireon installed?"
+    [[ -x "${BINARY}" ]] || die "Binary not found: ${BINARY}. Is ADRAKHSH installed?"
     log "Creating backup: ${output}"
     runuser -u "${VIREON_USER}" -- "${BINARY}" backup \
         --config "${CONFIG_FILE}" --output "${output}"
@@ -205,10 +205,10 @@ cmd_restore() {
     [[ $# -eq 1 ]] || die "Usage: vireonctl restore BACKUP_FILE"
     local input="$1"
     [[ -f "${input}" ]] || die "Backup file not found: ${input}"
-    [[ -x "${BINARY}" ]] || die "Binary not found: ${BINARY}. Is Vireon installed?"
+    [[ -x "${BINARY}" ]] || die "Binary not found: ${BINARY}. Is ADRAKHSH installed?"
 
     confirm_exact "VIREON_CONFIRM_RESTORE" "RESTORE" \
-        "This replaces the current Vireon database/config with ${input}."
+        "This replaces the current ADRAKHSH database/config with ${input}."
 
     log "Taking a safety backup of the current state first..."
     do_backup >/dev/null
@@ -405,12 +405,12 @@ cmd_uninstall() {
 
     if [[ "${purge}" == "yes" ]]; then
         confirm_exact "VIREON_CONFIRM_UNINSTALL" "UNINSTALL" \
-            "This uninstalls Vireon AND, after a second confirmation, deletes all data and backups."
+            "This uninstalls ADRAKHSH AND, after a second confirmation, deletes all data and backups."
         confirm_exact "VIREON_CONFIRM_PURGE" "PURGE" \
             "Second confirmation: ${CONFIG_DIR}, ${DATA_DIR} (including backups) will be permanently deleted."
     else
         confirm_exact "VIREON_CONFIRM_UNINSTALL" "UNINSTALL" \
-            "This uninstalls the Vireon panel. Config, data and backups in ${CONFIG_DIR} and ${DATA_DIR} are KEPT."
+            "This uninstalls the ADRAKHSH panel. Config, data and backups in ${CONFIG_DIR} and ${DATA_DIR} are KEPT."
     fi
 
     log "Stopping and disabling service..."
