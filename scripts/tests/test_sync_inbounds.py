@@ -1,4 +1,4 @@
-import json, os, sys, unittest
+import json, os, stat, sys, tempfile, unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import sync_inbounds as s
 
@@ -7,14 +7,24 @@ PANEL = {"inbounds": [
      "users": [{"name": "a", "uuid": "11111111-2222-3333-4444-555555555555"}]},
     {"type": "vmess", "tag": "vmess-in", "listen_port": 11002,
      "users": [{"name": "a", "uuid": "11111111-2222-3333-4444-555555555555", "alterId": 0}]},
+], "endpoints": [
+    {"type": "wireguard", "tag": "wireguard-in", "listen_port": 25235,
+     "address": ["10.66.0.1/16"], "private_key": "cHJpdmF0ZQ==",
+     "peers": [{"public_key": "cGVlcg==", "allowed_ips": ["10.66.0.8/32"]}]},
 ], "outbounds": [{"type": "direct", "tag": "direct"}],
  "experimental": {"clash_api": {"external_controller": "127.0.0.1:9090"},
                   "v2ray_api": {"listen": "127.0.0.1:10085"}}}
 EXISTING = {"inbounds": [
     {"type": "vless", "tag": "vless-in", "listen_port": 11001,
      "users": [{"name": "a", "uuid": "enc:v1:STALE-CIPHERTEXT"}]},
-    {"type": "wireguard", "tag": "wireguard-in", "listen_port": 25235},
+    {"type": "wireguard", "tag": "wireguard-in", "listen_port": 25235,
+     "peers": [{"public_key": "c3RhbGU=", "allowed_ips": ["10.66.0.9/32"]}]},
     {"type": "shadowsocks", "tag": "ss-tcp", "listen_port": 25235},
+    {"type": "trojan", "tag": "deleted-in-panel", "listen_port": 11009},
+], "endpoints": [
+    {"type": "wireguard", "tag": "wg-host", "listen_port": 25235,
+     "peers": [{"public_key": "c3RhbGU=", "allowed_ips": ["10.66.0.9/32"]}]},
+    {"type": "tailscale", "tag": "ts-out"},
 ], "experimental": {"clash_api": {"external_controller": "127.0.0.1:9090",
                                   "secret": "host-secret"}}}
 
@@ -27,20 +37,105 @@ class SyncTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             s.assert_no_ciphertext({"x": "enc:whatever"})
 
-    def test_merge_replaces_panel_tags_keeps_host_only(self):
+    def test_merge_panel_wg_replaces_stale_host_wg(self):
         m = s.merge_config(PANEL, EXISTING)
         tags = [ib["tag"] for ib in m["inbounds"]]
-        self.assertEqual(tags, ["vless-in", "vmess-in", "wireguard-in", "ss-tcp"])
+        # Host-only inbounds are NOT preserved by default: deleted in
+        # panel = deleted on host; legacy WG inbound never survives.
+        self.assertEqual(tags, ["vless-in", "vmess-in"])
         self.assertNotIn("enc:", json.dumps(m))
+        # Panel WG endpoint replaces the stale host endpoint; the
+        # non-WG host endpoint survives.
+        eps = m["endpoints"]
+        self.assertEqual([e["tag"] for e in eps], ["wireguard-in", "ts-out"])
+        self.assertEqual(eps[0]["peers"][0]["allowed_ips"], ["10.66.0.8/32"])
+        self.assertNotIn("c3RhbGU=", json.dumps(m))  # stale peer gone
         # host clash secret survives, panel v2ray_api fills the gap
         self.assertEqual(m["experimental"]["clash_api"]["secret"], "host-secret")
         self.assertIn("v2ray_api", m["experimental"])
+
+    def test_merge_host_allowlist_preserves_named_inbounds(self):
+        m = s.merge_config(PANEL, EXISTING,
+                           s.parse_allowlist("ss-tcp, deleted-in-panel"))
+        tags = [ib["tag"] for ib in m["inbounds"]]
+        self.assertEqual(tags, ["vless-in", "vmess-in", "ss-tcp",
+                                "deleted-in-panel"])
+        # Even allowlisted, a host WireGuard inbound is dropped.
+        m = s.merge_config(PANEL, EXISTING, s.parse_allowlist("wireguard-in"))
+        self.assertNotIn("wireguard",
+                         [ib["type"] for ib in m["inbounds"]])
+
+    def test_merge_wg_disabled_removes_host_endpoint(self):
+        panel = json.loads(json.dumps(PANEL))
+        panel["endpoints"] = []
+        m = s.merge_config(panel, EXISTING)
+        self.assertEqual([e["tag"] for e in m["endpoints"]], ["ts-out"])
+        existing = {"inbounds": [], "endpoints": [
+            {"type": "wireguard", "tag": "wg-host", "peers": []}]}
+        m = s.merge_config(panel, existing)
+        self.assertNotIn("endpoints", m)
 
     def test_vmess_alter_id_shape(self):
         vm = [ib for ib in s.merge_config(PANEL, {})["inbounds"]
               if ib["type"] == "vmess"][0]
         self.assertEqual(vm["users"][0]["alterId"], 0)  # sing-box spelling
         self.assertNotIn("alter_id", vm["users"][0])    # rejected by sing-box
+
+    def test_install_check_gate_mandatory_with_binary(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "singbox.json")
+            with open(path, "w") as f:
+                json.dump({"inbounds": []}, f)
+            # Fake sing-box binary that fails `check`.
+            fake = os.path.join(d, "sing-box")
+            with open(fake, "w") as f:
+                f.write("#!/bin/sh\necho bad config >&2\nexit 1\n")
+            os.chmod(fake, os.stat(fake).st_mode | stat.S_IEXEC)
+            merged = s.merge_config(PANEL, {})
+            with self.assertRaises(RuntimeError):
+                s.install_config(merged, path, singbox_bin=fake)
+            with open(path) as f:  # live config untouched
+                self.assertEqual(json.load(f), {"inbounds": []})
+            # Passing binary: installs; unchanged second time.
+            with open(fake, "w") as f:
+                f.write("#!/bin/sh\nexit 0\n")
+            self.assertEqual(
+                s.install_config(merged, path, singbox_bin=fake), "applied")
+            self.assertEqual(
+                s.install_config(merged, path, singbox_bin=fake), "unchanged")
+            # Explicitly configured but missing binary is an error.
+            with self.assertRaises(ValueError):
+                s.find_singbox_bin(os.path.join(d, "nope"))
+
+    def test_install_restart_rollback_restarts_old(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "singbox.json")
+            counter = os.path.join(d, "count")
+            # Restart fails the first time, succeeds after (rollback).
+            script = os.path.join(d, "restart.sh")
+            with open(script, "w") as f:
+                f.write("#!/bin/sh\n"
+                        f"n=$(cat {counter} 2>/dev/null || echo 0)\n"
+                        f"echo $((n+1)) > {counter}\n"
+                        "[ \"$n\" -ge 1 ]\n")
+            os.chmod(script, os.stat(script).st_mode | stat.S_IEXEC)
+            merged = s.merge_config(PANEL, {})
+            self.assertEqual(s.install_config(merged, path), "applied")
+            newer = json.loads(json.dumps(merged))
+            newer["inbounds"][0]["listen_port"] = 11099
+            with self.assertRaises(RuntimeError):
+                s.install_config(newer, path, restart_cmd=script)
+            with open(path) as f:  # rolled back
+                self.assertEqual(json.load(f)["inbounds"][0]["listen_port"],
+                                 11001)
+            with open(counter) as f:  # restart ran twice (fail+rollback)
+                self.assertEqual(f.read().strip(), "2")
+
+    def test_file_lock(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "singbox.json")
+            with s.file_lock(path):
+                self.assertTrue(os.path.exists(path + ".lock"))
 
 if __name__ == "__main__":
     unittest.main()

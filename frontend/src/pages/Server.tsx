@@ -8,26 +8,37 @@ export default function Server() {
   const [lines, setLines] = useState(200);
   const [logQ, setLogQ] = useState('');
   const [logLevel, setLogLevel] = useState('');
-  const [appliedQ, setAppliedQ] = useState('');
-  const [appliedLevel, setAppliedLevel] = useState('');
+  const [logProtocol, setLogProtocol] = useState('');
+  const [logUser, setLogUser] = useState('');
+  const [logService, setLogService] = useState('');
+  const [applied, setApplied] = useState({ q: '', level: '', protocol: '', user: '', service: '' });
+  const applyLogs = () => setApplied({
+    q: logQ.trim(), level: logLevel, protocol: logProtocol.trim(),
+    user: logUser.trim(), service: logService.trim(),
+  });
   const server = useFetch(async () => unwrap(await api.get('/server')));
   const health = useFetch(async () => unwrap(await api.get('/server/health')));
   const history = useFetch(async () => {
     try { return listOf(unwrap(await api.get('/server/resources/history?hours=24'))); }
     catch { return []; }
   });
+  // Structured application log (INFO/WARN/ERROR/CRITICAL) with
+  // protocol/user/service filters.
   const logs = useFetch(async () => {
-    const q = new URLSearchParams({ lines: String(lines) });
-    if (appliedQ) q.set('q', appliedQ);
-    if (appliedLevel) q.set('level', appliedLevel);
-    const r: any = await api.get(`/server/logs?${q}`);
-    const d = unwrap(r);
-    if (typeof d === 'string') return d;
+    const q = new URLSearchParams({ limit: String(lines) });
+    if (applied.q) q.set('q', applied.q);
+    if (applied.level) q.set('level', applied.level);
+    if (applied.protocol) q.set('protocol', applied.protocol);
+    if (applied.user) q.set('user', applied.user);
+    if (applied.service) q.set('service', applied.service);
+    const d = unwrap(await api.get(`/logs?${q}`));
     const arr = listOf(d);
-    if (arr.length) return arr.map((l: any) => typeof l === 'string' ? l
-      : `${pick(l, 'time', 'timestamp', 'created_at') ?? ''} ${pick(l, 'level', '') ?? ''} ${pick(l, 'message', 'line', 'text') ?? JSON.stringify(l)}`).join('\n');
-    return String(pick(d, 'logs', 'output', 'text') ?? '');
-  }, [lines, appliedQ, appliedLevel]);
+    return arr.map((l: any) => {
+      const when = l.created_at ? new Date(l.created_at * 1000).toISOString() : '';
+      const dims = [l.service, l.protocol, l.username].filter(Boolean).join('/');
+      return `${when} ${l.level ?? ''} [${dims}] ${l.event ?? ''} ${l.message ?? ''}${l.detail ? ` — ${l.detail}` : ''}`;
+    }).join('\n');
+  }, [lines, applied]);
 
   const d = server.data ?? {};
   const sys = d.system ?? d.resources ?? d;
@@ -111,17 +122,25 @@ export default function Server() {
       <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
         <h3 className="font-bold">{t('logs')}</h3>
         <div className="flex flex-wrap items-center gap-2">
-          <input className={`${input} !w-48 !py-1.5`} placeholder={t('logSearch')}
+          <input className={`${input} !w-44 !py-1.5`} placeholder={t('logSearch')}
             value={logQ} onChange={e => setLogQ(e.target.value)}
-            onKeyDown={e => { if (e.key === 'Enter') { setAppliedQ(logQ.trim()); setAppliedLevel(logLevel); } }} />
+            onKeyDown={e => { if (e.key === 'Enter') applyLogs(); }} />
           <select className={`${input} !w-auto !py-1.5`} value={logLevel}
             onChange={e => setLogLevel(e.target.value)} aria-label={t('logLevel')}>
             <option value="">{t('logLevel')}: {t('all')}</option>
-            {['error', 'warn', 'info', 'debug', 'trace'].map(l =>
-              <option key={l} value={l}>{l.toUpperCase()}</option>)}
+            {['INFO', 'WARN', 'ERROR', 'CRITICAL'].map(l =>
+              <option key={l} value={l}>{l}</option>)}
           </select>
-          <button className={btnGhost}
-            onClick={() => { setAppliedQ(logQ.trim()); setAppliedLevel(logLevel); }}>{t('search')}</button>
+          <input className={`${input} !w-32 !py-1.5`} placeholder={t('logProtocol')}
+            value={logProtocol} onChange={e => setLogProtocol(e.target.value)} dir="ltr"
+            onKeyDown={e => { if (e.key === 'Enter') applyLogs(); }} />
+          <input className={`${input} !w-32 !py-1.5`} placeholder={t('logUser')}
+            value={logUser} onChange={e => setLogUser(e.target.value)} dir="ltr"
+            onKeyDown={e => { if (e.key === 'Enter') applyLogs(); }} />
+          <input className={`${input} !w-32 !py-1.5`} placeholder={t('logService')}
+            value={logService} onChange={e => setLogService(e.target.value)} dir="ltr"
+            onKeyDown={e => { if (e.key === 'Enter') applyLogs(); }} />
+          <button className={btnGhost} onClick={applyLogs}>{t('search')}</button>
           <select className={`${input} !w-auto !py-1.5`} value={lines} onChange={e => setLines(Number(e.target.value))}>
             {[50, 100, 200, 500, 1000].map(n => <option key={n} value={n}>{n}</option>)}
           </select>

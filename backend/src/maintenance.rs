@@ -5,7 +5,7 @@
 //! from `serve` (lightweight: a few indexed queries + at most one
 //! backup copy when due). No external cron/systemd timer required.
 use crate::{audit, auth::AdminCtx, backup, dashboard, now, servers, settings,
-            telegram, ApiResult, AppState};
+            telegram, users, ApiResult, AppState};
 use axum::{extract::State, Extension, Json};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -212,6 +212,18 @@ async fn resource_alerts(state: &AppState) -> Value {
 /// even when disabled/not due (manual "run now" from the panel).
 pub async fn run_maintenance(state: &AppState, force_backup: bool) -> Value {
     let pool = state.pool().await;
+    // Auto-disable expired / volume-exceeded users first: this is the
+    // hourly enforcement that drops them from core configs (WG peers,
+    // inbound users) on the next sync. Warnings alone left them
+    // connected indefinitely.
+    let users_disabled = users::auto_disable_expired_volume(&pool, None, now())
+        .await.unwrap_or_else(|e| json!({"error": e.1}));
+    if users_disabled["disabled"].as_i64().unwrap_or(0) > 0 {
+        audit::log(&pool, None, "user.maintenance_auto", "",
+            &format!("disabled {} (expired {}, volume_exceeded {})",
+                     users_disabled["disabled"], users_disabled["expired"],
+                     users_disabled["volume_exceeded"])).await;
+    }
     let backup = run_scheduled_backup(state, force_backup).await;
     let retention_days = settings::get(&pool, "data_retention_days").await
         .parse::<i64>().unwrap_or(90);
@@ -219,8 +231,9 @@ pub async fn run_maintenance(state: &AppState, force_backup: bool) -> Value {
         .unwrap_or_else(|e| json!({"error": e.1}));
     let warnings = warning_scan(state).await;
     let resources = resource_alerts(state).await;
-    json!({"backup": backup, "cleanup": cleanup,
-           "warnings": warnings, "resources": resources, "ran_at": now()})
+    json!({"users_disabled": users_disabled, "backup": backup,
+           "cleanup": cleanup, "warnings": warnings,
+           "resources": resources, "ran_at": now()})
 }
 
 /// Hourly in-process loop started by `serve`. First check after a

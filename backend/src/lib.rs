@@ -77,6 +77,17 @@ impl From<sqlx::Error> for ApiError {
 }
 pub type ApiResult<T> = Result<T, ApiError>;
 
+/// Begin a write transaction that takes SQLite's reserved lock up
+/// front (BEGIN IMMEDIATE). Check-then-write sequences (quota,
+/// first-admin, bulk, extend/add-volume) must use this so concurrent
+/// writers serialize on the busy timeout instead of both passing the
+/// check and one failing (or worse, both committing) at write time.
+pub async fn begin_immediate(
+    pool: &SqlitePool,
+) -> ApiResult<sqlx::Transaction<'static, sqlx::Sqlite>> {
+    Ok(pool.begin_with("BEGIN IMMEDIATE").await?)
+}
+
 pub fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }

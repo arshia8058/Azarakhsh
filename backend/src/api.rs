@@ -117,6 +117,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/inbounds", get(inbounds::list).post(inbounds::create))
         .route("/api/inbounds/config", get(inbounds::core_config))
         .route("/api/inbounds/ports", get(inbounds::ports))
+        .route("/api/inbounds/nginx", get(inbounds::nginx_routes))
         .route("/api/inbounds/{id}", put(inbounds::update).delete(inbounds::delete))
         .route("/api/server", get(servers::server_info))
         .route("/api/server/health", get(servers::health))
@@ -143,6 +144,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/telegram/status", get(telegram::status))
         .route("/api/telegram/test", post(telegram::test_send))
         .route("/api/audit", get(audit::list))
+        .route("/api/logs", get(audit::list_logs))
         .route("/api/connections", get(telemetry::list_connections))
         .route("/api/connections/{id}/disconnect", post(telemetry::request_disconnect))
         .route("/api/users/{id}/connections", get(telemetry::user_connections))
@@ -162,6 +164,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/auth/login", post(auth::login))
         .route("/sub/{token}", get(subscriptions::public_sub))
         .route("/sub/{token}/wireguard.conf", get(subscriptions::public_wireguard_conf))
+        .route("/sub/{token}/amneziawg.conf", get(subscriptions::public_amneziawg_conf))
         .route("/api/sub/{token}/info", get(subscriptions::public_info))
         // Core-agent telemetry: token-header auth inside the handlers,
         // deliberately outside the session/CSRF middleware.
@@ -186,6 +189,10 @@ pub fn router(state: AppState) -> Router {
         }
         None => app,
     };
+    let log_state = rate_state.clone();
     app.layer(middleware::from_fn_with_state(rate_state, api_rate_limit))
         .layer(middleware::from_fn(security_headers))
+        // Outermost: structured request log sees the final status
+        // (including rate-limit 429s) and strips the actor header.
+        .layer(middleware::from_fn_with_state(log_state, audit::request_log))
 }

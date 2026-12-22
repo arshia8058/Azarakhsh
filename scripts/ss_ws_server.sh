@@ -4,15 +4,18 @@
 # Vireon Shadowsocks-over-WebSocket server side.
 #
 # Client configs carry SIP003 v2ray-plugin options
-# (mode=websocket;host=<domain>;path=/vireon-ss;tls). The matching
-# server side is the REAL v2ray-plugin in server mode: clients speak
-# v2ray mux framing inside the WebSocket stream, so a plain WS frame
-# pump into the Shadowsocks inbound corrupts the AEAD stream
-# (chacha20poly1305 auth failure — the config pings, no traffic).
+# (mode=websocket;host=<domain>;path=<inbound path>;mux=0;tls). The
+# matching server side is the REAL v2ray-plugin in server mode with
+# -mux 0: clients disagree on the mux default (sing-box defaults mux
+# ON, ZedSecure sends non-mux — measured 2026-12-21, server log
+# "mux invalid metalen"), so mux=0 is pinned explicitly on BOTH
+# sides. A plain WS frame pump into the Shadowsocks inbound would
+# still corrupt the AEAD stream (chacha20poly1305 auth failure —
+# the config pings, no traffic).
 # sing-box cannot terminate this either: its shadowsocks inbound has
 # no transport field (verified 1.14.10).
 #
-# Topology: nginx (TLS, domain:443) location /vireon-ss
+# Topology: nginx (TLS, front domain:VIREON_FRONT_PORT) location <path>
 #   -> 127.0.0.1:$VIREON_SS_WS_PORT (this script, plain WS)
 #   -> 127.0.0.1:$VIREON_SS_UPSTREAM_PORT (direct SS inbound)
 #
@@ -20,7 +23,10 @@
 #   VIREON_V2RAY_PLUGIN     binary path (default: PATH, then
 #                           /opt/vireon/v2ray-plugin)
 #   VIREON_SS_WS_HOST       public domain / Host header (required)
-#   VIREON_SS_WS_PATH       WS path (default /vireon-ss)
+#   VIREON_SS_WS_PATH       WS path (default /vireon-ss for legacy
+#                           inbounds; new inbounds use a neutral
+#                           /api/v1/<random> path - set this to the
+#                           inbound's path from the bridges output)
 #   VIREON_SS_WS_PORT       listen port (default 11005)
 #   VIREON_SS_UPSTREAM_PORT direct SS inbound port (required)
 set -eu
@@ -44,7 +50,7 @@ fi
 
 # No -tls here: nginx/Altare domain terminates TLS and proxies the
 # plain WebSocket upgrade to this loopback listener.
-exec "$plugin" -server -mode websocket \
+exec "$plugin" -server -mode websocket -mux 0 \
     -host "$host" -path "$path" \
     -localAddr 127.0.0.1 -localPort "$port" \
     -remoteAddr 127.0.0.1 -remotePort "$upstream"

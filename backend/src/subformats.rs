@@ -2,8 +2,10 @@
 //! parsing the very client links the base64 subscription serves — one
 //! source of truth, so the formats can never drift from the links.
 //! Only protocols these clients terminate are emitted (vless, vmess,
-//! trojan, shadowsocks incl. SS-WS plugin); WireGuard/MTProto stay in
-//! the base64 subscription and on the page.
+//! trojan, shadowsocks incl. SS-WS plugin, and Sudoku for Mihomo);
+//! WireGuard/MTProto stay in the base64 subscription and on the page.
+//! Sudoku is NOT a sing-box outbound here (independent sidecar), so
+//! the sing-box profile excludes it.
 
 use base64::{engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD}, Engine};
 use serde_json::{json, Value};
@@ -24,6 +26,8 @@ pub struct Proxy {
     pub plugin: String, // ss v2ray-plugin options, raw
     pub reality_public_key: String,
     pub reality_short_id: String,
+    /// Sudoku httpmask mode (legacy|stream|poll|ws|auto|off).
+    pub sudoku_httpmask_mode: String,
 }
 
 fn pct_decode(s: &str) -> String {
@@ -71,6 +75,26 @@ pub fn parse_link(link: &str) -> Option<Proxy> {
             security: if g("tls") == "tls" { "tls".into() } else { "none".into() },
             sni: g("sni"), host: g("host"), path: g("path"), plugin: String::new(),
             reality_public_key: String::new(), reality_short_id: String::new(),
+            sudoku_httpmask_mode: String::new(),
+        });
+    }
+    if scheme == "sudoku" {
+        // Official short link payload {n,h,p,k,a,e,m,hm?,hd?}.
+        let raw = URL_SAFE_NO_PAD.decode(rest.trim()).ok()?;
+        let v: Value = serde_json::from_slice(&raw).ok()?;
+        let g = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let mode = if v.get("hd").and_then(|x| x.as_bool()) == Some(true) {
+            "off".to_string()
+        } else if g("hm").is_empty() { "legacy".to_string() } else { g("hm") };
+        if g("h").is_empty() || g("k").len() != 128 { return None; }
+        return Some(Proxy {
+            name: g("n"), kind: "sudoku".into(), server: g("h"),
+            port: v.get("p").and_then(|x| x.as_i64())?,
+            credential: g("k"), method: "chacha20-poly1305".into(),
+            transport: "tcp".into(), security: "none".into(),
+            sni: String::new(), host: String::new(), path: String::new(),
+            plugin: String::new(), reality_public_key: String::new(),
+            reality_short_id: String::new(), sudoku_httpmask_mode: mode,
         });
     }
     if !matches!(scheme, "vless" | "trojan" | "ss") { return None; }
@@ -89,10 +113,12 @@ pub fn parse_link(link: &str) -> Option<Proxy> {
         security: param(&params, "security").to_string(),
         sni: param(&params, "sni").to_string(),
         host: param(&params, "host").to_string(),
-        path: param(&params, "path").to_string(),
+        path: { let p = param(&params, "path");
+            if p.is_empty() { param(&params, "serviceName").to_string() } else { p.to_string() } },
         plugin: param(&params, "plugin").to_string(),
         reality_public_key: param(&params, "pbk").to_string(),
         reality_short_id: param(&params, "sid").to_string(),
+        sudoku_httpmask_mode: String::new(),
     };
     if p.transport.is_empty() { p.transport = "tcp".into(); }
     if p.security.is_empty() { p.security = "none".into(); }
@@ -104,7 +130,7 @@ pub fn parse_link(link: &str) -> Option<Proxy> {
         p.method = method.to_string();
         p.credential = password.to_string();
         if !p.plugin.is_empty() {
-            // v2ray-plugin;mode=websocket;host=X;path=Y[;tls]
+            // v2ray-plugin;mode=websocket;host=X;path=Y;mux=0[;tls]
             p.transport = "ws".into();
             for opt in p.plugin.split(';').skip(1) {
                 if let Some((k, v)) = opt.split_once('=') {
@@ -139,8 +165,12 @@ fn yaml_str(s: &str) -> String {
 /// Clash/Mihomo profile. Subscription-Userinfo header is what Clash
 /// clients read for remaining volume/time, same as base64 clients.
 pub fn clash_yaml(proxies: &[Proxy]) -> String {
+    // xhttp is not a Mihomo transport; emitting it as plain tcp
+    // would hand the client a dead config. It stays in the base64
+    // subscription for v2rayNG/Xray clients.
+    let proxies: Vec<&Proxy> = proxies.iter().filter(|p| p.transport != "xhttp").collect();
     let mut out = String::from("mixed-port: 7890\nallow-lan: false\nmode: rule\nlog-level: info\nproxies:\n");
-    for p in proxies {
+    for p in &proxies {
         out.push_str(&format!("  - name: {}\n    type: {}\n    server: {}\n    port: {}\n    udp: true\n",
             yaml_str(&p.name), p.kind, yaml_str(&p.server), p.port));
         match p.kind.as_str() {
@@ -154,24 +184,49 @@ pub fn clash_yaml(proxies: &[Proxy]) -> String {
                     yaml_str(&p.method), yaml_str(&p.credential)));
                 if !p.plugin.is_empty() {
                     out.push_str(&format!(
-                        "    plugin: v2ray-plugin\n    plugin-opts:\n      mode: websocket\n      host: {}\n      path: {}\n      tls: {}\n",
+                        "    plugin: v2ray-plugin\n    plugin-opts:\n      mode: websocket\n      host: {}\n      path: {}\n      mux: false\n      tls: {}\n",
                         yaml_str(&p.host), yaml_str(if p.path.is_empty() { "/" } else { &p.path }),
                         p.security == "tls"));
                 }
             }
+            "sudoku" => {
+                // Mihomo Sudoku outbound; fields must match the
+                // sidecar server config exactly (table/padding/aead).
+                out.push_str(&format!(
+                    "    key: {}\n    aead-method: {}\n    table-type: prefer_entropy\n    padding-min: 5\n    padding-max: 15\n    enable-pure-downlink: true\n    http-mask: {}\n",
+                    yaml_str(&p.credential), yaml_str(&p.method),
+                    p.sudoku_httpmask_mode != "off"));
+                if p.sudoku_httpmask_mode != "off" {
+                    out.push_str(&format!("    http-mask-mode: {}\n",
+                        yaml_str(&p.sudoku_httpmask_mode)));
+                }
+            }
             _ => {}
         }
-        if p.kind != "ss" {
+        if p.kind != "ss" && p.kind != "sudoku" {
             if p.security == "tls" || p.security == "reality" {
                 out.push_str("    tls: true\n");
                 let sni = if p.sni.is_empty() { &p.server } else { &p.sni };
                 out.push_str(&format!("    servername: {}\n    client-fingerprint: chrome\n", yaml_str(sni)));
+                // Iran/DPI: pin ALPN per transport like the links
+                // (h2 for grpc, http/1.1 for ws/httpupgrade).
+                let alpn = match p.transport.as_str() {
+                    "grpc" => Some("h2"),
+                    "ws" | "httpupgrade" => Some("http/1.1"),
+                    _ => None,
+                };
+                if let Some(a) = alpn {
+                    out.push_str(&format!("    alpn:\n      - {}\n", yaml_str(a)));
+                }
             }
-            if p.transport == "ws" {
+            if p.transport == "ws" || p.transport == "httpupgrade" {
                 out.push_str(&format!(
-                    "    network: ws\n    ws-opts:\n      path: {}\n      headers:\n        Host: {}\n",
+                    "    network: ws\n    ws-opts:\n      path: {}\n      headers:\n        Host: {}\n{}",
                     yaml_str(if p.path.is_empty() { "/" } else { &p.path }),
-                    yaml_str(if p.host.is_empty() { &p.server } else { &p.host })));
+                    yaml_str(if p.host.is_empty() { &p.server } else { &p.host }),
+                    if p.transport == "httpupgrade" {
+                        "      v2ray-http-upgrade: true\n"
+                    } else { "" }));
             } else if p.transport == "grpc" {
                 out.push_str(&format!(
                     "    network: grpc\n    grpc-opts:\n      grpc-service-name: {}\n",
@@ -203,7 +258,7 @@ pub fn singbox_outbound(p: &Proxy) -> Value {
                 o["password"] = json!(p.credential);
                 if !p.plugin.is_empty() {
                     o["plugin"] = json!("v2ray-plugin");
-                    o["plugin_opts"] = json!(format!("mode=websocket;host={};path={}{}",
+                    o["plugin_opts"] = json!(format!("mode=websocket;host={};path={};mux=0{}",
                         p.host, if p.path.is_empty() { "/" } else { &p.path },
                         if p.security == "tls" { ";tls" } else { "" }));
                 }
@@ -212,9 +267,16 @@ pub fn singbox_outbound(p: &Proxy) -> Value {
         }
         if p.kind != "ss" {
             if p.security == "tls" || p.security == "reality" {
-                o["tls"] = json!({"enabled": true,
+                let mut tls = json!({"enabled": true,
                     "server_name": if p.sni.is_empty() { &p.server } else { &p.sni },
                     "utls": {"enabled": true, "fingerprint": "chrome"}});
+                // Pin ALPN per transport (Iran/DPI), same as links.
+                match p.transport.as_str() {
+                    "grpc" => tls["alpn"] = json!(["h2"]),
+                    "ws" | "httpupgrade" => tls["alpn"] = json!(["http/1.1"]),
+                    _ => {}
+                }
+                o["tls"] = tls;
                 if p.security == "reality" && !p.reality_public_key.is_empty() {
                     o["tls"]["reality"] = json!({"enabled": true,
                         "public_key": p.reality_public_key,
@@ -238,13 +300,21 @@ pub fn singbox_outbound(p: &Proxy) -> Value {
 
 /// sing-box remote profile (client config with selector outbound).
 pub fn singbox_json(proxies: &[Proxy]) -> Value {
+    let usable: Vec<&Proxy> = proxies.iter()
+        .filter(|p| matches!(p.kind.as_str(), "vless" | "vmess" | "trojan" | "ss")
+            && p.transport != "xhttp")
+        .collect();
     let mut outbounds: Vec<Value> = vec![json!({
         "type": "selector", "tag": "Vireon",
-        "outbounds": proxies.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
-        "default": proxies.first().map(|p| p.name.clone()).unwrap_or_default(),
+        "outbounds": usable.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
+        "default": usable.first().map(|p| p.name.clone()).unwrap_or_default(),
     })];
     for p in proxies {
         if !matches!(p.kind.as_str(), "vless" | "vmess" | "trojan" | "ss") { continue; }
+        // sing-box has no xhttp transport; a tcp-shaped entry
+        // would be a dead config. xhttp stays in base64/clash-less
+        // clients (v2rayNG/Xray).
+        if p.transport == "xhttp" { continue; }
         outbounds.push(singbox_outbound(p));
     }
     outbounds.push(json!({"type": "direct", "tag": "direct"}));

@@ -1,4 +1,4 @@
-use crate::{audit, now, random_hex, settings, sha256_hex, telegram, ApiError, ApiResult, AppState};
+use crate::{audit, begin_immediate, now, random_hex, settings, sha256_hex, telegram, ApiError, ApiResult, AppState};
 use argon2::{password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
              Argon2};
 use axum::{extract::{Path, Request, State}, http::{header, HeaderMap, StatusCode},
@@ -47,6 +47,8 @@ impl AdminCtx {
 pub fn authorize(role: &str, method: &str, path: &str) -> bool {
     let read = matches!(method, "GET" | "HEAD" | "OPTIONS");
     if path.starts_with("/api/operators") { return role == "owner"; }
+    // Structured logs carry usernames/detail: owner/admin only.
+    if path == "/api/logs" { return role == "owner" || role == "admin"; }
     // Session management: owner/admin only (scope checked in handlers).
     if path.starts_with("/api/auth/sessions") || path == "/api/auth/force-logout" {
         return role == "owner" || role == "admin";
@@ -56,6 +58,13 @@ pub fn authorize(role: &str, method: &str, path: &str) -> bool {
     // Speed test spawns a client core with a real user config and
     // consumes server bandwidth: owner/admin only, even for reads.
     if path.starts_with("/api/speedtest") {
+        return role == "owner" || role == "admin";
+    }
+    // Real core configs (WG server private key, reality keys, every
+    // user credential): owner/admin only. Operators/viewers must
+    // never receive them, even though other protocol reads are fine.
+    if path == "/api/inbounds/config"
+        || (path.starts_with("/api/protocols/") && path.ends_with("/server-config")) {
         return role == "owner" || role == "admin";
     }
     match role {
@@ -80,7 +89,7 @@ pub fn authorize(role: &str, method: &str, path: &str) -> bool {
                 || path.starts_with("/api/inbounds") || path.starts_with("/api/subscriptions")
                 // Connection IPs/devices are sensitive: viewer denied.
                 || path.starts_with("/api/connections") || path.contains("/connections")
-                || path.starts_with("/api/telemetry")
+                || path.starts_with("/api/telemetry") || path == "/api/logs"
                 || path.ends_with("/links") || path.contains("/subscription")
                 || path == "/api/server/logs" {
                 return false;
@@ -173,10 +182,16 @@ fn session_response(ctx: &AdminCtx, token: &str, csrf: &str, secure: bool) -> Re
 /// in the last LOGIN_WINDOW seconds for the same username+IP, so it
 /// survives restarts (the old in-memory map did not).
 pub async fn record_login_attempt(pool: &SqlitePool, username: &str, ip: &str, success: bool) {
-    let _ = sqlx::query(
+    if let Err(e) = sqlx::query(
         "INSERT INTO login_attempts(username,ip,success,created_at) VALUES(?,?,?,?)")
         .bind(username.to_lowercase()).bind(ip).bind(success as i64).bind(now())
-        .execute(pool).await;
+        .execute(pool).await {
+        // Lockout accounting must not fail silently.
+        tracing::error!(username, "login attempt record failed: {e}");
+        audit::log_event(pool, "ERROR", "auth", "", username, "",
+            "login_attempt_record_failed",
+            &format!("login attempt record failed for {username}: {e}"), ip).await;
+    }
 }
 
 pub async fn recent_login_failures(pool: &SqlitePool, username: &str, ip: &str) -> i64 {
@@ -198,8 +213,12 @@ pub fn validate_admin_username(username: &str) -> ApiResult<()> {
     }
     Ok(())
 }
+pub const MAX_PASSWORD_LEN: usize = 256;
 pub fn validate_admin_password(password: &str) -> ApiResult<()> {
     if password.len() < 8 { return Err(ApiError::bad("password must be at least 8 characters")); }
+    if password.len() > MAX_PASSWORD_LEN {
+        return Err(ApiError::bad("password must be at most 256 characters"));
+    }
     Ok(())
 }
 fn validate_credentials(c: &Credentials) -> ApiResult<()> {
@@ -215,7 +234,12 @@ pub async fn create_admin_cli(pool: &SqlitePool, username: &str, password: Optio
     -> ApiResult<&'static str>
 {
     validate_admin_username(username)?;
-    let admins: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM admins").fetch_one(pool).await?;
+    // BEGIN IMMEDIATE: two concurrent first-admin creations serialize;
+    // the loser sees the winner's row and reports "exists" instead of
+    // creating a second owner.
+    let mut tx = begin_immediate(pool).await?;
+    let admins: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM admins")
+        .fetch_one(&mut *tx).await?;
     if admins > 0 { return Ok("exists"); }
     let password = password.filter(|p| !p.is_empty())
         .ok_or_else(|| ApiError::bad("VIREON_ADMIN_PASSWORD is not set"))?;
@@ -224,8 +248,11 @@ pub async fn create_admin_cli(pool: &SqlitePool, username: &str, password: Optio
     let id = sqlx::query(
         "INSERT INTO admins(username,password_hash,created_at,role,enabled) VALUES(?,?,?,'owner',1)")
         .bind(username.trim()).bind(hash).bind(now())
-        .execute(pool).await?.last_insert_rowid();
-    audit::log(pool, Some(id), "auth.create_admin", username.trim(), "").await;
+        .execute(&mut *tx).await?.last_insert_rowid();
+    audit::log_on(&mut *tx, Some(id), "auth.create_admin", username.trim(), "").await?;
+    tx.commit().await?;
+    audit::log_event(pool, "INFO", "auth", "", username.trim(), "",
+        "first_admin_created", "first admin created via CLI", "").await;
     Ok("created")
 }
 
@@ -241,14 +268,21 @@ pub async fn status(State(state): State<AppState>, headers: HeaderMap) -> ApiRes
 pub async fn setup(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<Credentials>) -> ApiResult<Response> {
     validate_credentials(&body)?;
     let pool = state.pool().await;
-    let admins: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM admins").fetch_one(&pool).await?;
-    if admins > 0 { return Err(ApiError::conflict("admin already exists")); }
     let hash = hash_password(&body.password)?;
+    // BEGIN IMMEDIATE + re-check inside: concurrent setup requests
+    // cannot both create an owner; the loser gets a conflict.
+    let mut tx = begin_immediate(&pool).await?;
+    let admins: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM admins")
+        .fetch_one(&mut *tx).await?;
+    if admins > 0 { return Err(ApiError::conflict("admin already exists")); }
     let id = sqlx::query(
         "INSERT INTO admins(username,password_hash,created_at,role,enabled) VALUES(?,?,?,'owner',1)")
         .bind(body.username.trim()).bind(hash).bind(now())
-        .execute(&pool).await?.last_insert_rowid();
-    audit::log(&pool, Some(id), "auth.setup", body.username.trim(), "").await;
+        .execute(&mut *tx).await?.last_insert_rowid();
+    audit::log_on(&mut *tx, Some(id), "auth.setup", body.username.trim(), "").await?;
+    tx.commit().await?;
+    audit::log_event(&pool, "INFO", "auth", "", body.username.trim(), "",
+        "first_admin_created", "first admin created via setup", "").await;
     let (token, csrf) = create_session(&pool, id, &headers).await?;
     let ctx = AdminCtx { admin_id: id, username: body.username.trim().to_string(),
         role: "owner".into(), quota_volume_bytes: 0, quota_users: 0, credit_expires_at: None };
@@ -259,21 +293,28 @@ pub async fn login(State(state): State<AppState>, headers: HeaderMap,
                    Json(body): Json<Credentials>) -> ApiResult<Response> {
     let pool = state.pool().await;
     let ip = client_ip(&headers);
-    let username = body.username.trim().to_string();
+    let username = body.username.trim().chars().take(128).collect::<String>();
     if recent_login_failures(&pool, &username, &ip).await >= MAX_LOGIN_FAILURES as i64 {
         audit::log(&pool, None, "auth.login_locked", &username, &ip).await;
+        audit::log_event(&pool, "WARN", "auth", "", &username, "",
+            "login_locked", &format!("login locked for {username}"), &ip).await;
         return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS,
                                  "too many login attempts, try later"));
     }
     let row = sqlx::query(
-        "SELECT id,password_hash,role,enabled,quota_volume_bytes,quota_users,credit_expires_at \
-         FROM admins WHERE username=?")
+        "SELECT id,username,password_hash,role,enabled,quota_volume_bytes,quota_users,credit_expires_at \
+         FROM admins WHERE username=? COLLATE NOCASE")
         .bind(&username).fetch_optional(&pool).await?;
-    let ok = row.as_ref().map(|r| verify_password(&body.password, &r.get::<String, _>("password_hash")))
-        .unwrap_or(false);
+    // Oversized passwords are refused before argon2 (hashing DoS);
+    // they can never match a stored password (max length enforced).
+    let ok = body.password.len() <= MAX_PASSWORD_LEN
+        && row.as_ref().map(|r| verify_password(&body.password, &r.get::<String, _>("password_hash")))
+            .unwrap_or(false);
     if !ok {
         record_login_attempt(&pool, &username, &ip, false).await;
         audit::log(&pool, None, "auth.login_failed", &username, &ip).await;
+        audit::log_event(&pool, "WARN", "auth", "", &username, "",
+            "login_failed", &format!("login failed for {username}"), &ip).await;
         if recent_login_failures(&pool, &username, &ip).await >= MAX_LOGIN_FAILURES as i64 {
             telegram::notify_event(&state, "login_failed",
                 format!("🔒 ورود ناموفق پیاپی برای {username} — حساب موقتاً قفل شد")).await;
@@ -285,6 +326,8 @@ pub async fn login(State(state): State<AppState>, headers: HeaderMap,
         record_login_attempt(&pool, &username, &ip, false).await;
         audit::log(&pool, Some(row.get::<i64, _>("id")), "auth.login_disabled",
             &username, &ip).await;
+        audit::log_event(&pool, "WARN", "auth", "", &username, "",
+            "login_disabled", &format!("disabled account login attempt: {username}"), &ip).await;
         return Err(ApiError::forbidden("account is disabled"));
     }
     record_login_attempt(&pool, &username, &ip, true).await;
@@ -293,7 +336,10 @@ pub async fn login(State(state): State<AppState>, headers: HeaderMap,
         "DELETE FROM login_attempts WHERE username=? AND ip=? AND success=0")
         .bind(username.to_lowercase()).bind(&ip).execute(&pool).await;
     let id: i64 = row.get("id");
+    let username: String = row.get("username");
     audit::log(&pool, Some(id), "auth.login", &username, &ip).await;
+    audit::log_event(&pool, "INFO", "auth", "", &username, &username,
+        "login", &format!("{username} logged in"), &ip).await;
     let (token, csrf) = create_session(&pool, id, &headers).await?;
     let ctx = AdminCtx { admin_id: id, username: username.clone(),
         role: row.get("role"), quota_volume_bytes: row.get("quota_volume_bytes"),
@@ -439,6 +485,9 @@ pub async fn require_auth(State(state): State<AppState>, mut req: Request, next:
     };
     let method = req.method().clone();
     if !authorize(&ctx.role, method.as_str(), req.uri().path()) {
+        audit::log_event(&pool, "WARN", "auth", "", &ctx.username, &ctx.username,
+            "forbidden", &format!("{} {} forbidden for role {}",
+                method, audit::redact_path(req.uri().path()), ctx.role), "").await;
         return Err(ApiError::forbidden("forbidden for your role"));
     }
     if !matches!(method, axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS) {
@@ -449,8 +498,14 @@ pub async fn require_auth(State(state): State<AppState>, mut req: Request, next:
             return Err(ApiError::forbidden("missing or invalid CSRF token"));
         }
     }
+    let actor = ctx.username.clone();
     req.extensions_mut().insert(ctx);
-    Ok(next.run(req).await)
+    let mut resp = next.run(req).await;
+    // Internal: consumed+stripped by the request-log middleware.
+    if let Ok(v) = actor.parse() {
+        resp.headers_mut().insert("x-vireon-actor", v);
+    }
+    Ok(resp)
 }
 
 #[cfg(test)]
@@ -509,6 +564,17 @@ mod tests {
         assert!(!authorize("viewer", "GET", "/api/auth/sessions"));
         assert!(!authorize("operator", "POST", "/api/auth/force-logout"));
         assert!(!authorize("viewer", "GET", "/api/version"));
+        assert!(authorize("owner", "GET", "/api/logs"));
+        assert!(authorize("admin", "GET", "/api/logs"));
+        assert!(!authorize("operator", "GET", "/api/logs"));
+        assert!(!authorize("viewer", "GET", "/api/logs"));
+        // Real core configs: owner/admin only.
+        assert!(authorize("owner", "GET", "/api/protocols/wireguard/server-config"));
+        assert!(authorize("admin", "GET", "/api/inbounds/config"));
+        assert!(!authorize("operator", "GET", "/api/protocols/wireguard/server-config"));
+        assert!(!authorize("operator", "GET", "/api/inbounds/config"));
+        assert!(!authorize("viewer", "GET", "/api/protocols/mtproto/server-config"));
+        assert!(!authorize("viewer", "GET", "/api/inbounds/config"));
     }
     #[test]
     fn secure_cookie_and_client_ip() {

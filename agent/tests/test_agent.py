@@ -45,7 +45,10 @@ class MockPanel:
         self.enforcements = []
         self.rejected_usernames = []
         self.ingests = []          # list of connection-entry lists
+        self.report_ids = []
+        self.seen_report_ids = set()
         self.acks = []
+        self.ack_payloads = []
         self.tokens_seen = []
         self.unauthorized_after = None  # ingest count after which 401
         self.ingest_requests = 0
@@ -82,6 +85,18 @@ class MockPanel:
                 payload = json.loads(raw or b"{}")
                 if self.path == "/api/telemetry/ingest":
                     conns = payload.get("connections", [])
+                    report_id = payload.get("report_id")
+                    outer.report_ids.append(report_id)
+                    if report_id and report_id in outer.seen_report_ids:
+                        # Panel idempotency: replay, do not re-apply.
+                        return self._reply(200, {
+                            "ok": True, "accepted": len(conns), "rejected": 0,
+                            "rejected_usernames": [], "duplicate": True,
+                            "disconnect": outer.disconnect,
+                            "speed_limits": outer.speed_limits,
+                            "server_time": 0})
+                    if report_id:
+                        outer.seen_report_ids.add(report_id)
                     outer.ingests.append(conns)
                     if "enforcement" in payload:
                         outer.enforcements.append(payload["enforcement"])
@@ -99,6 +114,7 @@ class MockPanel:
                     })
                 if self.path == "/api/telemetry/ack":
                     outer.acks.append(payload.get("external_ids", []))
+                    outer.ack_payloads.append(payload)
                     return self._reply(200, {"ok": True,
                                              "acked": len(payload.get("external_ids", [])),
                                              "unknown": 0})
@@ -305,18 +321,22 @@ class TestPanelFailures(AgentTestBase):
         agent.cycle(now=1220)   # no duplicate on the next cycle
         self.assertEqual(self.panel.total_delta("alice"), (250, 450))
 
-    def test_ambiguous_500_drops_deltas_never_duplicates(self):
+    def test_ambiguous_500_retries_same_report_never_duplicates(self):
         agent = self.make_agent()
         self.clash.connections = [clash_conn(up=100, down=100, start=900)]
         agent.cycle(now=1000)
         self.panel.mode = "error500"
         self.clash.connections = [clash_conn(up=400, down=400, start=900)]
         agent.cycle(now=1020)   # ambiguous: 300/300 may have been applied
+        self.assertEqual(len(agent.state.data["pending_reports"]), 1)
+        frozen_id = agent.state.data["pending_reports"][0]["report_id"]
         self.panel.mode = "ok"
         self.clash.connections = [clash_conn(up=450, down=450, start=900)]
-        agent.cycle(now=1100)   # only fresh 50/50, presence re-reported
+        agent.cycle(now=1100)   # frozen 300/300 retried verbatim + fresh 50/50
         entries = self.panel.all_entries()
-        self.assertEqual(self.panel.total_delta("alice"), (50, 50))
+        self.assertEqual(self.panel.total_delta("alice"), (350, 350))
+        self.assertIn(frozen_id, self.panel.report_ids)
+        self.assertEqual(agent.state.data["pending_reports"], [])
         self.assertTrue(any(not e["ended"] for e in entries))
 
     def test_401_keeps_outbox_until_token_fixed(self):
@@ -359,10 +379,13 @@ class TestChunking(AgentTestBase):
                 "upload_delta": 1, "download_delta": 2, "ended": False}
         self.panel.unauthorized_after = 1  # first chunk ok, second 401
         agent.cycle(now=1000)
-        self.assertEqual(len(agent.state.data["outbox"]), 1)
+        # Unsent chunk is frozen as a pending report (outbox drained).
+        self.assertEqual(len(agent.state.data["outbox"]), 0)
+        self.assertEqual(len(agent.state.data["pending_reports"]), 1)
         self.panel.unauthorized_after = None
         agent.cycle(now=1100)
         self.assertEqual(len(agent.state.data["outbox"]), 0)
+        self.assertEqual(len(agent.state.data["pending_reports"]), 0)
         self.assertEqual(self.panel.total_delta("alice"),
                          (va.MAX_CONNECTIONS_PER_REPORT + 1,
                           2 * (va.MAX_CONNECTIONS_PER_REPORT + 1)))
@@ -679,6 +702,101 @@ class TestConfig(unittest.TestCase):
                          va.MAX_DELTA + 5)
         self.assertTrue(pieces[-1]["ended"])
         self.assertFalse(any(p["ended"] for p in pieces[:-1]))
+
+
+
+class _FakeSudoku:
+    def __init__(self, box):
+        self.box = box
+    def get_users(self):
+        if isinstance(self.box[0], Exception):
+            raise self.box[0]
+        return [dict(u) for u in self.box[0]]
+
+
+class TestSudokuStats(AgentTestBase):
+    def make_sudoku_agent(self, box, **overrides):
+        cfg = va.Config(panel_url=self.panel.url, ingest_token=TOKEN,
+                        clash_url="", sudoku_url="http://127.0.0.1:19090",
+                        sudoku_secret="ctl-secret",
+                        state_file=os.path.join(self.tmp.name, "state.json"),
+                        **overrides)
+        return va.Agent(cfg, sudoku_client=_FakeSudoku(box))
+
+    def test_baseline_delta_reset_and_presence_end(self):
+        box = [[{"name": "alice", "conns": 1,
+                 "up_total": 1000, "down_total": 2000}]]
+        agent = self.make_sudoku_agent(box)
+        agent.cycle(now=1000)  # first sight: presence, delta 0
+        self.assertEqual(self.panel.total_delta("alice"), (0, 0))
+        box[0] = [{"name": "alice", "conns": 1,
+                   "up_total": 1600, "down_total": 2900}]
+        agent.cycle(now=1020)
+        self.assertEqual(self.panel.total_delta("alice"), (600, 900))
+        entries = [e for e in self.panel.all_entries()
+                   if e["external_id"] == "sudoku:alice"]
+        self.assertTrue(entries)
+        self.assertTrue(all(e["protocol"] == "sudoku" for e in entries))
+        box[0] = [{"name": "alice", "conns": 0,   # sidecar restart
+                   "up_total": 50, "down_total": 60}]
+        agent.cycle(now=1040)
+        self.assertEqual(self.panel.total_delta("alice"), (650, 960))
+        box[0] = []  # revoked: presence ends once
+        agent.cycle(now=1060)
+        agent.cycle(now=1080)
+        entries = [e for e in self.panel.all_entries()
+                   if e["external_id"] == "sudoku:alice"]
+        self.assertTrue(entries[-1]["ended"])
+        self.assertEqual(
+            sum(1 for e in entries if e["ended"]), 1)
+
+    def test_poll_failure_defers_without_loss(self):
+        box = [[{"name": "alice", "conns": 1,
+                 "up_total": 100, "down_total": 100}]]
+        agent = self.make_sudoku_agent(box)
+        agent.cycle(now=1000)
+        box[0] = OSError("connection refused")
+        agent.cycle(now=1020)
+        box[0] = [{"name": "alice", "conns": 1,
+                   "up_total": 400, "down_total": 450}]
+        agent.cycle(now=1040)
+        self.assertEqual(self.panel.total_delta("alice"), (300, 350))
+
+    def test_client_parses_official_shape_and_sends_bearer(self):
+        seen = {}
+        orig = va.http_request
+        def fake(method, url, headers=None, body=None, timeout=10.0,
+                 tls_insecure=False):
+            seen.update(method=method, url=url, headers=headers)
+            payload = {"count": 1, "active": 1, "up": 0, "down": 0,
+                       "users": [{"name": "alice", "blocked": False,
+                                  "exceeded": False, "conns": 2,
+                                  "up": 1, "down": 2, "upTotal": 300,
+                                  "downTotal": 400, "used": 700,
+                                  "limit": 0}]}
+            return 200, {}, json.dumps(payload).encode()
+        va.http_request = fake
+        try:
+            users = va.SudokuClient("http://127.0.0.1:19090",
+                                    "ctl-secret").get_users()
+        finally:
+            va.http_request = orig
+        self.assertEqual(users, [{"name": "alice", "conns": 2,
+                                  "up_total": 300, "down_total": 400}])
+        self.assertTrue(seen["url"].endswith("/users"))
+        self.assertEqual(seen["headers"]["Authorization"],
+                         "Bearer ctl-secret")
+
+    def test_config_env_sudoku_only_is_valid(self):
+        cfg = va.Config.from_env({
+            "VIREON_PANEL_URL": "http://127.0.0.1:8080",
+            "VIREON_INGEST_TOKEN": "x",
+            "VIREON_CLASH_URL": "",
+            "VIREON_SUDOKU_URL": "http://127.0.0.1:19090/",
+            "VIREON_SUDOKU_SECRET": "ctl-secret",
+        })
+        self.assertEqual(cfg.sudoku_url, "http://127.0.0.1:19090")
+        self.assertNotIn("ctl-secret", json.dumps(cfg.redacted()))
 
 
 if __name__ == "__main__":

@@ -10,8 +10,8 @@ use serde_json::{json, Value};
 
 // Hysteria2 removed by owner request: code kept disabled below, but it is
 // not listed, generated, diagnosed or put in subscriptions.
-pub const PROTOCOLS: [&str; 6] = [
-    "vless", "vmess", "trojan", "shadowsocks", "wireguard", "mtproto",
+pub const PROTOCOLS: [&str; 7] = [
+    "vless", "vmess", "trojan", "shadowsocks", "wireguard", "mtproto", "sudoku",
 ];
 pub const SS_METHOD: &str = "chacha20-ietf-poly1305";
 
@@ -47,6 +47,10 @@ pub fn generate_credentials(user_id: i64) -> Vec<(String, String, Value)> {
         ("wireguard".into(), B64.encode(wg_secret.to_bytes()),
             json!({"public_key": B64.encode(wg_public.as_bytes()), "address": addr})),
         ("mtproto".into(), crate::random_hex(16), json!({})),
+        // Sudoku split key is derived from the panel master key
+        // (ensure_sudoku_user_credential) once the user/protocol is
+        // enabled; empty here means "not derived yet", never a link.
+        ("sudoku".into(), String::new(), json!({})),
     ]
 }
 
@@ -81,6 +85,14 @@ pub struct LinkCtx<'a> {
     pub reality_short_id: &'a str,
 }
 
+/// xhttp mode for client links: packet-up only behind a CDN/tunnel
+/// front on :443 (streaming request bodies get buffered there);
+/// a direct front (VIREON_FRONT_PORT != 443) keeps auto, matching
+/// the xray sidecar mode from inbounds::xhttp_mode_with.
+pub fn xhttp_link_mode(front_domain: bool, front_port: i64) -> &'static str {
+    if front_domain && front_port == 443 { "packet-up" } else { "auto" }
+}
+
 /// Build a client config link for one protocol.
 pub fn client_link(protocol: &str, credential: &str, extra: &Value, ctx: &LinkCtx) -> Result<String, String> {
     if ctx.host.is_empty() { return Err("host not configured".into()); }
@@ -104,12 +116,33 @@ pub fn client_link(protocol: &str, credential: &str, extra: &Value, ctx: &LinkCt
     } else { String::new() };
     // Iran/DPI: a bare Go TLS ClientHello is fingerprinted and reset
     // on some ISPs (configs show -1ms while UDP WireGuard works).
-    // fp=chrome (uTLS) makes the handshake look like Chrome; ws over
-    // TLS must pin alpn=http/1.1 or some clients/proxies negotiate
-    // h2 and the WebSocket upgrade dies.
+    // fp=chrome (uTLS) makes the handshake look like Chrome; ws/
+    // httpupgrade over TLS must pin alpn=http/1.1 or some
+    // clients/proxies negotiate h2 and the upgrade dies.
     let fp_q = if security == "tls" { "&fp=chrome" } else { "" };
-    let alpn_q = if security == "tls" && matches!(transport, "ws" | "httpupgrade" | "xhttp") {
+    // grpc and xhttp ride HTTP/2: pin alpn=h2 or strict
+    // clients/servers negotiate http/1.1 and the h2 stream dies
+    // behind nginx/CDN.
+    let alpn_q = if security == "tls" && matches!(transport, "ws" | "httpupgrade") {
         "&alpn=http%2F1.1"
+    } else if security == "tls" && matches!(transport, "grpc" | "xhttp") {
+        "&alpn=h2"
+    } else { "" };
+    // grpc gun mode is what nginx grpc_pass + sing-box expect;
+    // vless packetEncoding=xudp carries UDP (DNS/QUIC) over the
+    // TCP transport instead of leaking/failing on filtered UDP.
+    let grpc_q = if transport == "grpc" { "&mode=gun" } else { "" };
+    // xhttp clients default mode varies; pin it so the link matches
+    // the xray sidecar server config (xhttp_mode extra / backfill).
+    // CDN front (VIREON_FRONT_DOMAIN on :443): packet-up. Direct
+    // front (VIREON_FRONT_PORT != 443) or no front: auto.
+    let mode_q = if transport == "xhttp" {
+        let front = std::env::var("VIREON_FRONT_DOMAIN")
+            .map(|v| !v.trim().is_empty()).unwrap_or(false);
+        match xhttp_link_mode(front, crate::inbounds::front_port()) {
+            "packet-up" => "&mode=packet-up",
+            _ => "&mode=auto",
+        }
     } else { "" };
     if protocol == "shadowsocks" {
         // SIP002: plain SS is tcp+none; SS-over-WebSocket rides the
@@ -123,7 +156,7 @@ pub fn client_link(protocol: &str, credential: &str, extra: &Value, ctx: &LinkCt
         }
     }
     Ok(match protocol {
-        "vless" => format!("vless://{credential}@{h}:{p}?encryption=none&security={security}&type={transport}{sni_q}{reality_q}{fp_q}{alpn_q}{host_q}{path_q}#{name}"),
+        "vless" => format!("vless://{credential}@{h}:{p}?encryption=none&security={security}&type={transport}{mode_q}{grpc_q}&packetEncoding=xudp{sni_q}{reality_q}{fp_q}{alpn_q}{host_q}{path_q}#{name}"),
         "vmess" => {
             let cfg = json!({"v":"2","ps":ctx.name,"add":h,"port":p.to_string(),"id":credential,
                 // aid=0 selects VMess AEAD; scy must be explicit:
@@ -137,10 +170,13 @@ pub fn client_link(protocol: &str, credential: &str, extra: &Value, ctx: &LinkCt
                 "tls": if security == "tls" { "tls" } else { "" },
                 "sni": if security == "tls" { if ctx.sni.is_empty() { h } else { ctx.sni } } else { "" },
                 "fp": if security == "tls" { "chrome" } else { "" },
-                "alpn": if security == "tls" && transport == "ws" { "http/1.1" } else { "" }});
+                "alpn": if security != "tls" { "" }
+                    else if matches!(transport, "grpc" | "xhttp") { "h2" }
+                    else if matches!(transport, "ws" | "httpupgrade") { "http/1.1" }
+                    else { "" }});
             format!("vmess://{}", B64.encode(cfg.to_string()))
         }
-        "trojan" => format!("trojan://{}@{h}:{p}?security={security}&type={transport}{sni_q}{reality_q}{fp_q}{alpn_q}{host_q}{path_q}#{name}", urlencode(credential)),
+        "trojan" => format!("trojan://{}@{h}:{p}?security={security}&type={transport}{mode_q}{grpc_q}{sni_q}{reality_q}{fp_q}{alpn_q}{host_q}{path_q}#{name}", urlencode(credential)),
         "shadowsocks" => {
             let method = extra.get("method").and_then(|v| v.as_str()).unwrap_or(SS_METHOD);
             let userinfo = URL_SAFE_NO_PAD.encode(format!("{method}:{credential}"));
@@ -151,7 +187,7 @@ pub fn client_link(protocol: &str, credential: &str, extra: &Value, ctx: &LinkCt
                 let esc = |v: &str| v.replace('\\', "\\\\").replace(';', "\\;").replace('=', "\\=");
                 let ws_host = if ctx.sni.is_empty() { h } else { ctx.sni };
                 let ws_path = if ctx.path.is_empty() { "/" } else { ctx.path };
-                let mut plugin = format!("v2ray-plugin;mode=websocket;host={};path={}",
+                let mut plugin = format!("v2ray-plugin;mode=websocket;host={};path={};mux=0",
                     esc(ws_host), esc(ws_path));
                 if security == "tls" { plugin.push_str(";tls"); }
                 format!("ss://{userinfo}@{h}:{p}/?plugin={}#{name}", urlencode(&plugin))
@@ -206,12 +242,17 @@ pub fn client_link(protocol: &str, credential: &str, extra: &Value, ctx: &LinkCt
             // Hiddify / Amnezia-style parsers): without it they import
             // the peer with no routes (or as AmneziaWG obfs) and the
             // handshake never completes even though packets arrive.
-            format!("wireguard://{}@{h}:{p}?publickey={}&address={}&allowedips={}&mtu={}&keepalive={}#{name}",
+            // No IPv6 on the WG subnet (10.66.0.0/16): ::/0 would
+            // black-hole client IPv6. DNS must ride the link or
+            // several clients keep the carrier resolver (leak/block).
+            format!("wireguard://{}@{h}:{p}?publickey={}&address={}&allowedips={}&dns={}&mtu={}&keepalive={}#{name}",
                 urlencode(credential), urlencode(ctx.wg_server_public), urlencode(address),
-                urlencode("0.0.0.0/0,::/0"),
+                urlencode("0.0.0.0/0"),
+                urlencode(if ctx.dns.is_empty() { "1.1.1.1" } else { ctx.dns }),
                 if ctx.mtu > 0 { ctx.mtu } else { 1280 },
                 if ctx.keepalive > 0 { ctx.keepalive } else { 25 })
         }
+        "sudoku" => sudoku_link(credential, h, p, ctx.name, "legacy")?,
         "mtproto" => {
             // mtg FakeTLS mode requires secret = ee + 32hex +
             // hex(SNI domain); a bare 32hex secret only works in plain
@@ -236,11 +277,202 @@ pub fn wireguard_client_config(credential: &str, extra: &Value, ctx: &LinkCtx) -
             if ctx.path.is_empty() { "wg-ws" } else { ctx.path.trim_start_matches('/') }, ctx.port)
     } else { String::new() };
     format!("{ws_note}[Interface]\nPrivateKey = {credential}\nAddress = {address}\nDNS = {}\nMTU = {}\n\n\
-             [Peer]\nPublicKey = {}\nEndpoint = {}:{}\nAllowedIPs = 0.0.0.0/0, ::/0\nPersistentKeepalive = {}\n",
+             [Peer]\nPublicKey = {}\nEndpoint = {}:{}\nAllowedIPs = 0.0.0.0/0\nPersistentKeepalive = {}\n",
         if ctx.dns.is_empty() { "1.1.1.1" } else { ctx.dns },
         if ctx.mtu > 0 { ctx.mtu } else { 1280 },
         ctx.wg_server_public, ctx.host, ctx.port,
         if ctx.keepalive > 0 { ctx.keepalive } else { 25 })
+}
+
+/// AmneziaWG obfuscation parameters (AWG 1.x set: junk packets,
+/// handshake padding, magic headers). Derived deterministically from
+/// the server public key so client links, the .conf download and the
+/// amneziawg-go server config always agree without extra stored
+/// state, and every deployment gets its own values (a static reused
+/// set is itself a fingerprint). S1/S2 and H1-H4 must match on both
+/// ends byte-for-byte or the handshake silently never completes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AwgParams {
+    pub jc: i64, pub jmin: i64, pub jmax: i64,
+    pub s1: i64, pub s2: i64,
+    pub h1: u32, pub h2: u32, pub h3: u32, pub h4: u32,
+}
+
+pub fn awg_params(server_public_key: &str) -> AwgParams {
+    let hex = crate::sha256_hex(format!("vireon-awg:{server_public_key}").as_bytes());
+    let b = |i: usize| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap_or(0) as i64;
+    let jc = 4 + b(0) % 9;              // 4..=12 junk packets
+    let jmin = 40 + b(1) % 40;          // 40..=79
+    let jmax = jmin + 40 + b(2) % 80;   // jmin+40 ..= jmin+119 (< path MTU)
+    let s1 = 15 + b(3) % 100;           // 15..=114 handshake-init padding
+    let mut s2 = 15 + b(4) % 100;
+    if s1 + 56 == s2 { s2 += 1; }       // init/response must differ in size
+    // Magic headers: large, distinct, non-overlapping, never 1..=4
+    // (plain WireGuard message types).
+    let h = |i: usize| {
+        let v = u32::from_str_radix(&hex[i * 8..i * 8 + 8], 16).unwrap_or(0);
+        100_000 + v % 2_000_000_000
+    };
+    let (h1, mut h2, mut h3, mut h4) = (h(1), h(2), h(3), h(4));
+    if h2 == h1 { h2 += 1; }
+    if h3 == h1 || h3 == h2 { h3 += 2; }
+    if h4 == h1 || h4 == h2 || h4 == h3 { h4 += 3; }
+    AwgParams { jc, jmin, jmax, s1, s2, h1, h2, h3, h4 }
+}
+
+impl AwgParams {
+    /// [Interface] lines for an AmneziaWG .conf (client or server).
+    pub fn conf_lines(&self) -> String {
+        format!("Jc = {}\nJmin = {}\nJmax = {}\nS1 = {}\nS2 = {}\nH1 = {}\nH2 = {}\nH3 = {}\nH4 = {}\n",
+            self.jc, self.jmin, self.jmax, self.s1, self.s2,
+            self.h1, self.h2, self.h3, self.h4)
+    }
+    /// Query params for an amneziawg:// share link (ZedSecure /
+    /// AmneziaWG-capable clients parse these).
+    pub fn link_query(&self) -> String {
+        format!("&jc={}&jmin={}&jmax={}&s1={}&s2={}&h1={}&h2={}&h3={}&h4={}",
+            self.jc, self.jmin, self.jmax, self.s1, self.s2,
+            self.h1, self.h2, self.h3, self.h4)
+    }
+}
+
+/// AmneziaWG share link: same keypair/address as plain WireGuard,
+/// endpoint on the AWG UDP port, obfuscation params in the query.
+/// MTU 1280 + keepalive 25 are the Iran-safe defaults (mobile NAT +
+/// PPPoE paths); ctx values win when the admin set them.
+pub fn amneziawg_link(credential: &str, extra: &Value, ctx: &LinkCtx) -> String {
+    let address = extra.get("address").and_then(|v| v.as_str()).unwrap_or("10.66.0.2/32");
+    let awg = awg_params(ctx.wg_server_public);
+    format!("amneziawg://{}@{}:{}?publickey={}&address={}&allowedips={}&dns={}&mtu={}&keepalive={}{}#{}",
+        urlencode(credential), ctx.host, ctx.port,
+        urlencode(ctx.wg_server_public), urlencode(address),
+        urlencode("0.0.0.0/0"),
+        urlencode(if ctx.dns.is_empty() { "1.1.1.1" } else { ctx.dns }),
+        if ctx.mtu > 0 { ctx.mtu } else { 1280 },
+        if ctx.keepalive > 0 { ctx.keepalive } else { 25 },
+        awg.link_query(), urlencode(ctx.name))
+}
+
+/// AmneziaWG client .conf (official AmneziaWG app / ZedSecure import).
+pub fn amneziawg_client_config(credential: &str, extra: &Value, ctx: &LinkCtx) -> String {
+    let address = extra.get("address").and_then(|v| v.as_str()).unwrap_or("10.66.0.2/32");
+    let awg = awg_params(ctx.wg_server_public);
+    format!("[Interface]\nPrivateKey = {credential}\nAddress = {address}\nDNS = {}\nMTU = {}\n{}\n[Peer]\nPublicKey = {}\nEndpoint = {}:{}\nAllowedIPs = 0.0.0.0/0\nPersistentKeepalive = {}\n",
+        if ctx.dns.is_empty() { "1.1.1.1" } else { ctx.dns },
+        if ctx.mtu > 0 { ctx.mtu } else { 1280 },
+        awg.conf_lines(), ctx.wg_server_public, ctx.host, ctx.port,
+        if ctx.keepalive > 0 { ctx.keepalive } else { 25 })
+}
+
+/// One validated WireGuard peer (username, public_key, address/32).
+pub type WgPeer = (String, String, String);
+
+fn valid_wg_key(key: &str) -> bool {
+    B64.decode(key.trim()).map(|b| b.len() == 32).unwrap_or(false)
+}
+
+/// Validate the peer list shared by the sing-box WG endpoint and the
+/// AmneziaWG server conf. A corrupt/missing extra_json must fail
+/// loudly: silently emitting an empty public_key or the fallback
+/// 10.66.0.2/32 address produced duplicate-IP peers and a core that
+/// either refused the config or routed one user to another. Duplicate
+/// peer IPs / public keys are rejected for the same reason.
+pub fn wg_peers(users: &[ServerUser]) -> Result<Vec<WgPeer>, String> {
+    let mut peers = Vec::new();
+    let mut seen_keys = std::collections::HashSet::new();
+    let mut seen_ips = std::collections::HashSet::new();
+    for u in users {
+        if !u.extra.is_object() {
+            return Err(format!(
+                "wireguard peer {}: extra_json is not an object (corrupt?)",
+                u.username));
+        }
+        let pubkey = u.extra.get("public_key").and_then(|v| v.as_str())
+            .unwrap_or("").trim();
+        if !valid_wg_key(pubkey) {
+            return Err(format!(
+                "wireguard peer {}: missing/invalid public_key in extra_json",
+                u.username));
+        }
+        let addr = u.extra.get("address").and_then(|v| v.as_str())
+            .unwrap_or("").trim();
+        let ip_str = addr.strip_suffix("/32").ok_or_else(|| format!(
+            "wireguard peer {}: address {addr:?} is not an IPv4 /32", u.username))?;
+        let ip: std::net::Ipv4Addr = ip_str.parse().map_err(|_| format!(
+            "wireguard peer {}: address {addr:?} is not a valid IPv4 /32",
+            u.username))?;
+        let o = ip.octets();
+        if o[0] != 10 || o[1] != 66 || ip == std::net::Ipv4Addr::new(10, 66, 0, 0)
+            || ip == std::net::Ipv4Addr::new(10, 66, 0, 1)
+            || ip == std::net::Ipv4Addr::new(10, 66, 255, 255) {
+            return Err(format!(
+                "wireguard peer {}: address {addr} outside usable 10.66.0.0/16 peer range",
+                u.username));
+        }
+        if !seen_keys.insert(pubkey.to_string()) {
+            return Err(format!(
+                "wireguard peer {}: duplicate public_key", u.username));
+        }
+        if !seen_ips.insert(ip) {
+            return Err(format!(
+                "wireguard peer {}: duplicate peer IP {ip}", u.username));
+        }
+        peers.push((u.username.clone(), pubkey.to_string(), format!("{ip}/32")));
+    }
+    Ok(peers)
+}
+
+/// sing-box WireGuard endpoint object (top-level `endpoints[]`, not an
+/// inbound). Shared by core_config and the server-config API so the
+/// panel, the sync script and the host core always agree on peers.
+pub fn wireguard_endpoint(port: i64, users: &[ServerUser],
+    wg_server_private: &str, mtu: i64) -> Result<Value, String>
+{
+    if !(1..=65535).contains(&port) { return Err("invalid port".into()); }
+    if !valid_wg_key(wg_server_private) {
+        return Err("wireguard server private_key missing/invalid".into());
+    }
+    let peers = wg_peers(users)?;
+    Ok(json!({"type": "wireguard", "tag": "wireguard-in",
+        "listen_port": port, "address": ["10.66.0.1/16"],
+        "private_key": wg_server_private,
+        "mtu": if mtu > 0 { mtu } else { 1280 },
+        "peers": peers.iter().map(|(_, pubkey, addr)| json!({
+            "public_key": pubkey, "allowed_ips": [addr],
+        })).collect::<Vec<_>>() }))
+}
+
+/// amneziawg-go server .conf: same server keypair and peer list as
+/// plain WireGuard (10.66.0.1/16), obfuscation params matching the
+/// client links. Served only on the admin-only server-config API
+/// (it carries the server private key, like mtg's toml secret).
+pub fn amneziawg_server_config(port: i64, wg_port: i64, users: &[ServerUser],
+    wg_server_private: &str, wg_server_public: &str, mtu: i64)
+    -> Result<String, String>
+{
+    if !(1..=65535).contains(&port) || !(1..=65535).contains(&wg_port) {
+        return Err("invalid port".into());
+    }
+    if port == wg_port {
+        return Err(format!(
+            "amneziawg port {port} collides with plain wireguard port; \
+             set a distinct awg_port"));
+    }
+    if !valid_wg_key(wg_server_private) || !valid_wg_key(wg_server_public) {
+        return Err("wireguard server keypair missing/invalid".into());
+    }
+    let peers = wg_peers(users)?;
+    let awg = awg_params(wg_server_public);
+    // The upstream-port comment lets the userspace AWG proxy
+    // (scripts/awg_proxy.py, for hosts without /dev/net/tun) relay
+    // de-obfuscated packets to the plain sing-box WG endpoint.
+    // awg setconf ignores comments, so the TUN route is unaffected.
+    let mut out = format!("[Interface]\nPrivateKey = {wg_server_private}\nAddress = 10.66.0.1/16\nListenPort = {port}\n# VireonWGUpstreamPort = {wg_port}\nMTU = {}\n{}",
+        if mtu > 0 { mtu } else { 1280 }, awg.conf_lines());
+    for (username, pubkey, addr) in &peers {
+        out.push_str(&format!("\n[Peer]\n# {username}\nPublicKey = {pubkey}\nAllowedIPs = {addr}\n"));
+    }
+    Ok(out)
 }
 
 /// Full MTProto secret for links/mtg: FakeTLS `ee<32hex><hex(sni)>`
@@ -260,6 +492,235 @@ pub fn mtg_config_toml(port: i64, full_secret: &str, adtag: &str) -> String {
         out.push_str(&format!("adtag = \"{}\"\n", adtag.to_ascii_lowercase()));
     }
     out
+}
+
+
+// ---------- Sudoku (independent SUDOKU-ASCII/sudoku sidecar) ----------
+// NOT sing-box and NOT Xray's incompatible "sudoku" finalmask: the
+// official GPL-3.0 sudoku binary runs as a separate sidecar
+// (scripts/install_sudoku.sh + scripts/sync_sudoku.py). Key model
+// (official -keygen): a master scalar x (edwards25519), master public
+// key x*B in the server config, and per-user "split" private keys
+// (r, k) with r + k = x (mod L) in client configs. Honest caveat: a
+// split-key holder can recompute x = r + k, so per-user revocation
+// relies on the server `users` whitelist (user hash
+// sha256(private_key_bytes)[:8]) that the generated server config
+// always carries — never emit a config without it. The master
+// private/public keys themselves are never put in a subscription.
+
+pub const SUDOKU_HTTPMASK_MODES: [&str; 6] =
+    ["legacy", "stream", "poll", "ws", "auto", "off"];
+pub fn valid_sudoku_httpmask_mode(v: &str) -> bool {
+    SUDOKU_HTTPMASK_MODES.contains(&v)
+}
+pub fn valid_sudoku_split_key(v: &str) -> bool {
+    v.len() == 128 && v.chars().all(|c| c.is_ascii_hexdigit())
+}
+pub fn valid_sudoku_public_key(v: &str) -> bool {
+    v.len() == 64 && v.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn sudoku_scalar_from_wide(bytes: &[u8]) -> curve25519_dalek::scalar::Scalar {
+    let mut wide = [0u8; 64];
+    wide[..bytes.len().min(64)].copy_from_slice(&bytes[..bytes.len().min(64)]);
+    curve25519_dalek::scalar::Scalar::from_bytes_mod_order_wide(&wide)
+}
+fn sudoku_master_scalar(master_private_hex: &str)
+    -> Result<curve25519_dalek::scalar::Scalar, String>
+{
+    let bytes = hex::decode(master_private_hex.trim())
+        .map_err(|_| "sudoku master private key is not hex".to_string())?;
+    if bytes.len() != 32 {
+        return Err("sudoku master private key must be 32 bytes hex".into());
+    }
+    // Go filippo.io/edwards25519 Scalar.SetUniformBytes reduces mod L;
+    // from_bytes_mod_order does the same for a 32-byte input.
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&bytes);
+    Ok(curve25519_dalek::scalar::Scalar::from_bytes_mod_order(arr))
+}
+/// Master public key (compressed edwards25519 point, hex) for a
+/// master private scalar — matches official `-keygen` output.
+pub fn sudoku_master_public(master_private_hex: &str) -> Result<String, String> {
+    let x = sudoku_master_scalar(master_private_hex)?;
+    let point = curve25519_dalek::constants::ED25519_BASEPOINT_POINT * x;
+    Ok(hex::encode(point.compress().as_bytes()))
+}
+/// Generate a fresh master keypair: (private_hex, public_hex).
+pub fn sudoku_generate_master() -> (String, String) {
+    let x = sudoku_scalar_from_wide(&crate::random_bytes(64));
+    let private = hex::encode(x.as_bytes());
+    let public = sudoku_master_public(&private).unwrap_or_default();
+    (private, public)
+}
+/// Derive a fresh per-user split private key (128 hex) from the
+/// master private key: r random, k = x - r (mod L).
+pub fn sudoku_derive_split_key(master_private_hex: &str) -> Result<String, String> {
+    let x = sudoku_master_scalar(master_private_hex)?;
+    let r = sudoku_scalar_from_wide(&crate::random_bytes(64));
+    let k = x - r;
+    Ok(format!("{}{}", hex::encode(r.as_bytes()), hex::encode(k.as_bytes())))
+}
+/// Whitelist identity the client sends in the handshake:
+/// hex(sha256(split_key_bytes)[:8]) — 16 hex chars.
+pub fn sudoku_user_hash(split_key_hex: &str) -> Result<String, String> {
+    if !valid_sudoku_split_key(split_key_hex) {
+        return Err("sudoku split key must be 128 hex chars".into());
+    }
+    let bytes = hex::decode(split_key_hex).map_err(|e| e.to_string())?;
+    Ok(crate::sha256_hex(&bytes)[..16].to_string())
+}
+
+/// Official sudoku:// short link: base64url(no pad) of the JSON
+/// payload {n,h,p,k,a,e,m,hm?,hd?} (internal/config/shortlink.go in
+/// SUDOKU-ASCII/sudoku). Padding is fixed 5/15 by the link parser,
+/// so the server config uses exactly that. `hm` is omitted for the
+/// legacy default, `hd` set when the mask is off.
+pub fn sudoku_link(split_key: &str, host: &str, port: i64, name: &str,
+                   httpmask_mode: &str) -> Result<String, String> {
+    if !valid_sudoku_split_key(split_key) {
+        return Err("sudoku credential missing/not derived yet".into());
+    }
+    if !valid_sudoku_httpmask_mode(httpmask_mode) {
+        return Err(format!("invalid sudoku httpmask mode {httpmask_mode}"));
+    }
+    if host.is_empty() || !(1..=65535).contains(&port) {
+        return Err("sudoku host/port invalid".into());
+    }
+    let mut payload = serde_json::Map::new();
+    if !name.trim().is_empty() {
+        payload.insert("n".into(), json!(name));
+    }
+    payload.insert("h".into(), json!(host));
+    payload.insert("p".into(), json!(port));
+    payload.insert("k".into(), json!(split_key.to_ascii_lowercase()));
+    payload.insert("a".into(), json!("entropy"));
+    payload.insert("e".into(), json!("chacha20-poly1305"));
+    payload.insert("m".into(), json!(1080));
+    if httpmask_mode == "off" {
+        payload.insert("hd".into(), json!(true));
+    } else if httpmask_mode != "legacy" {
+        payload.insert("hm".into(), json!(httpmask_mode));
+    }
+    Ok(format!("sudoku://{}",
+        URL_SAFE_NO_PAD.encode(Value::Object(payload).to_string())))
+}
+
+/// Official server config JSON for the sudoku sidecar. `users` is
+/// the whitelist (alias + user hash, never a private key); an empty
+/// list is emitted as-is and sync_sudoku.py treats it as "stop the
+/// sidecar" rather than risking an open server. The external
+/// controller (loopback only) feeds agent stats polling (/users).
+pub fn sudoku_server_config(port: i64, master_public: &str,
+                            httpmask_mode: &str, users: &[ServerUser],
+                            controller_secret: &str)
+    -> Result<Value, String>
+{
+    if !(1..=65535).contains(&port) { return Err("invalid port".into()); }
+    if !valid_sudoku_public_key(master_public) {
+        return Err("sudoku master public key missing/invalid".into());
+    }
+    if !valid_sudoku_httpmask_mode(httpmask_mode) {
+        return Err(format!("invalid sudoku httpmask mode {httpmask_mode}"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut whitelist = Vec::new();
+    for u in users {
+        let hash = sudoku_user_hash(&u.credential).map_err(|e| format!(
+            "sudoku user {}: {e}", u.username))?;
+        if !seen.insert(hash.clone()) {
+            return Err(format!("sudoku duplicate user hash for {}", u.username));
+        }
+        whitelist.push(json!({"alias": u.username, "key": hash}));
+    }
+    Ok(json!({
+        "mode": "server",
+        "transport": "tcp",
+        "local_port": port,
+        "fallback_address": "127.0.0.1:80",
+        "key": master_public.to_ascii_lowercase(),
+        "aead": "chacha20-poly1305",
+        "suspicious_action": "fallback",
+        "padding_min": 5,
+        "padding_max": 15,
+        "ascii": "prefer_entropy",
+        "enable_pure_downlink": true,
+        "multiplex": "off",
+        "httpmask": {
+            "disable": httpmask_mode == "off",
+            "mode": if httpmask_mode == "off" { "legacy" } else { httpmask_mode },
+            "tls": false, "host": "", "path_root": "",
+        },
+        "users": whitelist,
+        "external_controller": "127.0.0.1:19090",
+        "secret": controller_secret,
+    }))
+}
+
+/// Ensure the panel Sudoku master keypair + controller secret exist
+/// (generated once, private parts encrypted at rest). Returns
+/// (master_private, master_public, controller_secret). Admin-only
+/// callers only: the private key must never reach a subscription.
+pub async fn ensure_sudoku_master(pool: &sqlx::SqlitePool)
+    -> Result<(String, String, String), String>
+{
+    let stored = settings::get(pool, "proto_sudoku_master_private").await;
+    let (private, public) = if stored.is_empty() {
+        let (private, public) = sudoku_generate_master();
+        let enc = secrets::encrypt_secret(&private)?;
+        settings::set(pool, "proto_sudoku_master_private", &enc).await
+            .map_err(|e| e.to_string())?;
+        settings::set(pool, "proto_sudoku_master_public", &public).await
+            .map_err(|e| e.to_string())?;
+        (private, public)
+    } else {
+        let private = secrets::decrypt_secret(&stored)
+            .map_err(|e| format!("sudoku master private key: {e}"))?;
+        let public = sudoku_master_public(&private)?;
+        // Keep the public copy in step (also repairs a lost row).
+        if settings::get(pool, "proto_sudoku_master_public").await != public {
+            settings::set(pool, "proto_sudoku_master_public", &public).await
+                .map_err(|e| e.to_string())?;
+        }
+        (private, public)
+    };
+    let stored_secret = settings::get(pool, "proto_sudoku_controller_secret").await;
+    let controller_secret = if stored_secret.is_empty() {
+        let secret = crate::random_hex(24);
+        let enc = secrets::encrypt_secret(&secret)?;
+        settings::set(pool, "proto_sudoku_controller_secret", &enc).await
+            .map_err(|e| e.to_string())?;
+        secret
+    } else {
+        secrets::decrypt_secret(&stored_secret)
+            .map_err(|e| format!("sudoku controller secret: {e}"))?
+    };
+    Ok((private, public, controller_secret))
+}
+
+/// Derive + store a user's Sudoku split key when their sudoku row
+/// is enabled and has no valid key yet. Idempotent; existing valid
+/// keys are kept (rotating would break imported configs).
+pub async fn ensure_sudoku_user_credential(pool: &sqlx::SqlitePool, user_id: i64)
+    -> Result<bool, String>
+{
+    let row: Option<(String, i64)> = sqlx::query_as(
+        "SELECT credential,enabled FROM user_protocols \
+         WHERE user_id=? AND protocol='sudoku'")
+        .bind(user_id).fetch_optional(pool).await
+        .map_err(|e| e.to_string())?;
+    let Some((stored, enabled)) = row else { return Ok(false) };
+    if enabled == 0 { return Ok(false); }
+    let current = secrets::decrypt_secret(&stored).unwrap_or_default();
+    if valid_sudoku_split_key(&current) { return Ok(false); }
+    let (master_private, _, _) = ensure_sudoku_master(pool).await?;
+    let split = sudoku_derive_split_key(&master_private)?;
+    let enc = secrets::encrypt_secret(&split)?;
+    sqlx::query("UPDATE user_protocols SET credential=? \
+                 WHERE user_id=? AND protocol='sudoku'")
+        .bind(enc).bind(user_id).execute(pool).await
+        .map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 pub struct ServerUser {
@@ -308,12 +769,8 @@ pub fn server_config_with_settings(protocol: &str, port: i64, users: &[ServerUse
             c["users"] = json!(users.iter().map(|u| json!({"name": u.username, "password": u.credential})).collect::<Vec<_>>());
             c["tls"] = json!({"enabled": true, "alpn": ["h3"], "certificate_path": "/etc/vireon/cert.pem", "key_path": "/etc/vireon/key.pem"});
             c }
-        "wireguard" => json!({"type": "wireguard", "tag": "wireguard-in", "listen_port": port,
-            "address": ["10.66.0.1/16"], "private_key": wg_server_private, "mtu": 1280,
-            "peers": users.iter().map(|u| json!({
-                "public_key": u.extra.get("public_key").and_then(|v| v.as_str()).unwrap_or(""),
-                "allowed_ips": [u.extra.get("address").and_then(|v| v.as_str()).unwrap_or("10.66.0.2/32")],
-            })).collect::<Vec<_>>() }),
+        "wireguard" => wireguard_endpoint(port, users, wg_server_private,
+            ps.map(|p| p.mtu).unwrap_or(1280))?,
         "mtproto" => {
             // mtg serves ONE shared secret (+ optional sponsor adtag);
             // a per-user users[] list is a shape no MTProto core reads.
@@ -328,6 +785,17 @@ pub fn server_config_with_settings(protocol: &str, port: i64, users: &[ServerUse
                 "adtag": adtag, "sponsor_channel": sponsor,
                 "sponsor_active": settings::valid_adtag(&adtag),
                 "mtg_config_toml": mtg_config_toml(port, &full, &adtag) })
+        }
+        "sudoku" => {
+            // Official sidecar config; master public + httpmask mode
+            // come from protocol settings, controller secret is
+            // injected by get_server_config (admin-only) afterwards.
+            let (public, mode) = match ps {
+                Some(ps) => (ps.sudoku_master_public.clone(),
+                             ps.sudoku_httpmask_mode.clone()),
+                None => (String::new(), "legacy".to_string()),
+            };
+            sudoku_server_config(port, &public, &mode, users, "")?
         }
         _ => return Err(format!("unknown protocol {protocol}")),
     };
@@ -372,6 +840,7 @@ pub fn validate_link(protocol: &str, link: &str) -> Result<(), String> {
         "vless" => "vless://", "vmess" => "vmess://", "trojan" => "trojan://",
         "shadowsocks" => "ss://", "hysteria2" => "hysteria2://",
         "wireguard" => "wireguard://", "mtproto" => "tg://proxy?",
+        "sudoku" => "sudoku://",
         _ => return Err(format!("unknown protocol {protocol}")),
     };
     let rest = link.strip_prefix(prefix).ok_or("wrong scheme")?;
@@ -384,14 +853,39 @@ pub fn validate_link(protocol: &str, link: &str) -> Result<(), String> {
             }
             uuid::Uuid::parse_str(v["id"].as_str().unwrap_or("")).map_err(|_| "vmess id not uuid")?;
         }
+        "sudoku" => {
+            let raw = URL_SAFE_NO_PAD.decode(rest.trim())
+                .map_err(|_| "sudoku payload not base64url")?;
+            let v: Value = serde_json::from_slice(&raw)
+                .map_err(|_| "sudoku payload not json")?;
+            if v.get("h").and_then(|x| x.as_str()).unwrap_or("").is_empty() {
+                return Err("sudoku link missing host".into());
+            }
+            let port = v.get("p").and_then(|x| x.as_i64()).unwrap_or(0);
+            if !(1..=65535).contains(&port) {
+                return Err("sudoku link port out of range".into());
+            }
+            if !valid_sudoku_split_key(v.get("k").and_then(|x| x.as_str()).unwrap_or("")) {
+                return Err("sudoku link key must be a 128-hex split key".into());
+            }
+            if let Some(hm) = v.get("hm").and_then(|x| x.as_str()) {
+                if !valid_sudoku_httpmask_mode(hm) || hm == "off" {
+                    return Err("sudoku link httpmask mode invalid".into());
+                }
+            }
+        }
         "mtproto" => {
             if !rest.contains("server=") || !rest.contains("port=") || !rest.contains("secret=") {
                 return Err("mtproto link missing params".into());
             }
         }
         "wireguard" => {
-            for k in ["publickey=", "address=", "allowedips="] {
+            for k in ["publickey=", "address=", "allowedips=", "dns="] {
                 if !rest.contains(k) { return Err(format!("wireguard link missing {k}")); }
+            }
+            // No IPv6 on the WG subnet: ::/0 black-holes client IPv6.
+            if rest.contains("%3A%3A%2F0") || rest.contains("::/0") {
+                return Err("wireguard allowedips must not contain ::/0 (no IPv6)".into());
             }
             if !rest.contains('@') { return Err("missing host".into()); }
         }
@@ -434,6 +928,42 @@ pub fn validate_link(protocol: &str, link: &str) -> Result<(), String> {
 /// Structural validation of a generated server config.
 pub fn validate_server_config(protocol: &str, cfg: &Value) -> Result<(), String> {
     if !is_protocol(protocol) { return Err("unknown protocol".into()); }
+    if protocol == "sudoku" {
+        // Official sidecar shape (no sing-box type/listen_port).
+        if cfg.get("mode").and_then(|v| v.as_str()) != Some("server") {
+            return Err("sudoku mode must be server".into());
+        }
+        let port = cfg.get("local_port").and_then(|v| v.as_i64())
+            .ok_or("sudoku missing local_port")?;
+        if !(1..=65535).contains(&port) { return Err("port out of range".into()); }
+        if !valid_sudoku_public_key(cfg.get("key").and_then(|v| v.as_str()).unwrap_or("")) {
+            return Err("sudoku key must be the 64-hex master public key".into());
+        }
+        let users = cfg.get("users").and_then(|v| v.as_array())
+            .ok_or("sudoku users whitelist missing (open server refused)")?;
+        let mut seen = std::collections::HashSet::new();
+        for u in users {
+            let key = u.get("key").and_then(|v| v.as_str()).unwrap_or("");
+            // Whitelist entries carry the 16-hex user hash only; a
+            // 128-hex private key here would leak client credentials
+            // into the server config file.
+            if key.len() != 16 || !key.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err("sudoku whitelist key must be a 16-hex user hash".into());
+            }
+            if !seen.insert(key.to_string()) {
+                return Err("sudoku duplicate whitelist hash".into());
+            }
+        }
+        let mode = cfg.pointer("/httpmask/mode").and_then(|v| v.as_str()).unwrap_or("");
+        if !valid_sudoku_httpmask_mode(mode) || mode == "off" {
+            return Err("sudoku httpmask.mode invalid".into());
+        }
+        if cfg.get("padding_min").and_then(|v| v.as_i64()) != Some(5)
+            || cfg.get("padding_max").and_then(|v| v.as_i64()) != Some(15) {
+            return Err("sudoku padding must be 5/15 (short-link parser fixes it)".into());
+        }
+        return Ok(());
+    }
     let ty = cfg.get("type").and_then(|v| v.as_str()).ok_or("missing type")?;
     let expected = if protocol == "shadowsocks" { "shadowsocks" } else { protocol };
     if ty != expected { return Err(format!("type mismatch: {ty} != {expected}")); }
@@ -452,10 +982,23 @@ pub fn validate_server_config(protocol: &str, cfg: &Value) -> Result<(), String>
             return Err("mtproto config must not carry per-user entries".into());
         }
     } else if protocol == "wireguard" {
-        if cfg.get("private_key").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
-            return Err("missing private_key".into());
+        let privkey = cfg.get("private_key").and_then(|v| v.as_str()).unwrap_or("");
+        if !valid_wg_key(privkey) {
+            return Err("missing/invalid private_key".into());
         }
-        if !cfg.get("peers").map(|v| v.is_array()).unwrap_or(false) { return Err("missing peers".into()); }
+        let peers = cfg.get("peers").and_then(|v| v.as_array())
+            .ok_or("missing peers")?;
+        // Re-run the peer validation on the emitted shape: empty or
+        // duplicate public keys / peer IPs must never reach a core.
+        let users: Vec<ServerUser> = peers.iter().enumerate().map(|(i, peer)| {
+            let addr = peer.get("allowed_ips").and_then(|v| v.as_array())
+                .and_then(|a| a.first()).and_then(|v| v.as_str()).unwrap_or("");
+            ServerUser { username: format!("peer{i}"), credential: String::new(),
+                extra: json!({"public_key": peer.get("public_key")
+                    .and_then(|v| v.as_str()).unwrap_or(""),
+                    "address": addr}) }
+        }).collect();
+        wg_peers(&users)?;
     } else if !cfg.get("users").map(|v| v.is_array()).unwrap_or(false) {
         return Err("missing users array".into());
     }
@@ -463,8 +1006,9 @@ pub fn validate_server_config(protocol: &str, cfg: &Value) -> Result<(), String>
 }
 
 // ---------- safe command layer: fixed argv from an allowlist, never shell ----------
-pub const SERVICE_ALLOWLIST: [&str; 4] = [
+pub const SERVICE_ALLOWLIST: [&str; 5] = [
     "vireon-singbox", "vireon-hysteria2", "vireon-wireguard", "vireon-mtproto",
+    "vireon-sudoku",
 ];
 pub fn service_for(protocol: &str) -> Option<&'static str> {
     match protocol {
@@ -472,6 +1016,7 @@ pub fn service_for(protocol: &str) -> Option<&'static str> {
         "hysteria2" => Some("vireon-hysteria2"),
         "wireguard" => Some("vireon-wireguard"),
         "mtproto" => Some("vireon-mtproto"),
+        "sudoku" => Some("vireon-sudoku"),
         _ => None,
     }
 }
@@ -531,10 +1076,16 @@ pub struct ProtocolSettingsBody {
     #[serde(alias = "obfs-password")]
     pub obfs_password: Option<String>,
     pub wg_ws: Option<bool>,
+    pub awg_enabled: Option<bool>,
+    pub awg_port: Option<i64>,
     /// MTProto sponsor adtag (@MTProxybot); "" clears.
     pub adtag: Option<String>,
     /// MTProto sponsor channel display name/@username; "" clears.
     pub sponsor_channel: Option<String>,
+    /// Sudoku httpmask mode: legacy|stream|poll|ws|auto|off.
+    pub httpmask_mode: Option<String>,
+    /// Sudoku verified gate (admin sets after a real phone test).
+    pub sudoku_verified: Option<bool>,
     /// MTProto shared secret rotation (32 hex); omit = keep.
     pub mtproto_secret: Option<String>,
 }
@@ -574,12 +1125,31 @@ pub async fn update_protocol(
     let down_mbps = nested.down_mbps.or(body.flat.down_mbps);
     let obfs_password = pick(nested.obfs_password, body.flat.obfs_password);
     let wg_ws = nested.wg_ws.or(body.flat.wg_ws);
+    let awg_enabled = nested.awg_enabled.or(body.flat.awg_enabled);
+    let awg_port = nested.awg_port.or(body.flat.awg_port);
     let adtag = pick(nested.adtag, body.flat.adtag);
     let sponsor_channel = pick(nested.sponsor_channel, body.flat.sponsor_channel);
+    let httpmask_mode = pick(nested.httpmask_mode, body.flat.httpmask_mode);
+    let sudoku_verified = nested.sudoku_verified.or(body.flat.sudoku_verified);
     let mtproto_secret = pick(nested.mtproto_secret, body.flat.mtproto_secret);
 
     let sync = (enabled, port, transport.clone(), security.clone(), path.clone(), host.clone(), sni.clone());
     let pool = state.pool().await;
+    // AWG/WG port collision: both are UDP listeners for the same
+    // keypair; equal ports mean one silently never binds (or the AWG
+    // proxy relays to itself). Validate the effective values before
+    // persisting anything.
+    if protocol == "wireguard" {
+        let cur = settings::protocol_settings(&settings::get_all(&pool).await, "wireguard");
+        let eff_awg = awg_enabled.unwrap_or(cur.awg_enabled);
+        let eff_wg_port = port.unwrap_or(cur.port);
+        let eff_awg_port = awg_port.unwrap_or(cur.awg_port);
+        if eff_awg && eff_awg_port == eff_wg_port {
+            return Err(ApiError::bad(format!(
+                "awg_port {eff_awg_port} collides with wireguard port; \
+                 set a distinct awg_port")));
+        }
+    }
     if let Some(en) = enabled {
         settings::set(&pool, &format!("proto_{protocol}_enabled"), if en { "1" } else { "0" }).await?;
     }
@@ -674,6 +1244,14 @@ pub async fn update_protocol(
         settings::set(&pool, &format!("proto_{protocol}_wg_ws"),
             if v { "1" } else { "0" }).await?;
     }
+    if let Some(v) = awg_enabled {
+        settings::set(&pool, &format!("proto_{protocol}_awg"),
+            if v { "1" } else { "0" }).await?;
+    }
+    if let Some(v) = awg_port {
+        if !(1..=65535).contains(&v) { return Err(ApiError::bad("awg_port out of range")); }
+        settings::set(&pool, &format!("proto_{protocol}_awg_port"), &v.to_string()).await?;
+    }
     if let Some(v) = adtag {
         let v = v.trim();
         if !v.is_empty() && !settings::valid_adtag(v) {
@@ -707,48 +1285,148 @@ pub async fn update_protocol(
             .bind(path).bind(host).bind(sni).bind(crate::now()).bind(&protocol)
             .execute(&pool).await;
     }
+    if protocol == "sudoku" {
+        if let Some(v) = httpmask_mode {
+            let v = v.trim().to_ascii_lowercase();
+            if !valid_sudoku_httpmask_mode(&v) {
+                return Err(ApiError::bad(format!(
+                    "httpmask_mode must be one of {}", SUDOKU_HTTPMASK_MODES.join("/"))));
+            }
+            settings::set(&pool, "proto_sudoku_httpmask_mode", &v).await?;
+        }
+        if let Some(v) = sudoku_verified {
+            settings::set(&pool, "proto_sudoku_verified",
+                if v { "1" } else { "0" }).await?;
+        }
+        // Enabling Sudoku creates the master keypair once and derives
+        // split keys for users who already have Sudoku enabled, plus
+        // a disabled row for everyone else (checkbox starts off).
+        let now_enabled = settings::protocol_settings(
+            &settings::get_all(&pool).await, "sudoku").enabled;
+        if now_enabled {
+            ensure_sudoku_master(&pool).await.map_err(ApiError::internal)?;
+            let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM users")
+                .fetch_all(&pool).await.unwrap_or_default();
+            for uid in ids {
+                let _ = sqlx::query(
+                    "INSERT OR IGNORE INTO user_protocols                     (user_id,protocol,credential,extra_json,enabled)                      VALUES(?,'sudoku','','{}',0)")
+                    .bind(uid).execute(&pool).await;
+                ensure_sudoku_user_credential(&pool, uid).await
+                    .map_err(ApiError::internal)?;
+            }
+        }
+    }
     audit::log(&pool, Some(ctx.admin_id), "protocol.update", &protocol, "").await;
     let map = settings::get_all(&pool).await;
     Ok(Json(settings::protocol_json(&map, &protocol)))
 }
 
-pub async fn get_server_config(
-    State(state): State<crate::AppState>, Path(protocol): Path<String>,
-) -> ApiResult<Json<Value>> {
-    if !is_protocol(&protocol) { return Err(ApiError::not_found("unknown protocol")); }
-    let pool = state.pool().await;
-    let map = settings::get_all(&pool).await;
-    let port = map.get(&format!("port_{protocol}")).and_then(|s| s.parse().ok())
-        .unwrap_or(settings::default_port(&protocol));
+/// Truly-active users for a protocol core config: protocol enabled
+/// for the user AND user enabled, already started, not expired and
+/// with volume left (mirrors users::user_status_at == "active").
+/// Anything less must not reach a core: an expired/not-started peer
+/// left in the WireGuard endpoint keeps connecting until maintenance
+/// happens to disable the account. `inbound_id` applies the per-user
+/// inbound selection (no rows = all inbounds) for core_config.
+/// Corrupt extra_json is a hard error, never an empty peer.
+pub async fn active_server_users(pool: &sqlx::SqlitePool, protocol: &str,
+    inbound_id: Option<i64>) -> ApiResult<Vec<ServerUser>>
+{
+    use sqlx::Row;
+    let at = crate::now();
     let rows = sqlx::query(
         "SELECT u.username AS username, up.credential AS credential, up.extra_json AS extra_json \
          FROM user_protocols up JOIN users u ON u.id=up.user_id \
-         WHERE up.protocol=? AND up.enabled=1 AND u.enabled=1 ORDER BY u.id")
-        .bind(&protocol).fetch_all(&pool).await?;
-    use sqlx::Row;
-    // Decrypt only for core config generation; failure is a clear
-    // error, never ciphertext/empty credentials in the config.
-    let mut users: Vec<ServerUser> = Vec::new();
+         WHERE up.protocol=? AND up.enabled=1 AND u.enabled=1 \
+           AND (u.start_at IS NULL OR u.start_at<=?) \
+           AND (u.expires_at IS NULL OR u.expires_at=0 OR u.expires_at>?) \
+           AND (u.volume_limit_bytes=0 \
+                OR u.upload_bytes+u.download_bytes<u.volume_limit_bytes) \
+           AND (? IS NULL \
+                OR NOT EXISTS (SELECT 1 FROM user_inbounds ui WHERE ui.user_id=u.id) \
+                OR EXISTS (SELECT 1 FROM user_inbounds ui \
+                           WHERE ui.user_id=u.id AND ui.inbound_id=?)) \
+         ORDER BY u.id")
+        .bind(protocol).bind(at).bind(at).bind(inbound_id).bind(inbound_id)
+        .fetch_all(pool).await?;
+    let mut users = Vec::new();
     for r in &rows {
+        let username: String = r.get("username");
+        // Decrypt only for core config generation; failure is a clear
+        // error, never ciphertext/empty credentials in the config.
         let credential = secrets::decrypt_secret(&r.get::<String, _>("credential"))
-            .map_err(|e| ApiError::internal(format!("credential for {protocol}: {e}")))?;
-        users.push(ServerUser {
-            username: r.get("username"), credential,
-            extra: serde_json::from_str(&r.get::<String, _>("extra_json")).unwrap_or(json!({})),
-        });
+            .map_err(|e| ApiError::internal(
+                format!("credential for {protocol} user {username}: {e}")))?;
+        let extra: Value = serde_json::from_str(&r.get::<String, _>("extra_json"))
+            .map_err(|e| ApiError::internal(format!(
+                "corrupt extra_json for {protocol} user {username}: {e}")))?;
+        users.push(ServerUser { username, credential, extra });
     }
+    Ok(users)
+}
+
+/// GET /api/protocols/{protocol}/server-config — the REAL core config
+/// (WG server private key, mtg secret, user credentials), so it is
+/// owner/admin only. A redacted config here was useless to the sync
+/// scripts and only invited hand-copying stale host configs.
+pub async fn get_server_config(
+    State(state): State<crate::AppState>, Extension(ctx): Extension<AdminCtx>,
+    Path(protocol): Path<String>,
+) -> ApiResult<Json<Value>> {
+    if !ctx.is_full() {
+        return Err(ApiError::forbidden(
+            "server-config is owner/admin only (contains core secrets)"));
+    }
+    if !is_protocol(&protocol) { return Err(ApiError::not_found("unknown protocol")); }
+    let pool = state.pool().await;
+    if protocol == "sudoku" {
+        // Master keypair is created on first use (admin-only here);
+        // active users get their split key derived if missing.
+        ensure_sudoku_master(&pool).await.map_err(ApiError::internal)?;
+        let ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT user_id FROM user_protocols              WHERE protocol='sudoku' AND enabled=1")
+            .fetch_all(&pool).await.unwrap_or_default();
+        for uid in ids {
+            ensure_sudoku_user_credential(&pool, uid).await
+                .map_err(ApiError::internal)?;
+        }
+    }
+    let map = settings::get_all(&pool).await;
+    let ps = settings::protocol_settings(&map, &protocol);
+    let port = ps.port;
+    let users = active_server_users(&pool, &protocol, None).await?;
     let wg_priv = if protocol == "wireguard" {
         settings::wg_server_private(&pool).await.map_err(ApiError::internal)?
     } else { String::new() };
-    let ps = settings::protocol_settings(&map, &protocol);
-    let cfg = server_config_with_settings(&protocol, port, &users, &wg_priv, Some(&ps)).map_err(ApiError::bad)?;
+    let mut cfg = server_config_with_settings(&protocol, port, &users, &wg_priv, Some(&ps)).map_err(ApiError::bad)?;
+    if protocol == "sudoku" {
+        // Controller secret only in this admin-only response (the
+        // sync script writes it into the sidecar config, mode 600).
+        let (_, _, controller_secret) = ensure_sudoku_master(&pool).await
+            .map_err(ApiError::internal)?;
+        cfg["secret"] = json!(controller_secret);
+    }
     validate_server_config(&protocol, &cfg).map_err(ApiError::internal)?;
-    // Never hand the WG server private key back over the API.
-    let mut public = cfg.clone();
-    if protocol == "wireguard" { public["private_key"] = json!("***"); }
-    let mut body = json!({"protocol": protocol, "config": public});
+    let mut body = json!({"protocol": protocol, "config": cfg});
+    if protocol == "sudoku" {
+        body["sudoku_enabled"] = json!(ps.enabled);
+        body["sudoku_verified"] = json!(ps.sudoku_verified);
+        body["sudoku_config_json"] = json!(serde_json::to_string_pretty(&cfg)
+            .unwrap_or_default());
+    }
     if protocol == "mtproto" {
         body["mtg_config_toml"] = body["config"]["mtg_config_toml"].clone();
+    }
+    if protocol == "wireguard" && ps.enabled && ps.awg_enabled {
+        // amneziawg-go server conf for scripts/sync_awg.py. Carries the
+        // server private key: owner/admin only, like the config above.
+        // Absent when WG or AWG is disabled, which sync_awg treats as
+        // "remove the conf and stop the sidecar".
+        let wg_pub = settings::wg_server_public(&pool).await.map_err(ApiError::internal)?;
+        body["awg_config"] = json!(amneziawg_server_config(
+            ps.awg_port, port, &users, &wg_priv, &wg_pub, ps.mtu)
+            .map_err(ApiError::bad)?);
+        body["awg_port"] = json!(ps.awg_port);
     }
     Ok(Json(body))
 }
@@ -780,6 +1458,9 @@ pub async fn diagnostics(State(state): State<crate::AppState>) -> ApiResult<Json
         if *p == "hysteria2" && ps.obfs_password.is_empty() {
             warnings.push("hysteria2 obfs off: QUIC fingerprint visible to DPI; set obfs_password (salamander) on DPI-heavy networks (Iran) and the same password on the core inbound".into());
         }
+        if *p == "wireguard" && ps.awg_enabled {
+            warnings.push("amneziawg on: requires scripts/awg_server.sh listening on the AWG UDP port (amneziawg-go TUN where available, userspace AWG proxy to plain WireGuard where /dev/net/tun is missing); without it the AmneziaWG config will not connect".into());
+        }
         if *p == "wireguard" && ps.wg_ws {
             warnings.push("wireguard wg_ws on: requires server-side WebSocket tunnel endpoint (wstunnel) forwarding to the WG UDP port; plain UDP endpoint alone will not connect".into());
         }
@@ -792,6 +1473,13 @@ pub async fn diagnostics(State(state): State<crate::AppState>) -> ApiResult<Json
         if *p == "mtproto" && ps.sni.is_empty() {
             warnings.push("mtproto has no SNI: plain secret form; set sni for mtg FakeTLS cores".into());
         }
+        if *p == "sudoku" && ps.enabled && !ps.sudoku_verified {
+            warnings.push("sudoku experimental: enabled but not verified; subscription links are withheld until an admin confirms a real phone test (sudoku_verified)".into());
+        }
+        if *p == "sudoku" && ps.enabled {
+            warnings.push("sudoku traffic is counted only when the agent polls the sidecar controller (VIREON_SUDOKU_URL/VIREON_SUDOKU_SECRET); without it Sudoku usage is NOT counted toward volume".into());
+            warnings.push("sudoku overhead is ~4x on the wire (pure downlink) plus padding; UDP rides UDP-over-TCP; client/server clocks must be within ~60s".into());
+        }
         if matches!(*p, "vless" | "vmess" | "trojan" | "shadowsocks") && ps.transport == "ws" && ps.path.is_empty() {
             warnings.push("ws transport with empty path: reverse proxies usually need a path".into());
         }
@@ -803,6 +1491,11 @@ pub async fn diagnostics(State(state): State<crate::AppState>) -> ApiResult<Json
             "mtu": ps.mtu, "keepalive": ps.keepalive, "dns": ps.dns,
             "up_mbps": ps.up_mbps, "down_mbps": ps.down_mbps,
             "obfs_enabled": !ps.obfs_password.is_empty(), "wg_ws": ps.wg_ws,
+            "awg_enabled": ps.awg_enabled, "awg_port": ps.awg_port,
+            "httpmask_mode": ps.sudoku_httpmask_mode,
+            "sudoku_verified": ps.sudoku_verified,
+            "sudoku_configured": ps.sudoku_configured,
+            "experimental": *p == "sudoku",
             "service": service_for(p),
             "core_status": if get("status").is_empty() { "unknown".to_string() } else { get("status") },
             "last_checked": get("last_checked").parse::<i64>().unwrap_or(0),
@@ -862,8 +1555,10 @@ mod tests {
     #[test]
     fn all_six_protocols_generate_and_validate() {
         let creds = generate_credentials(7);
-        assert_eq!(creds.len(), 6);
-        for (proto, cred, extra) in &creds {
+        assert_eq!(creds.len(), 7);
+        // Sudoku credential is derived from the master key, not
+        // generated standalone; covered by sudoku_* tests below.
+        for (proto, cred, extra) in creds.iter().filter(|(p, _, _)| p != "sudoku") {
             let ctx = LinkCtx { host: "example.com", port: settings::default_port(proto),
                 name: "alice", wg_server_public: "c2VydmVycHVia2V5AAAAAAAAAAAAAAAAAAAAAAAAAAA=",
                 transport: "", security: "", path: "", sni: "", insecure: true, pinned_ca256: "", mtu: 1280, keepalive: 25, dns: "1.1.1.1", up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: false, reality_public_key: "", reality_short_id: "" };
@@ -871,19 +1566,76 @@ mod tests {
             validate_link(proto, &link).unwrap_or_else(|e| panic!("{proto} link invalid: {e} ({link})"));
             let cfg = server_config(proto, ctx.port,
                 &[ServerUser { username: "alice".into(), credential: cred.clone(), extra: extra.clone() }],
-                "c2VydmVycHJpdmF0ZQ==").unwrap();
+                "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=").unwrap();
             validate_server_config(proto, &cfg).unwrap();
         }
     }
     #[test]
     fn link_prefixes() {
-        let creds = generate_credentials(1);
+        let creds: Vec<_> = generate_credentials(1).into_iter()
+            .filter(|(p, _, _)| p != "sudoku").collect();
         let expect = ["vless://", "vmess://", "trojan://", "ss://", "wireguard://", "tg://proxy?"];
         for ((proto, cred, extra), pre) in creds.iter().zip(expect) {
             let ctx = LinkCtx { host: "h.example.com", port: 443, name: "bob", wg_server_public: "AAAA",
                 transport: "", security: "", path: "", sni: "", insecure: true, pinned_ca256: "", mtu: 1280, keepalive: 25, dns: "1.1.1.1", up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: false, reality_public_key: "", reality_short_id: "" };
             assert!(client_link(proto, cred, extra, &ctx).unwrap().starts_with(pre), "{proto}");
         }
+    }
+    #[test]
+    fn alpn_fp_per_transport_and_xhttp_front_mode() {
+        // Concealment defaults: fp=chrome, SNI/Host = front domain,
+        // alpn h2 for grpc/xhttp, http/1.1 for ws/httpupgrade.
+        for (transport, alpn) in [("ws", "alpn=http%2F1.1"),
+                                  ("httpupgrade", "alpn=http%2F1.1"),
+                                  ("grpc", "alpn=h2"),
+                                  ("xhttp", "alpn=h2")] {
+            let ctx = LinkCtx { host: "front.example.com", port: 25235,
+                name: "bob", wg_server_public: "", transport,
+                security: "tls", path: "/api/v1/abc123",
+                sni: "front.example.com", insecure: false,
+                pinned_ca256: "", mtu: 1280, keepalive: 25,
+                dns: "1.1.1.1", up_mbps: 0, down_mbps: 0,
+                obfs_password: "", wg_ws: false,
+                reality_public_key: "", reality_short_id: "" };
+            let link = client_link("vless",
+                "11111111-2222-3333-4444-555555555555", &json!({}), &ctx).unwrap();
+            for want in ["@front.example.com:25235?", "fp=chrome", alpn,
+                         "sni=front.example.com"] {
+                assert!(link.contains(want), "{transport} missing {want}: {link}");
+            }
+            assert!(!link.contains("vireon"), "{link}");
+            if transport != "grpc" {
+                assert!(link.contains("host=front.example.com"), "{link}");
+            }
+            if transport == "xhttp" {
+                // No CDN front env in tests: auto, never packet-up.
+                assert!(link.contains("mode=auto"), "{link}");
+            }
+        }
+        // VMess carries the same alpn split in its JSON payload.
+        for (transport, alpn) in [("ws", "http/1.1"), ("xhttp", "h2"),
+                                  ("grpc", "h2"), ("httpupgrade", "http/1.1")] {
+            let ctx = LinkCtx { host: "front.example.com", port: 25235,
+                name: "bob", wg_server_public: "", transport,
+                security: "tls", path: "/api/v1/abc123", sni: "",
+                insecure: false, pinned_ca256: "", mtu: 1280,
+                keepalive: 25, dns: "1.1.1.1", up_mbps: 0, down_mbps: 0,
+                obfs_password: "", wg_ws: false,
+                reality_public_key: "", reality_short_id: "" };
+            let link = client_link("vmess",
+                "11111111-2222-3333-4444-555555555555", &json!({}), &ctx).unwrap();
+            let cfg: Value = serde_json::from_slice(
+                &B64.decode(link.trim_start_matches("vmess://")).unwrap()).unwrap();
+            assert_eq!(cfg["alpn"], alpn, "{transport}");
+            assert_eq!(cfg["fp"], "chrome", "{transport}");
+            assert_eq!(cfg["sni"], "front.example.com", "{transport}");
+            assert_eq!(cfg["port"], "25235", "{transport}");
+        }
+        // packet-up only behind a CDN front on :443.
+        assert_eq!(xhttp_link_mode(true, 443), "packet-up");
+        assert_eq!(xhttp_link_mode(true, 25235), "auto");
+        assert_eq!(xhttp_link_mode(false, 443), "auto");
+        assert_eq!(xhttp_link_mode(false, 25235), "auto");
     }
     #[test]
     fn ws_tls_links_carry_chrome_fp_and_http11_alpn() {
@@ -1026,17 +1778,73 @@ mod tests {
         assert!(settings::protocol_settings(&map, "wireguard").wg_ws);
     }
     #[test]
-    fn wireguard_subnet_consistent() {
+#[test]
+    fn amneziawg_params_link_conf_and_server_agree() {
+        let pubkey = "c2VydmVycHVia2V5AAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let awg = awg_params(pubkey);
+        assert_eq!(awg, awg_params(pubkey), "deterministic");
+        assert_ne!(awg, awg_params("b3RoZXJwdWJrZXkAAAAAAAAAAAAAAAAAAAAAAAAAAA="));
+        assert!((4..=12).contains(&awg.jc));
+        assert!(awg.jmin < awg.jmax && awg.jmax < 1280);
+        assert_ne!(awg.s1 + 56, awg.s2);
+        let hs = [awg.h1, awg.h2, awg.h3, awg.h4];
+        for (i, h) in hs.iter().enumerate() {
+            assert!(*h > 4, "magic header must not be plain WG type");
+            assert!(!hs[..i].contains(h), "magic headers distinct");
+        }
+        let extra = json!({"address": "10.66.0.8/32", "public_key": "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8="});
+        let ctx = LinkCtx { host: "vireon.example.com", port: 25404,
+            name: "Czechia | WireGuard AmneziaWG", wg_server_public: pubkey,
+            transport: "", security: "", path: "", sni: "", insecure: false,
+            pinned_ca256: "", mtu: 1280, keepalive: 25, dns: "1.1.1.1",
+            up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: false,
+            reality_public_key: "", reality_short_id: "" };
+        let link = amneziawg_link("cHJpdmF0ZWtleQ==", &extra, &ctx);
+        assert!(link.starts_with("amneziawg://"), "{link}");
+        assert!(link.contains("@vireon.example.com:25404?"), "{link}");
+        for k in ["jc=", "jmin=", "jmax=", "s1=", "s2=", "h1=", "h2=", "h3=", "h4=",
+                  "mtu=1280", "keepalive=25", "dns=1.1.1.1",
+                  "allowedips=0.0.0.0%2F0"] {
+            assert!(link.contains(k), "link missing {k}: {link}");
+        }
+        let conf = amneziawg_client_config("cHJpdmF0ZWtleQ==", &extra, &ctx);
+        let users = vec![ServerUser { username: "Arshia".into(),
+            credential: "cHJpdmF0ZWtleQ==".into(), extra: extra.clone() }];
+        let server = amneziawg_server_config(25404, 25235, &users, "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=", pubkey, 1280).unwrap();
+        assert!(server.contains("# VireonWGUpstreamPort = 25235"));
+        for line in awg.conf_lines().lines() {
+            assert!(conf.contains(line), "client conf missing {line}");
+            assert!(server.contains(line), "server conf missing {line}");
+        }
+        assert!(conf.contains("Endpoint = vireon.example.com:25404"));
+        assert!(conf.contains("AllowedIPs = 0.0.0.0/0") && !conf.contains("::/0"), "{conf}");
+        assert!(!link.contains("%3A%3A%2F0"), "no IPv6 allowedips: {link}");
+        // AWG/WG port collision rejected.
+        assert!(amneziawg_server_config(25235, 25235, &users,
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=", pubkey, 1280).is_err());
+        assert!(conf.contains("PersistentKeepalive = 25"));
+        assert!(server.contains("ListenPort = 25404"));
+        assert!(server.contains("AllowedIPs = 10.66.0.8/32"));
+    }
+
+        fn wireguard_subnet_consistent() {
         // Peer address, fallback address and server endpoint must share
         // the 10.66.0.0/16 subnet (10.66.0.x for the first 250 users).
         let creds = generate_credentials(1);
         let (_, _, extra) = creds.iter().find(|(p, _, _)| p == "wireguard").unwrap();
         assert_eq!(extra["address"], "10.66.0.3/32");
         let cfg = server_config("wireguard", 51820,
-            &[ServerUser { username: "a".into(), credential: "k".into(), extra: json!({}) }],
-            "c2VydmVycHJpdmF0ZQ==").unwrap();
+            &[ServerUser { username: "a".into(), credential: "k".into(), extra: extra.clone() }],
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=").unwrap();
         assert_eq!(cfg["address"][0], "10.66.0.1/16");
-        assert_eq!(cfg["peers"][0]["allowed_ips"][0], "10.66.0.2/32");
+        assert_eq!(cfg["peers"][0]["allowed_ips"][0], "10.66.0.3/32");
+        assert_eq!(cfg["peers"][0]["public_key"], extra["public_key"]);
+        validate_server_config("wireguard", &cfg).unwrap();
+        // Empty/corrupt extra is an error, never an empty peer with a
+        // fallback 10.66.0.2/32 address.
+        assert!(server_config("wireguard", 51820,
+            &[ServerUser { username: "a".into(), credential: "k".into(), extra: json!({}) }],
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=").is_err());
         // Client link must carry allowedips or several clients import
         // a routeless/AmneziaWG peer and the handshake never completes.
         let ctx = LinkCtx { host: "203.0.113.10", port: 25167,
@@ -1044,7 +1852,8 @@ mod tests {
             wg_server_public: "c2VydmVycHVia2V5AAAAAAAAAAAAAAAAAAAAAAAAAAA=",
             transport: "", security: "", path: "", sni: "", insecure: false, pinned_ca256: "", mtu: 1280, keepalive: 25, dns: "1.1.1.1", up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: false, reality_public_key: "", reality_short_id: "" };
         let link = client_link("wireguard", "cHJpdmF0ZWtleQ==", extra, &ctx).unwrap();
-        assert!(link.contains("allowedips=0.0.0.0%2F0%2C%3A%3A%2F0"), "{link}");
+        assert!(link.contains("allowedips=0.0.0.0%2F0&dns=1.1.1.1"), "{link}");
+        assert!(!link.contains("%3A%3A%2F0"), "no IPv6 allowedips: {link}");
         assert!(link.contains("address=10.66.0.3%2F32"), "{link}");
         assert!(link.contains("mtu=1280"), "{link}");
         validate_link("wireguard", &link).unwrap();
@@ -1053,7 +1862,7 @@ mod tests {
         for needle in ["[Interface]", "PrivateKey = cHJpdmF0ZWtleQ==",
                        "Address = 10.66.0.3/32", "DNS = 1.1.1.1", "MTU = 1280",
                        "[Peer]", "Endpoint = 203.0.113.10:25167",
-                       "AllowedIPs = 0.0.0.0/0, ::/0", "PersistentKeepalive = 25"] {
+                       "AllowedIPs = 0.0.0.0/0", "PersistentKeepalive = 25"] {
             assert!(conf.contains(needle), "wg conf missing {needle}: {conf}");
         }
     }
@@ -1106,9 +1915,122 @@ mod tests {
         assert_eq!(cfg["transport"]["path"], "/vireon-vless");
     }
     #[test]
+    fn wg_peer_validation_duplicates_and_corrupt() {
+        let privkey = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+        let peer = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=";
+        let user = |name: &str, extra: Value| ServerUser {
+            username: name.into(), credential: "k".into(), extra };
+        let ok = vec![user("a", json!({"public_key": peer, "address": "10.66.0.8/32"}))];
+        assert!(wireguard_endpoint(51820, &ok, privkey, 1280).is_ok());
+        // Duplicate IP, duplicate public key.
+        let users = vec![
+            user("a", json!({"public_key": peer, "address": "10.66.0.8/32"})),
+            user("b", json!({"public_key": privkey, "address": "10.66.0.8/32"}))];
+        let e = wireguard_endpoint(51820, &users, privkey, 1280).unwrap_err();
+        assert!(e.contains("duplicate peer IP"), "{e}");
+        let users = vec![
+            user("a", json!({"public_key": peer, "address": "10.66.0.8/32"})),
+            user("b", json!({"public_key": peer, "address": "10.66.0.9/32"}))];
+        let e = wireguard_endpoint(51820, &users, privkey, 1280).unwrap_err();
+        assert!(e.contains("duplicate public_key"), "{e}");
+        // Corrupt shapes: non-object extra, missing key, server IP,
+        // out-of-subnet, non-/32.
+        for extra in [json!([]), json!("x"), json!({"address": "10.66.0.8/32"}),
+                      json!({"public_key": peer, "address": "10.66.0.1/32"}),
+                      json!({"public_key": peer, "address": "10.67.0.8/32"}),
+                      json!({"public_key": peer, "address": "10.66.0.8/24"}),
+                      json!({"public_key": "short", "address": "10.66.0.8/32"})] {
+            assert!(wireguard_endpoint(51820, &[user("a", extra)], privkey, 1280)
+                .is_err());
+        }
+        // validate_server_config re-checks the emitted shape.
+        let mut cfg = wireguard_endpoint(51820, &ok, privkey, 1280).unwrap();
+        cfg["peers"] = json!([cfg["peers"][0].clone(), cfg["peers"][0].clone()]);
+        assert!(validate_server_config("wireguard", &cfg).is_err());
+        // Link validation: dns required, ::/0 rejected.
+        assert!(validate_link("wireguard",
+            "wireguard://k@h:51820?publickey=x&address=10.66.0.8%2F32&allowedips=0.0.0.0%2F0").is_err());
+        assert!(validate_link("wireguard",
+            "wireguard://k@h:51820?publickey=x&address=10.66.0.8%2F32&allowedips=0.0.0.0%2F0%2C%3A%3A%2F0&dns=1.1.1.1").is_err());
+    }
+    #[test]
     fn validation_rejects_garbage() {
         assert!(validate_link("vless", "vless://not-a-uuid@h:443").is_err());
         assert!(validate_link("trojan", "http://x").is_err());
         assert!(validate_server_config("vless", &json!({"type":"trojan","listen_port":443,"users":[]})).is_err());
+    }
+
+    #[test]
+    fn sudoku_official_key_vector_and_split_derivation() {
+        // Official -keygen example from SUDOKU-ASCII/sudoku README.
+        let master_private =
+            "709aab5f030c9b8c322811d5c6545497c2136ce1e43b574e231562303de8f108";
+        assert_eq!(sudoku_master_public(master_private).unwrap(),
+            "6e5c05c3f7f5d45fcd2f6a5a7f4700f94ff51db376c128c581849feb71ccc58b");
+        // Official available/split keys satisfy r + k = x (mod L).
+        for split in [
+            "b1ec294d5dba60a800e1ef8c3423d5a176093f0d8c432e01bc24895d6828140aac81776fc0b44c3c08e418eb702b5e0a4c0a2dd458f8284d67f0d8d2d4bfdd0e",
+            "89acb9663cfd3bd04adf0001cc7000a8eb312903088b33a847d7e5cf102f1d0ad4c1e755e1717114bee50777d9dd3204d7e142dedcb023a6db3d7c602cb9d40e",
+        ] {
+            let r = sudoku_scalar_from_wide(&hex::decode(&split[..64]).unwrap());
+            let k = sudoku_scalar_from_wide(&hex::decode(&split[64..]).unwrap());
+            assert_eq!(r + k, sudoku_master_scalar(master_private).unwrap());
+        }
+        // Fresh derivations are distinct and valid.
+        let a = sudoku_derive_split_key(master_private).unwrap();
+        let b = sudoku_derive_split_key(master_private).unwrap();
+        assert_ne!(a, b);
+        assert!(valid_sudoku_split_key(&a));
+        assert_eq!(sudoku_user_hash(&a).unwrap().len(), 16);
+    }
+
+    #[test]
+    fn sudoku_link_and_server_config_no_master_leak() {
+        let (master_private, master_public) = sudoku_generate_master();
+        let split = sudoku_derive_split_key(&master_private).unwrap();
+        for mode in SUDOKU_HTTPMASK_MODES {
+            let link = sudoku_link(&split, "example.org", 8447, "CZ | Sudoku", mode).unwrap();
+            validate_link("sudoku", &link).unwrap();
+            assert!(!link.contains(&master_private), "master private in link");
+            assert!(!link.contains(&master_public), "master public in link");
+            let payload: Value = serde_json::from_slice(
+                &URL_SAFE_NO_PAD.decode(link.trim_start_matches("sudoku://")).unwrap()).unwrap();
+            assert_eq!(payload["k"], split);
+            assert_eq!(payload["h"], "example.org");
+            assert_eq!(payload["p"], 8447);
+            assert_eq!(payload["a"], "entropy");
+            if mode == "legacy" { assert!(payload.get("hm").is_none()); }
+            if mode == "off" { assert_eq!(payload["hd"], true); }
+        }
+        let users = vec![ServerUser { username: "alice".into(),
+            credential: split.clone(), extra: json!({}) }];
+        let cfg = sudoku_server_config(8447, &master_public, "ws", &users, "ctl").unwrap();
+        validate_server_config("sudoku", &cfg).unwrap();
+        assert_eq!(cfg["key"], master_public);
+        assert_eq!(cfg["users"][0]["alias"], "alice");
+        assert_eq!(cfg["users"][0]["key"], sudoku_user_hash(&split).unwrap());
+        let text = cfg.to_string();
+        assert!(!text.contains(&split), "split key in server config");
+        assert!(!text.contains(&master_private), "master private in server config");
+        // Whitelist with a private key instead of hash is refused.
+        let mut bad = cfg.clone();
+        bad["users"][0]["key"] = json!(split);
+        assert!(validate_server_config("sudoku", &bad).is_err());
+        // No whitelist at all is refused (open server).
+        let mut bad2 = cfg.clone();
+        bad2.as_object_mut().unwrap().remove("users");
+        assert!(validate_server_config("sudoku", &bad2).is_err());
+        // Empty credential never becomes a link.
+        assert!(sudoku_link("", "example.org", 8447, "x", "legacy").is_err());
+    }
+
+    #[test]
+    fn sudoku_defaults_off_and_unverified() {
+        let map = std::collections::HashMap::new();
+        let ps = settings::protocol_settings(&map, "sudoku");
+        assert!(!ps.enabled, "sudoku must default off");
+        assert!(!ps.sudoku_verified, "sudoku must default unverified");
+        assert_eq!(ps.sudoku_httpmask_mode, "legacy");
+        assert_eq!(service_for("sudoku"), Some("vireon-sudoku"));
     }
 }

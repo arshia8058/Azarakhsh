@@ -205,7 +205,9 @@ pub async fn build_links(pool: &SqlitePool, user: &Value) -> ApiResult<Vec<(Stri
     for ib in crate::inbounds::list_inbounds(pool).await.iter().filter(|i| i.enabled)
         .filter(|i| selected.as_ref().is_none_or(|ids| ids.contains(&i.id))) {
         if let Some(r) = rows.iter().find(|r| r.get::<String, _>("protocol") == ib.protocol) {
-            let extra: Value = serde_json::from_str(&r.get::<String, _>("extra_json")).unwrap_or(json!({}));
+            let extra: Value = serde_json::from_str(&r.get::<String, _>("extra_json"))
+                .map_err(|e| ApiError::internal(format!(
+                    "corrupt extra_json for {}: {e}", ib.protocol)))?;
             match crate::inbounds::inbound_link(ib,
                 &credentials[&ib.protocol], &extra, &host, &geo) {
                 Ok(link) => out.push((ib.protocol.clone(), link)),
@@ -222,9 +224,15 @@ pub async fn build_links(pool: &SqlitePool, user: &Value) -> ApiResult<Vec<(Stri
         if crate::inbounds::INBOUND_PROTOCOLS.contains(&proto) { continue; }
         let ps = settings::protocol_settings(&map, proto);
         if !ps.enabled { continue; }
+        // Sudoku verified gate: no link (base64, Clash or page —
+        // all derive from build_links) until an admin confirms a
+        // real phone test. Never emit a fake/experimental link.
+        if proto == "sudoku" && !ps.sudoku_verified { continue; }
         if let Some(r) = rows.iter().find(|r| r.get::<String, _>("protocol") == proto) {
             let proto_host = if ps.host.is_empty() { host.clone() } else { ps.host.clone() };
-            let extra: Value = serde_json::from_str(&r.get::<String, _>("extra_json")).unwrap_or(json!({}));
+            let extra: Value = serde_json::from_str(&r.get::<String, _>("extra_json"))
+                .map_err(|e| ApiError::internal(format!(
+                    "corrupt extra_json for {proto}: {e}")))?;
             let name = geo::config_name(&geo, proto);
             let ctx = protocols::LinkCtx { host: &proto_host, port: ps.port,
                 name: &name, wg_server_public: &wg_pub,
@@ -243,8 +251,29 @@ pub async fn build_links(pool: &SqlitePool, user: &Value) -> ApiResult<Vec<(Stri
                 }
                 ps.mtproto_secret.clone()
             } else { credentials[proto].clone() };
-            match protocols::client_link(proto, &cred, &extra, &ctx) {
-                Ok(link) => out.push((proto.to_string(), link)),
+            let link_result = if proto == "sudoku" {
+                protocols::sudoku_link(&cred, &proto_host, ps.port, &name,
+                    &ps.sudoku_httpmask_mode)
+            } else {
+                protocols::client_link(proto, &cred, &extra, &ctx)
+            };
+            match link_result {
+                Ok(link) => {
+                    out.push((proto.to_string(), link));
+                    // AmneziaWG variant (Iran): same keypair, obfuscated
+                    // handshake on the AWG UDP port, endpoint on the
+                    // front domain when one is configured. Plain
+                    // WireGuard above stays untouched.
+                    if proto == "wireguard" && ps.awg_enabled {
+                        let front = crate::inbounds::front_domain();
+                        let awg_host = if front.is_empty() { proto_host.clone() } else { front };
+                        let awg_name = format!("{name} AmneziaWG");
+                        let awg_ctx = protocols::LinkCtx { host: &awg_host,
+                            port: ps.awg_port, name: &awg_name, ..ctx };
+                        out.push(("amneziawg".to_string(),
+                            protocols::amneziawg_link(&cred, &extra, &awg_ctx)));
+                    }
+                }
                 Err(e) => tracing::warn!(
                     "subscription link skipped: protocol {proto}: {e}"),
             }
@@ -639,7 +668,15 @@ pub async fn public_sub(
 /// this user. Same token auth as the subscription page; only this
 /// user's own credential, only while the account is active.
 pub async fn public_wireguard_conf(
-    State(state): State<AppState>, Path(token): Path<String>,
+    state: State<AppState>, token: Path<String>,
+) -> Result<Response, ApiError> { public_wg_conf(state, token, false).await }
+
+pub async fn public_amneziawg_conf(
+    state: State<AppState>, token: Path<String>,
+) -> Result<Response, ApiError> { public_wg_conf(state, token, true).await }
+
+async fn public_wg_conf(
+    State(state): State<AppState>, Path(token): Path<String>, awg: bool,
 ) -> Result<Response, ApiError> {
     let pool = state.pool().await;
     let user = user_by_token(&pool, &token).await?;
@@ -657,19 +694,30 @@ pub async fn public_wireguard_conf(
         .bind(user["id"].as_i64().unwrap_or(0))
         .fetch_optional(&pool).await?
         .ok_or_else(|| ApiError::not_found("wireguard not enabled"))?;
-    let host = if ps.host.is_empty() {
+    if awg && !ps.awg_enabled {
+        return Err(ApiError::not_found("amneziawg not enabled"));
+    }
+    let host = if awg && !crate::inbounds::front_domain().is_empty() {
+        crate::inbounds::front_domain()
+    } else if ps.host.is_empty() {
         map.get("host").cloned().unwrap_or_else(|| "example.com".into())
     } else { ps.host.clone() };
     let wg_pub = wg_server_public(&pool).await?;
     let credential = secrets::decrypt_secret(&row.get::<String, _>("credential"))
         .map_err(|e| ApiError::internal(format!("wireguard credential: {e}")))?;
     let extra: Value = serde_json::from_str(&row.get::<String, _>("extra_json"))
-        .unwrap_or(json!({}));
-    let ctx = protocols::LinkCtx { host: &host, port: ps.port, name: "",
+        .map_err(|e| ApiError::internal(
+            format!("corrupt extra_json for wireguard: {e}")))?;
+    let ctx = protocols::LinkCtx { host: &host,
+        port: if awg { ps.awg_port } else { ps.port }, name: "",
         wg_server_public: &wg_pub, transport: "", security: "", path: &ps.path,
         sni: "", insecure: false, pinned_ca256: "", mtu: ps.mtu, keepalive: ps.keepalive,
         dns: &ps.dns, up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: ps.wg_ws, reality_public_key: "", reality_short_id: "" };
-    let conf = protocols::wireguard_client_config(&credential, &extra, &ctx);
+    let conf = if awg {
+        protocols::amneziawg_client_config(&credential, &extra, &ctx)
+    } else {
+        protocols::wireguard_client_config(&credential, &extra, &ctx)
+    };
     let safe_name: String = user["username"].as_str().unwrap_or("user").chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
         .collect();

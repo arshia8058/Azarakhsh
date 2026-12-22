@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import QRCode from 'qrcode';
 import { useI18n } from './i18n';
+import { fmtDate } from './api';
 
 export function useFetch<T>(fn: () => Promise<T>, deps: any[] = [], refreshMs = 0) {
   const [data, setData] = useState<T | null>(null);
@@ -23,6 +24,23 @@ export function useFetch<T>(fn: () => Promise<T>, deps: any[] = [], refreshMs = 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshMs, ...deps]);
   return { data, error, loading, reload, setData };
+}
+
+/** Freshness line for live pages: generated_at + last agent ingest,
+ * with a visible stale warning when the core agent stops reporting.
+ * Pages using it auto-refresh every 30s (useFetch refreshMs). */
+export function FreshnessBanner({ data }: { data: any }) {
+  const { t, locale } = useI18n();
+  if (!data || (data.generated_at === undefined && data.last_ingest_at === undefined)) return null;
+  const stale = data.ingest_stale === true;
+  return <div className={`flex flex-wrap items-center gap-x-4 gap-y-1 text-xs rounded-md px-3 py-2 border ${
+      stale ? 'bg-amber-500/10 border-amber-500/40 text-amber-200'
+            : 'bg-panel2 border-line text-muted'}`}>
+    {stale && <span className="font-bold">⚠ {t('dataStale')}</span>}
+    <span>{t('lastAgentReport')}: {data.last_ingest_at ? fmtDate(data.last_ingest_at, locale) : '—'}</span>
+    {data.generated_at && <span>{t('generatedAt')}: {fmtDate(data.generated_at, locale)}</span>}
+    <span className="ms-auto">{t('autoRefresh')}</span>
+  </div>;
 }
 
 export const Card = ({ children, className = '' }: { children: React.ReactNode; className?: string }) =>
@@ -59,6 +77,8 @@ export function Badge({ value }: { value: string }) {
     : v === 'enabled' ? t('enabled') : v === 'online' || v === 'running' || v === 'up' ? t('online')
     : v === 'offline' || v === 'stopped' || v === 'down' ? t('offline') : v === 'healthy' || v === 'ok' ? t('healthy')
     : v === 'revoked' ? t('revoked') : v === 'not_started' ? t('notStarted') : v === 'volume_exceeded' ? t('volumeExceeded')
+    : v === 'pending' ? t('disconnectPending') : v === 'failed' ? t('disconnectFailed')
+    : v === 'acked' ? t('disconnectAcked')
     : ['owner','admin','operator','viewer'].includes(v) ? t(('role' + v[0].toUpperCase() + v.slice(1)) as any) : value || t('unknown');
   return <span className={`inline-flex px-2 py-0.5 rounded border text-xs font-bold whitespace-nowrap ${cls}`}>{text}</span>;
 }

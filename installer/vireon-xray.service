@@ -1,0 +1,20 @@
+[Unit]
+Description=Vireon xray sidecar (xhttp inbounds only; sing-box serves the rest)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=vireon
+Group=vireon
+ExecStart=/opt/vireon/xray run -c /opt/vireon/xray.json
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/opt/vireon
+
+[Install]
+WantedBy=multi-user.target

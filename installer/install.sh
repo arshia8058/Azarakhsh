@@ -42,7 +42,10 @@
 # Health endpoint: GET http://127.0.0.1:<panel-port>/healthz -> HTTP 200.
 #
 # This installer installs ONLY the panel. It does not install any proxy/VPN
-# core (sing-box, Hysteria2, WireGuard tools, MTProto proxy, ...).
+# core (sing-box, Hysteria2, WireGuard tools, MTProto proxy, ...), except
+# the optional xray sidecar for xhttp inbounds when VIREON_INSTALL_XRAY=1
+# (pinned + SHA-256 verified via scripts/install_xray.sh; sing-box has no
+# xhttp transport and keeps serving every other protocol).
 
 set -euo pipefail
 
@@ -428,6 +431,35 @@ UNIT
     systemctl daemon-reload
 }
 
+install_xray_sidecar_if_requested() {
+    # Opt-in only: xhttp inbounds need the xray sidecar (sing-box has
+    # no xhttp). Default install stays panel-only.
+    if [[ "${VIREON_INSTALL_XRAY:-0}" != "1" ]]; then
+        return 0
+    fi
+    local src="${REPO_DIR}/scripts/install_xray.sh"
+    if [[ ! -f "${src}" ]]; then
+        die "VIREON_INSTALL_XRAY=1 but scripts/install_xray.sh not found."
+    fi
+    bash "${src}" "${INSTALL_DIR}/xray"
+    # Idle config so the unit can start before the first sync.
+    if [[ ! -f "${INSTALL_DIR}/xray.json" ]]; then
+        printf '{"log":{"loglevel":"warning"},"inbounds":[],"outbounds":[{"tag":"direct","protocol":"freedom"}]}\n' \
+            > "${INSTALL_DIR}/xray.json"
+        chown "${VIREON_USER}:${VIREON_GROUP}" "${INSTALL_DIR}/xray.json"
+        chmod 0640 "${INSTALL_DIR}/xray.json"
+    fi
+    if [[ -f "${REPO_DIR}/installer/vireon-xray.service" ]]; then
+        install -o root -g root -m 0644 -- \
+            "${REPO_DIR}/installer/vireon-xray.service" \
+            /etc/systemd/system/vireon-xray.service
+        systemctl daemon-reload || true
+        systemctl enable --now vireon-xray || \
+            warn "vireon-xray unit installed but failed to start; check: systemctl status vireon-xray"
+    fi
+    log "xray sidecar installed; sync watcher must run scripts/sync_xray.py with VIREON_XRAY_RESTART_CMD='systemctl restart vireon-xray'."
+}
+
 install_vireonctl() {
     local src=""
     if [[ -f "${REPO_DIR}/scripts/vireonctl.sh" ]]; then
@@ -594,6 +626,7 @@ main() {
     install_deps
     create_user_and_dirs
     install_binary_and_frontend
+    install_xray_sidecar_if_requested
     write_config_if_absent
     write_systemd_unit
     install_vireonctl

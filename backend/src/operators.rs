@@ -1,7 +1,7 @@
 //! Stage 1: operator (panel account) management + quota enforcement.
 //! Accounts live in `admins` with a role; only the owner manages them
 //! (enforced by auth::authorize and re-checked here).
-use crate::{audit, auth::{self, AdminCtx}, now, telegram, users::FlexTime, ApiError, ApiResult, AppState};
+use crate::{audit, auth::{self, AdminCtx}, begin_immediate, now, telegram, users::FlexTime, ApiError, ApiResult, AppState};
 use axum::{extract::{Path, State}, Extension, Json};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -37,32 +37,52 @@ pub fn credit_expired(credit_expires_at: Option<i64>, at: i64) -> bool {
 
 // ---------- DB-backed enforcement (used by users.rs) ----------
 
-struct AccountQuota { role: String, quota_volume_bytes: i64, quota_users: i64 }
+pub struct AccountQuota {
+    pub role: String,
+    pub quota_volume_bytes: i64,
+    pub quota_users: i64,
+    pub credit_expires_at: Option<i64>,
+    pub enabled: bool,
+}
 
-async fn account_quota(pool: &SqlitePool, admin_id: i64) -> ApiResult<AccountQuota> {
+/// Account quota row on any executor. Inside a BEGIN IMMEDIATE
+/// transaction this read is serialized against other writers, which
+/// is what makes the quota check-then-write sequence concurrent-safe:
+/// two creates racing for the last quota slot cannot both pass.
+pub async fn account_quota_on<'c, E>(exec: E, admin_id: i64) -> ApiResult<AccountQuota>
+where E: sqlx::Executor<'c, Database = sqlx::Sqlite> {
     let row = sqlx::query(
-        "SELECT role,quota_volume_bytes,quota_users FROM admins WHERE id=?")
-        .bind(admin_id).fetch_optional(pool).await?
+        "SELECT role,quota_volume_bytes,quota_users,credit_expires_at,enabled \
+         FROM admins WHERE id=?")
+        .bind(admin_id).fetch_optional(exec).await?
         .ok_or_else(|| ApiError::bad("owner_admin_id does not exist"))?;
     Ok(AccountQuota { role: row.get("role"),
         quota_volume_bytes: row.get("quota_volume_bytes"),
-        quota_users: row.get("quota_users") })
+        quota_users: row.get("quota_users"),
+        credit_expires_at: row.get("credit_expires_at"),
+        enabled: row.get::<i64, _>("enabled") != 0 })
 }
 
 /// Allocated = live sum of volume_limit_bytes over the account's users
 /// (deleting a user therefore refunds automatically). Unlimited users
 /// contribute 0 to the sum but are flagged.
-pub async fn allocation(pool: &SqlitePool, admin_id: i64, exclude_user: Option<i64>)
+pub async fn allocation_on<'c, E>(exec: E, admin_id: i64, exclude_user: Option<i64>)
     -> ApiResult<(i64, i64, bool)>
-{
+where E: sqlx::Executor<'c, Database = sqlx::Sqlite> {
     let row = sqlx::query(
         "SELECT COUNT(*) AS cnt, \
                 COALESCE(SUM(CASE WHEN volume_limit_bytes>0 THEN volume_limit_bytes ELSE 0 END),0) AS alloc, \
                 COALESCE(SUM(CASE WHEN volume_limit_bytes=0 THEN 1 ELSE 0 END),0) AS unlimited \
          FROM users WHERE owner_admin_id=? AND (? IS NULL OR id<>?)")
         .bind(admin_id).bind(exclude_user).bind(exclude_user)
-        .fetch_one(pool).await?;
+        .fetch_one(exec).await?;
     Ok((row.get("alloc"), row.get("cnt"), row.get::<i64, _>("unlimited") > 0))
+}
+
+pub async fn allocation(pool: &SqlitePool, admin_id: i64, exclude_user: Option<i64>)
+    -> ApiResult<(i64, i64, bool)>
+{
+    allocation_on(pool, admin_id, exclude_user).await
 }
 
 /// Enforce the target account's volume quota for a create/update/
@@ -70,12 +90,15 @@ pub async fn allocation(pool: &SqlitePool, admin_id: i64, exclude_user: Option<i
 /// Owners are exempt; a finite quota also refuses to keep pre-existing
 /// unlimited users of that account untouched-but-counted (they would
 /// make the allocation meaningless), except when the operation itself
-/// is shrinking that same user to a finite limit.
-pub async fn enforce_volume_quota(pool: &SqlitePool, owner_admin_id: i64,
+/// is shrinking that same user to a finite limit. MUST be called on
+/// the same BEGIN IMMEDIATE transaction as the write it guards.
+pub async fn enforce_volume_quota_on(exec: &mut sqlx::sqlite::SqliteConnection,
+                                  owner_admin_id: i64,
                                   exclude_user: Option<i64>, new_limit: i64) -> ApiResult<()> {
-    let acc = account_quota(pool, owner_admin_id).await?;
+    let acc = account_quota_on(&mut *exec, owner_admin_id).await?;
     if acc.role == "owner" || acc.quota_volume_bytes <= 0 { return Ok(()); }
-    let (allocated, _cnt, has_unlimited) = allocation(pool, owner_admin_id, exclude_user).await?;
+    let (allocated, _cnt, has_unlimited) =
+        allocation_on(&mut *exec, owner_admin_id, exclude_user).await?;
     if has_unlimited {
         return Err(ApiError::forbidden(
             "account has unlimited-volume users but a finite quota; fix those first"));
@@ -84,15 +107,28 @@ pub async fn enforce_volume_quota(pool: &SqlitePool, owner_admin_id: i64,
         .map_err(ApiError::forbidden)
 }
 
+pub async fn enforce_volume_quota(pool: &SqlitePool, owner_admin_id: i64,
+                                  exclude_user: Option<i64>, new_limit: i64) -> ApiResult<()> {
+    let mut tx = begin_immediate(pool).await?;
+    enforce_volume_quota_on(&mut tx, owner_admin_id, exclude_user, new_limit).await
+}
+
+pub async fn enforce_create_quota_on(exec: &mut sqlx::sqlite::SqliteConnection,
+                                     owner_admin_id: i64, volume: i64)
+    -> ApiResult<()> {
+    let acc = account_quota_on(&mut *exec, owner_admin_id).await?;
+    if acc.role != "owner" {
+        let (_alloc, cnt, _unlim) = allocation_on(&mut *exec, owner_admin_id, None).await?;
+        check_user_count_quota(acc.quota_users, cnt).map_err(ApiError::forbidden)?;
+    }
+    enforce_volume_quota_on(exec, owner_admin_id, None, volume).await
+}
+
 pub async fn enforce_create_quota(pool: &SqlitePool, owner_admin_id: i64, volume: i64)
     -> ApiResult<()>
 {
-    let acc = account_quota(pool, owner_admin_id).await?;
-    if acc.role != "owner" {
-        let (_alloc, cnt, _unlim) = allocation(pool, owner_admin_id, None).await?;
-        check_user_count_quota(acc.quota_users, cnt).map_err(ApiError::forbidden)?;
-    }
-    enforce_volume_quota(pool, owner_admin_id, None, volume).await
+    let mut tx = begin_immediate(pool).await?;
+    enforce_create_quota_on(&mut tx, owner_admin_id, volume).await
 }
 
 /// Credit expiry blocks create/extend/add-volume for the acting
@@ -100,6 +136,20 @@ pub async fn enforce_create_quota(pool: &SqlitePool, owner_admin_id: i64, volume
 pub fn enforce_credit(ctx: &AdminCtx) -> ApiResult<()> {
     if !ctx.is_owner() && credit_expired(ctx.credit_expires_at, now()) {
         return Err(ApiError::forbidden("credit has expired"));
+    }
+    Ok(())
+}
+
+/// The *owning* account's credit is checked on the transaction too,
+/// whoever the actor is: an owner/admin creating or extending a user
+/// for a credit-expired operator must not bypass that operator's
+/// credit expiry (the user still consumes the operator's credit).
+/// Owners (the role) are exempt, as with quota.
+pub async fn enforce_owner_credit_on<'c, E>(exec: E, owner_admin_id: i64) -> ApiResult<()>
+where E: sqlx::Executor<'c, Database = sqlx::Sqlite> {
+    let acc = account_quota_on(exec, owner_admin_id).await?;
+    if acc.role != "owner" && credit_expired(acc.credit_expires_at, now()) {
+        return Err(ApiError::forbidden("owner account credit has expired"));
     }
     Ok(())
 }
@@ -143,11 +193,16 @@ pub async fn list(State(state): State<AppState>, Extension(ctx): Extension<Admin
     Ok(Json(json!({"items": rows.iter().map(row_report).collect::<Vec<_>>()})))
 }
 
-async fn fetch_report(pool: &SqlitePool, id: i64) -> ApiResult<Value> {
+async fn fetch_report_on<'c, E>(exec: E, id: i64) -> ApiResult<Value>
+where E: sqlx::Executor<'c, Database = sqlx::Sqlite> {
     let row = sqlx::query(&format!("{REPORT_SELECT} WHERE a.id=? GROUP BY a.id"))
-        .bind(id).fetch_optional(pool).await?
+        .bind(id).fetch_optional(exec).await?
         .ok_or_else(|| ApiError::not_found("operator not found"))?;
     Ok(row_report(&row))
+}
+
+async fn fetch_report(pool: &SqlitePool, id: i64) -> ApiResult<Value> {
+    fetch_report_on(pool, id).await
 }
 
 pub async fn detail(State(state): State<AppState>, Extension(ctx): Extension<AdminCtx>,
@@ -178,8 +233,15 @@ fn quota_bytes(body: &OperatorBody) -> Option<i64> {
         .or_else(|| body.quota_volume_gb.map(|gb| (gb * 1024.0 * 1024.0 * 1024.0) as i64))
 }
 fn validate_quotas(body: &OperatorBody) -> ApiResult<()> {
-    if quota_bytes(body).is_some_and(|q| q < 0) { return Err(ApiError::bad("invalid quota_volume_bytes")); }
-    if body.quota_users.is_some_and(|q| q < 0) { return Err(ApiError::bad("invalid quota_users")); }
+    if body.quota_volume_bytes.is_some_and(|q| q < 0) {
+        return Err(ApiError::bad("invalid quota_volume_bytes"));
+    }
+    if body.quota_volume_gb.is_some_and(|gb| !gb.is_finite() || gb < 0.0 || gb > 1_000_000.0) {
+        return Err(ApiError::bad("invalid quota_volume_gb"));
+    }
+    if body.quota_users.is_some_and(|q| !(0..=1_000_000).contains(&q)) {
+        return Err(ApiError::bad("invalid quota_users"));
+    }
     Ok(())
 }
 
@@ -195,6 +257,7 @@ pub async fn create(State(state): State<AppState>, Extension(ctx): Extension<Adm
     validate_quotas(&body)?;
     let pool = state.pool().await;
     let hash = auth::hash_password(password)?;
+    let mut tx = begin_immediate(&pool).await?;
     let id = sqlx::query(
         "INSERT INTO admins(username,password_hash,created_at,role,enabled,\
                             quota_volume_bytes,quota_users,credit_expires_at,created_by) \
@@ -203,16 +266,20 @@ pub async fn create(State(state): State<AppState>, Extension(ctx): Extension<Adm
         .bind(body.enabled.unwrap_or(true) as i64)
         .bind(quota_bytes(&body).unwrap_or(0)).bind(body.quota_users.unwrap_or(0))
         .bind(body.credit_expires_at.flatten().map(|f| f.0)).bind(ctx.admin_id)
-        .execute(&pool).await?.last_insert_rowid();
-    audit::log(&pool, Some(ctx.admin_id), "operator.create", &username, role).await;
+        .execute(&mut *tx).await?.last_insert_rowid();
+    audit::log_on(&mut *tx, Some(ctx.admin_id), "operator.create", &username, role).await?;
+    tx.commit().await?;
+    audit::log_event(&pool, "INFO", "operators", "", &username, &ctx.username,
+        "operator_created", &format!("operator {username} created ({role})"), "").await;
     telegram::notify_event(&state, "operator",
         format!("♟ حساب پنل جدید ساخته شد: {username} ({role})")).await;
     Ok(Json(fetch_report(&pool, id).await?))
 }
 
-async fn owner_count(pool: &SqlitePool) -> ApiResult<i64> {
+async fn owner_count_on<'c, E>(exec: E) -> ApiResult<i64>
+where E: sqlx::Executor<'c, Database = sqlx::Sqlite> {
     Ok(sqlx::query_scalar("SELECT COUNT(*) FROM admins WHERE role='owner' AND enabled=1")
-        .fetch_one(pool).await?)
+        .fetch_one(exec).await?)
 }
 
 pub async fn update(State(state): State<AppState>, Extension(ctx): Extension<AdminCtx>,
@@ -222,7 +289,8 @@ pub async fn update(State(state): State<AppState>, Extension(ctx): Extension<Adm
     if let Some(role) = &body.role { validate_role(role)?; }
     if let Some(name) = &body.username { auth::validate_admin_username(name)?; }
     let pool = state.pool().await;
-    let current = fetch_report(&pool, id).await?;
+    let mut tx = begin_immediate(&pool).await?;
+    let current = fetch_report_on(&mut *tx, id).await?;
     let cur_role = current["role"].as_str().unwrap_or("").to_string();
     let new_role = body.role.clone().unwrap_or_else(|| cur_role.clone());
     let user_count = current["user_count"].as_i64().unwrap_or(0);
@@ -232,7 +300,7 @@ pub async fn update(State(state): State<AppState>, Extension(ctx): Extension<Adm
         return Err(ApiError::bad("you cannot demote or disable yourself"));
     }
     if cur_role == "owner" && (new_role != "owner" || body.enabled == Some(false))
-        && owner_count(&pool).await? <= 1 {
+        && owner_count_on(&mut *tx).await? <= 1 {
         return Err(ApiError::bad("cannot remove the last enabled owner"));
     }
     if new_role == "viewer" && user_count > 0 {
@@ -254,34 +322,35 @@ pub async fn update(State(state): State<AppState>, Extension(ctx): Extension<Adm
     }
     if let Some(name) = &body.username {
         sqlx::query("UPDATE admins SET username=? WHERE id=?")
-            .bind(name.trim()).bind(id).execute(&pool).await?;
+            .bind(name.trim()).bind(id).execute(&mut *tx).await?;
     }
-    sqlx::query("UPDATE admins SET role=? WHERE id=?").bind(&new_role).bind(id).execute(&pool).await?;
+    sqlx::query("UPDATE admins SET role=? WHERE id=?").bind(&new_role).bind(id).execute(&mut *tx).await?;
     if let Some(en) = body.enabled {
-        sqlx::query("UPDATE admins SET enabled=? WHERE id=?").bind(en as i64).bind(id).execute(&pool).await?;
+        sqlx::query("UPDATE admins SET enabled=? WHERE id=?").bind(en as i64).bind(id).execute(&mut *tx).await?;
         if !en {
-            sqlx::query("DELETE FROM sessions WHERE admin_id=?").bind(id).execute(&pool).await?;
+            sqlx::query("DELETE FROM sessions WHERE admin_id=?").bind(id).execute(&mut *tx).await?;
         }
     }
     if let Some(q) = quota_bytes(&body) {
-        sqlx::query("UPDATE admins SET quota_volume_bytes=? WHERE id=?").bind(q).bind(id).execute(&pool).await?;
+        sqlx::query("UPDATE admins SET quota_volume_bytes=? WHERE id=?").bind(q).bind(id).execute(&mut *tx).await?;
     }
     if let Some(qu) = body.quota_users {
-        sqlx::query("UPDATE admins SET quota_users=? WHERE id=?").bind(qu).bind(id).execute(&pool).await?;
+        sqlx::query("UPDATE admins SET quota_users=? WHERE id=?").bind(qu).bind(id).execute(&mut *tx).await?;
     }
     match body.credit_expires_at {
         Some(Some(exp)) => {
             sqlx::query("UPDATE admins SET credit_expires_at=? WHERE id=?")
-                .bind(exp.0).bind(id).execute(&pool).await?;
+                .bind(exp.0).bind(id).execute(&mut *tx).await?;
         }
         Some(None) => {
             sqlx::query("UPDATE admins SET credit_expires_at=NULL WHERE id=?")
-                .bind(id).execute(&pool).await?;
+                .bind(id).execute(&mut *tx).await?;
         }
         None => {}
     }
-    audit::log(&pool, Some(ctx.admin_id), "operator.update",
-        current["username"].as_str().unwrap_or(""), &new_role).await;
+    audit::log_on(&mut *tx, Some(ctx.admin_id), "operator.update",
+        current["username"].as_str().unwrap_or(""), &new_role).await?;
+    tx.commit().await?;
     Ok(Json(fetch_report(&pool, id).await?))
 }
 
@@ -293,18 +362,25 @@ async fn set_enabled(state: &AppState, ctx: &AdminCtx, id: i64, enabled: bool)
         return Err(ApiError::bad("you cannot disable yourself"));
     }
     let pool = state.pool().await;
-    let current = fetch_report(&pool, id).await?;
-    if !enabled && current["role"].as_str() == Some("owner") && owner_count(&pool).await? <= 1 {
+    let mut tx = begin_immediate(&pool).await?;
+    let current = fetch_report_on(&mut *tx, id).await?;
+    if !enabled && current["role"].as_str() == Some("owner") && owner_count_on(&mut *tx).await? <= 1 {
         return Err(ApiError::bad("cannot disable the last enabled owner"));
     }
     sqlx::query("UPDATE admins SET enabled=? WHERE id=?").bind(enabled as i64).bind(id)
-        .execute(&pool).await?;
+        .execute(&mut *tx).await?;
     if !enabled {
-        sqlx::query("DELETE FROM sessions WHERE admin_id=?").bind(id).execute(&pool).await?;
+        sqlx::query("DELETE FROM sessions WHERE admin_id=?").bind(id).execute(&mut *tx).await?;
     }
-    audit::log(&pool, Some(ctx.admin_id),
+    audit::log_on(&mut *tx, Some(ctx.admin_id),
         if enabled { "operator.enable" } else { "operator.disable" },
-        current["username"].as_str().unwrap_or(""), "").await;
+        current["username"].as_str().unwrap_or(""), "").await?;
+    tx.commit().await?;
+    audit::log_event(&pool, if enabled { "INFO" } else { "WARN" }, "operators", "",
+        current["username"].as_str().unwrap_or(""), &ctx.username,
+        if enabled { "operator_enabled" } else { "operator_disabled" },
+        &format!("operator {} {}", current["username"].as_str().unwrap_or(""),
+                 if enabled { "enabled" } else { "disabled" }), "").await;
     if !enabled {
         telegram::notify_event(&state, "operator",
             format!("♟ حساب پنل غیرفعال شد: {}", current["username"].as_str().unwrap_or(""))).await;
@@ -321,16 +397,22 @@ pub async fn delete(State(state): State<AppState>, Extension(ctx): Extension<Adm
     if !ctx.is_owner() { return Err(ApiError::forbidden("owner only")); }
     if id == ctx.admin_id { return Err(ApiError::bad("you cannot delete yourself")); }
     let pool = state.pool().await;
-    let current = fetch_report(&pool, id).await?;
+    let mut tx = begin_immediate(&pool).await?;
+    let current = fetch_report_on(&mut *tx, id).await?;
     if current["user_count"].as_i64().unwrap_or(0) > 0 {
         return Err(ApiError::conflict("account still owns users; delete or reassign them first"));
     }
-    if current["role"].as_str() == Some("owner") && owner_count(&pool).await? <= 1 {
+    if current["role"].as_str() == Some("owner") && owner_count_on(&mut *tx).await? <= 1 {
         return Err(ApiError::bad("cannot delete the last enabled owner"));
     }
-    sqlx::query("DELETE FROM admins WHERE id=?").bind(id).execute(&pool).await?;
-    audit::log(&pool, Some(ctx.admin_id), "operator.delete",
-        current["username"].as_str().unwrap_or(""), "").await;
+    sqlx::query("DELETE FROM admins WHERE id=?").bind(id).execute(&mut *tx).await?;
+    audit::log_on(&mut *tx, Some(ctx.admin_id), "operator.delete",
+        current["username"].as_str().unwrap_or(""), "").await?;
+    tx.commit().await?;
+    audit::log_event(&pool, "WARN", "operators", "",
+        current["username"].as_str().unwrap_or(""), &ctx.username,
+        "operator_deleted",
+        &format!("operator {} deleted", current["username"].as_str().unwrap_or("")), "").await;
     telegram::notify_event(&state, "operator",
         format!("♟ حساب پنل حذف شد: {}", current["username"].as_str().unwrap_or(""))).await;
     Ok(Json(json!({"ok": true})))
@@ -345,14 +427,16 @@ pub async fn reset_password(State(state): State<AppState>, Extension(ctx): Exten
     if !ctx.is_owner() { return Err(ApiError::forbidden("owner only")); }
     auth::validate_admin_password(&body.password)?;
     let pool = state.pool().await;
-    let current = fetch_report(&pool, id).await?;
+    let mut tx = begin_immediate(&pool).await?;
+    let current = fetch_report_on(&mut *tx, id).await?;
     let hash = auth::hash_password(&body.password)?;
     sqlx::query("UPDATE admins SET password_hash=? WHERE id=?").bind(hash).bind(id)
-        .execute(&pool).await?;
+        .execute(&mut *tx).await?;
     // Force re-login everywhere with the new password.
-    sqlx::query("DELETE FROM sessions WHERE admin_id=?").bind(id).execute(&pool).await?;
-    audit::log(&pool, Some(ctx.admin_id), "operator.reset_password",
-        current["username"].as_str().unwrap_or(""), "").await;
+    sqlx::query("DELETE FROM sessions WHERE admin_id=?").bind(id).execute(&mut *tx).await?;
+    audit::log_on(&mut *tx, Some(ctx.admin_id), "operator.reset_password",
+        current["username"].as_str().unwrap_or(""), "").await?;
+    tx.commit().await?;
     telegram::notify_event(&state, "operator",
         format!("♟ رمز حساب پنل بازنشانی شد: {}", current["username"].as_str().unwrap_or(""))).await;
     Ok(Json(json!({"ok": true})))

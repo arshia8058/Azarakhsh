@@ -374,16 +374,19 @@ async fn build_targets(pool: &SqlitePool) -> (Vec<Target>, String) {
                 .unwrap_or(crate::protocols::SS_METHOD).to_string()
         } else if ib.protocol == "vmess" { "aes-128-gcm".to_string() }
         else { String::new() };
-        let public_host = ib.extra.get("public_host").and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(if ib.host.is_empty() { &global_host } else { &ib.host })
-            .to_string();
-        let public_port = ib.extra.get("public_port").and_then(|v| v.as_i64())
-            .filter(|p| (1..=65535).contains(p)).unwrap_or(ib.port);
+        // Front domain wins for server/SNI/Host on domain inbounds,
+        // same as subscription links (stored row may predate it).
+        let front = inbounds::front_domain();
+        let front_ib = inbounds::is_domain_inbound(ib) && !front.is_empty();
+        let public_host = if front_ib { front.clone() } else {
+            inbounds::public_host(ib, &global_host).to_string() };
+        // Domain inbounds always dial the front port
+        // (VIREON_FRONT_PORT), never the internal port.
+        let public_port = inbounds::public_port(ib);
         let plugin = if ib.protocol == "shadowsocks" && ib.transport == "ws" {
-            let ws_host = if ib.sni.is_empty() { &public_host } else { &ib.sni };
+            let ws_host = if front_ib || ib.sni.is_empty() { &public_host } else { &ib.sni };
             let ws_path = if ib.path.is_empty() { "/" } else { &ib.path };
-            format!("v2ray-plugin;mode=websocket;host={ws_host};path={ws_path}{}",
+            format!("v2ray-plugin;mode=websocket;host={ws_host};path={ws_path};mux=0{}",
                 if ib.security == "tls" { ";tls" } else { "" })
         } else { String::new() };
         let public = subformats::Proxy {
@@ -392,13 +395,14 @@ async fn build_targets(pool: &SqlitePool) -> (Vec<Target>, String) {
             server: public_host.clone(), port: public_port,
             credential: cred.credential.clone(), method: method.clone(),
             transport: ib.transport.clone(), security: ib.security.clone(),
-            sni: if ib.sni.is_empty() { public_host.clone() } else { ib.sni.clone() },
-            host: if ib.host.is_empty() { public_host.clone() } else { ib.host.clone() },
+            sni: if front_ib || ib.sni.is_empty() { public_host.clone() } else { ib.sni.clone() },
+            host: if front_ib || ib.host.is_empty() { public_host.clone() } else { ib.host.clone() },
             path: ib.path.clone(), plugin,
             reality_public_key: ib.extra.get("reality_public_key")
                 .and_then(|v| v.as_str()).unwrap_or("").to_string(),
             reality_short_id: ib.extra.get("reality_short_id")
                 .and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            sudoku_httpmask_mode: String::new(),
         };
         // Loopback variant: dial the core inbound directly. TLS that
         // a reverse proxy terminates (tls_mode=proxy) is absent here;
@@ -414,7 +418,7 @@ async fn build_targets(pool: &SqlitePool) -> (Vec<Target>, String) {
             if !p.plugin.is_empty() {
                 let ws_host = if ib.sni.is_empty() { &public_host } else { &ib.sni };
                 let ws_path = if ib.path.is_empty() { "/" } else { &ib.path };
-                p.plugin = format!("v2ray-plugin;mode=websocket;host={ws_host};path={ws_path}");
+                p.plugin = format!("v2ray-plugin;mode=websocket;host={ws_host};path={ws_path};mux=0");
             }
             // Reality/TLS terminated by the core itself cannot be
             // dialled on loopback with a public SNI cert reliably.
@@ -763,6 +767,7 @@ mod tests {
             sni: "panel.example.com".into(), host: "panel.example.com".into(),
             path: "/vireon-ss".into(), plugin: plugin.into(),
             reality_public_key: String::new(), reality_short_id: String::new(),
+            sudoku_httpmask_mode: String::new(),
         }
     }
 

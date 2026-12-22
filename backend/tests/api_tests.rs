@@ -197,10 +197,11 @@ async fn user_crud_bulk_search_extend_volume() {
     let r = call(&t.app, "POST", &format!("/api/users/{alice}/enable"), None, c, s).await;
     assert_eq!(r.body["status"], "active");
     let r = call(&t.app, "GET", &format!("/api/users/{alice}"), None, c, None).await;
-    assert_eq!(r.body["protocols"].as_array().unwrap().len(), 6);
+    assert_eq!(r.body["protocols"].as_array().unwrap().len(), 7);
     assert_eq!(r.body["subscription"]["exists"], true);
 
-    // Links for the 6 link-based protocols
+    // Links for the 6 enabled link-based protocols (Sudoku is
+    // experimental, default off/unverified, so no link is issued)
     let r = call(&t.app, "GET", &format!("/api/users/{alice}/links"), None, c, None).await;
     let links = r.body["links"].as_object().unwrap();
     assert_eq!(links.len(), 6, "{links:?}");
@@ -311,18 +312,30 @@ async fn protocols_settings_dashboard_backup_restore() {
     call(&t.app, "POST", "/api/users", Some(json!({"username": "erin", "days": 5})), c, s).await;
     call(&t.app, "POST", "/api/users", Some(json!({"username": "frank"})), c, s).await;
 
-    // Protocol list + server configs for all 6
+    // Protocol list (7 incl. experimental Sudoku) + server configs
     let r = call(&t.app, "GET", "/api/protocols", None, c, None).await;
-    assert_eq!(r.body["items"].as_array().unwrap().len(), 6);
+    assert_eq!(r.body["items"].as_array().unwrap().len(), 7);
     for proto in ["vless", "vmess", "trojan", "shadowsocks", "wireguard", "mtproto"] {
         let r = call(&t.app, "GET", &format!("/api/protocols/{proto}/server-config"), None, c, None).await;
         assert_eq!(r.status, StatusCode::OK, "{proto}: {}", r.text);
         assert_eq!(r.body["config"]["type"], proto);
         assert!(r.body["config"]["listen_port"].as_i64().unwrap() > 0);
     }
-    // WG private key must be masked
+    // Sudoku server-config is the official sidecar shape, not sing-box.
+    let r = call(&t.app, "GET", "/api/protocols/sudoku/server-config", None, c, None).await;
+    assert_eq!(r.status, StatusCode::OK, "sudoku: {}", r.text);
+    assert_eq!(r.body["config"]["mode"], "server");
+    assert_eq!(r.body["config"]["local_port"], 8447);
+    assert_eq!(r.body["sudoku_enabled"], false);
+    assert_eq!(r.body["sudoku_verified"], false);
+    assert!(r.body["config"]["users"].is_array());
+    // WG server-config is the REAL config (owner/admin only): the
+    // private key sync scripts install, never a "***" placeholder.
     let r = call(&t.app, "GET", "/api/protocols/wireguard/server-config", None, c, None).await;
-    assert_eq!(r.body["config"]["private_key"], "***");
+    let wg_priv = r.body["config"]["private_key"].as_str().unwrap();
+    assert_ne!(wg_priv, "***");
+    assert_eq!(B64.decode(wg_priv).unwrap().len(), 32);
+    assert_eq!(r.body["config"]["peers"].as_array().unwrap().len(), 2);
     // Validate endpoint + service dry-run (no process execution)
     let r = call(&t.app, "POST", "/api/protocols/validate",
         Some(json!({"protocol": "trojan", "link": "trojan://pw@example.com:8444#x"})), c, s).await;
@@ -494,7 +507,7 @@ async fn healthz_and_frontend_aliases() {
     assert!(r.body["tx_bytes"].as_u64().is_some());
     assert!(r.body["system"]["memory_total_bytes"].as_u64().unwrap() > 0);
     let services = r.body["services"].as_array().unwrap();
-    assert_eq!(services.len(), 6);
+    assert_eq!(services.len(), 7);
     assert_eq!(services[0]["name"], "vless");
     assert_eq!(services[0]["status"], "enabled");
 
@@ -590,13 +603,18 @@ async fn dashboard_frontend_shape_and_alerts() {
     let (cookie, csrf) = setup_admin(&t.app).await;
     let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
 
-    // Fresh panel: no users, no backup -> only the no-backup alert.
+    // Fresh panel: no users, no backup, agent never reported ->
+    // no-backup + telemetry-stale alerts, freshness fields present.
     let r = call(&t.app, "GET", "/api/dashboard", None, c, None).await;
     assert_eq!(r.body["users"]["total"], 0);
     assert_eq!(r.body["traffic_daily"].as_array().unwrap().len(), 14);
+    assert!(r.body["generated_at"].as_i64().is_some());
+    assert_eq!(r.body["last_ingest_at"], Value::Null);
+    assert_eq!(r.body["ingest_stale"], true);
     let alerts = r.body["alerts"].as_array().unwrap();
-    assert_eq!(alerts.len(), 1, "{alerts:?}");
-    assert_eq!(alerts[0]["type"], "no_backup");
+    assert_eq!(alerts.len(), 2, "{alerts:?}");
+    assert!(alerts.iter().any(|a| a["type"] == "no_backup"));
+    assert!(alerts.iter().any(|a| a["type"] == "telemetry_stale"));
 
     // active + expired + volume-exceeded + disabled users
     call(&t.app, "POST", "/api/users",
@@ -638,8 +656,8 @@ async fn dashboard_frontend_shape_and_alerts() {
     assert!(r.body["system"]["cpu_percent"].is_number());
     assert!(r.body["system"]["memory_total_bytes"].as_u64().unwrap() > 0);
     assert!(r.body["system"]["disk_total_bytes"].as_u64().unwrap() > 0);
-    assert_eq!(r.body["services"].as_array().unwrap().len(), 6);
-    assert_eq!(r.body["protocols"].as_array().unwrap().len(), 6);
+    assert_eq!(r.body["services"].as_array().unwrap().len(), 7);
+    assert_eq!(r.body["protocols"].as_array().unwrap().len(), 7);
     assert_eq!(r.body["services"][0]["name"], "vless");
     assert_eq!(r.body["services"][0]["enabled"], true);
 
@@ -734,7 +752,7 @@ async fn user_create_frontend_aliases() {
     // Detail: configs + activity in frontend shape.
     let r = call(&t.app, "GET", &format!("/api/users/{gina}"), None, c, None).await;
     let configs = r.body["configs"].as_array().unwrap();
-    assert_eq!(configs.len(), 6);
+    assert_eq!(configs.len(), 7);
     let vless_cfg = configs.iter().find(|x| x["protocol"] == "vless").unwrap();
     assert!(vless_cfg["config"].as_str().unwrap().starts_with("vless://"));
     assert_eq!(vless_cfg["status"], "enabled");
@@ -921,7 +939,8 @@ async fn subscription_page_negotiation_and_geo_naming() {
     assert!(!decoded.contains("hysteria2://"), "{decoded}");
     // WG link must carry allowedips or clients import a routeless peer.
     let wg = decoded.lines().find(|l| l.starts_with("wireguard://")).unwrap();
-    assert!(wg.contains("allowedips=0.0.0.0%2F0%2C%3A%3A%2F0"), "{wg}");
+    assert!(wg.contains("allowedips=0.0.0.0%2F0&dns=1.1.1.1"), "{wg}");
+    assert!(!wg.contains("%3A%3A%2F0"), "no IPv6 allowedips: {wg}");
     assert!(wg.contains("publickey=") && wg.contains("address="), "{wg}");
     assert!(wg.contains("mtu=1280"), "{wg}");
 
@@ -935,7 +954,7 @@ async fn subscription_page_negotiation_and_geo_naming() {
         .contains("vireon-sara.conf"));
     for needle in ["[Interface]", "PrivateKey = ", "Address = 10.66.0.",
                    "DNS = 1.1.1.1", "MTU = 1280", "[Peer]", "PublicKey = ",
-                   "Endpoint = ", "AllowedIPs = 0.0.0.0/0, ::/0",
+                   "Endpoint = ", "AllowedIPs = 0.0.0.0/0",
                    "PersistentKeepalive = 25"] {
         assert!(r.text.contains(needle), "wg conf missing {needle}: {}", r.text);
     }
@@ -1011,7 +1030,7 @@ async fn health_check_shape_and_auth() {
     assert_eq!(r.body["test_type"], "tcp_connect");
     assert_eq!(r.body["timeout_seconds"], 3);
     let items = r.body["items"].as_array().unwrap();
-    assert_eq!(items.len(), 6);
+    assert_eq!(items.len(), 7);
     for item in items {
         // UDP protocols must not be TCP-probed (false offline).
         if matches!(item["protocol"].as_str(), Some("wireguard")) {
@@ -1034,7 +1053,7 @@ async fn health_check_shape_and_auth() {
     let r = call(&t.app, "GET", "/api/protocols/diagnostics", None, c, None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     let ditems = r.body["items"].as_array().unwrap();
-    assert_eq!(ditems.len(), 6);
+    assert_eq!(ditems.len(), 7);
     let hy2 = ditems.iter().find(|i| i["protocol"] == "wireguard").unwrap();
     assert!(hy2["last_checked"].as_i64().unwrap() > 0);
     assert_eq!(hy2["test_type"], "udp_icmp");
@@ -1064,7 +1083,9 @@ async fn inbounds_crud_config_and_sub_links() {
     let items = r.body["items"].as_array().unwrap();
     assert_eq!(items.len(), 5, "{items:?}");
     assert!(items.iter().any(|i| i["tag"] == "shadowsocks-ws"
-        && i["transport"] == "ws" && i["path"] == "/vireon-ss"));
+        && i["transport"] == "ws"
+        && i["path"].as_str().unwrap_or("").starts_with("/api/v1/")
+        && !i["path"].as_str().unwrap_or("").contains("vireon")));
     assert!(items.iter().any(|i| i["protocol"] == "shadowsocks" && i["enabled"] == true));
     // Create xhttp + reality inbounds
     let r = call(&t.app, "POST", "/api/inbounds",
@@ -1087,16 +1108,29 @@ async fn inbounds_crud_config_and_sub_links() {
     // Sub carries xhttp + reality + ss, no hysteria2
     let r = call_accept(&t.app, &format!("/sub/{token}"), "*/*").await;
     let decoded = String::from_utf8(B64.decode(r.text.trim()).unwrap()).unwrap();
-    assert!(decoded.contains("type=xhttp"), "{decoded}");
+    assert!(decoded.contains("type=xhttp") && decoded.contains("mode=auto"), "{decoded}");
     assert!(decoded.contains("security=reality") && decoded.contains("pbk=PUB"), "{decoded}");
     assert!(decoded.contains("ss://"), "{decoded}");
     assert!(!decoded.contains("hysteria2"), "{decoded}");
-    // Core configs
+    // Core configs: engine split — xray sidecar serves ONLY xhttp
+    // inbounds, sing-box serves the rest and reports xhttp under
+    // "sidecar" instead of failing the whole config.
     let r = call(&t.app, "GET", "/api/inbounds/config?engine=xray", None, c, None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-    assert!(r.text.contains("xhttpSettings") && r.text.contains("realitySettings"), "{}", r.text);
+    assert!(r.text.contains("xhttpSettings"), "{}", r.text);
+    assert!(!r.text.contains("realitySettings"), "xray sidecar is xhttp-only: {}", r.text);
+    assert_eq!(r.body["xray_required"], true);
+    let xibs = r.body["config"]["inbounds"].as_array().unwrap();
+    assert_eq!(xibs.len(), 1, "{xibs:?}");
+    assert_eq!(xibs[0]["tag"], "vless-xhttp");
+    assert_eq!(xibs[0]["streamSettings"]["xhttpSettings"]["mode"], "auto");
     let r = call(&t.app, "GET", "/api/inbounds/config?engine=singbox", None, c, None).await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST); // xhttp needs xray
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["xray_required"], true);
+    assert_eq!(r.body["sidecar"][0]["tag"], "vless-xhttp");
+    assert_eq!(r.body["sidecar"][0]["kind"], "xray");
+    assert!(!r.body["config"].to_string().contains("xhttp"),
+        "sing-box config must not carry xhttp: {}", r.text);
     // Disable + delete
     let r = call(&t.app, "PUT", &format!("/api/inbounds/{xid}"),
         Some(json!({"enabled": false})), c, s).await;
@@ -1173,6 +1207,95 @@ async fn ports_endpoint_conflict_and_user_inbound_selection() {
     let r = call_accept(&t.app, &format!("/sub/{token}"), "*/*").await;
     let decoded = String::from_utf8(B64.decode(r.text.trim()).unwrap()).unwrap();
     assert!(decoded.contains("vless://") && decoded.contains("ss://"), "{decoded}");
+}
+
+#[tokio::test]
+async fn domain_inbound_auto_443_and_nginx_routes() {
+    let t = test_app().await;
+    let (cookie, csrf) = setup_admin(&t.app).await;
+    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
+    call(&t.app, "PUT", "/api/settings",
+        Some(json!({"host": "panel.example.org"})), c, s).await;
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "domuser", "days": 30})), c, s).await;
+    let token = r.body["subscription_token"].as_str().unwrap().to_string();
+    // Domain mode: no port/path/host given -> auto internal port,
+    // unique path, host/SNI = panel domain, public 443.
+    let r = call(&t.app, "POST", "/api/inbounds",
+        Some(json!({"mode": "domain", "protocol": "vless",
+            "transport": "ws", "name": "auto"})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["extra"]["mode"], "domain");
+    assert_eq!(r.body["extra"]["public_port"], 443);
+    assert_eq!(r.body["extra"]["public_host"], "panel.example.org");
+    assert_eq!(r.body["host"], "panel.example.org");
+    assert_eq!(r.body["sni"], "panel.example.org");
+    let port1 = r.body["port"].as_i64().unwrap();
+    assert!((11001..=11999).contains(&port1), "{port1}");
+    let path1 = r.body["path"].as_str().unwrap().to_string();
+    assert!(path1.starts_with("/api/v1/"), "neutral Iran/DPI path expected: {path1}");
+    // Second domain inbound: different internal port + path, same 443.
+    let r = call(&t.app, "POST", "/api/inbounds",
+        Some(json!({"mode": "domain", "protocol": "trojan",
+            "transport": "xhttp"})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_ne!(r.body["port"].as_i64().unwrap(), port1);
+    assert_ne!(r.body["path"].as_str().unwrap(), path1);
+    // tcp/reality rejected in domain mode with honest error.
+    let r = call(&t.app, "POST", "/api/inbounds",
+        Some(json!({"mode": "domain", "protocol": "vless",
+            "transport": "tcp", "security": "reality"})), c, s).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    // nginx routes endpoint carries both, legacy routes untouched.
+    let r = call(&t.app, "GET", "/api/inbounds/nginx", None, c, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let conf = r.body["conf"].as_str().unwrap();
+    assert!(conf.contains(&format!("location = {path1}")), "{conf}");
+    assert!(conf.contains(&format!("proxy_pass http://127.0.0.1:{port1}")), "{conf}");
+    // Both new domain inbounds + the SS-WS bridge fallback route.
+    assert!(r.body["routes"].as_array().unwrap().len() >= 2, "{}", r.text);
+    // SS-WS bridge route is a neutral /api/v1/<random> path too,
+    // and no panel/admin/root location is exposed via the front.
+    assert!(conf.contains("location = /api/v1/"), "{conf}");
+    assert!(!conf.contains("/vireon-ss"), "{conf}");
+    assert!(!conf.contains("location /admin"), "{conf}");
+    assert!(!conf.contains("location / "), "{conf}");
+    // Subscription link for the auto inbound is domain:443 + path.
+    let r = call_accept(&t.app, &format!("/sub/{token}"), "*/*").await;
+    let decoded = String::from_utf8(B64.decode(r.text.trim()).unwrap()).unwrap();
+    assert!(decoded.contains("@panel.example.org:443"), "{decoded}");
+    assert!(decoded.contains(&path1.replace('/', "%2F")), "{decoded}");
+    // List exposes panel domain + front port for the form.
+    let r = call(&t.app, "GET", "/api/inbounds", None, c, None).await;
+    assert_eq!(r.body["domain"], "panel.example.org");
+    assert_eq!(r.body["front_port"], 443);
+    // Regression: manual/legacy create WITHOUT mode or public_port
+    // (httpupgrade on an internal port, domain host+path) must be
+    // normalised to domain:443, appear in nginx routes, and never
+    // leak its internal port into the subscription.
+    let r = call(&t.app, "POST", "/api/inbounds",
+        Some(json!({"tag": "vless-httpupgrade", "protocol": "vless",
+            "transport": "httpupgrade", "security": "tls", "port": 11012,
+            "path": "/vireon-vless-httpupgrade",
+            "host": "panel.example.org", "sni": "panel.example.org",
+            "extra": {}})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["extra"]["mode"], "domain", "{}", r.text);
+    assert_eq!(r.body["extra"]["public_port"], 443, "{}", r.text);
+    let hu_id = r.body["id"].as_i64().unwrap();
+    // Edit that clears public_port (empty form field) keeps 443.
+    let r = call(&t.app, "PUT", &format!("/api/inbounds/{hu_id}"),
+        Some(json!({"extra": {"public_port": null}})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["extra"]["public_port"], 443, "{}", r.text);
+    let r = call(&t.app, "GET", "/api/inbounds/nginx", None, c, None).await;
+    let conf = r.body["conf"].as_str().unwrap();
+    assert!(conf.contains("location = /vireon-vless-httpupgrade"), "{conf}");
+    assert!(conf.contains("proxy_pass http://127.0.0.1:11012"), "{conf}");
+    let r = call_accept(&t.app, &format!("/sub/{token}"), "*/*").await;
+    let decoded = String::from_utf8(B64.decode(r.text.trim()).unwrap()).unwrap();
+    assert!(decoded.contains("httpupgrade"), "{decoded}");
+    assert!(!decoded.contains(":11012"), "{decoded}");
 }
 
 // ---------- Stage 1+2: RBAC, operators, quota, lifecycle ----------
@@ -1354,28 +1477,43 @@ async fn operator_quota_credit_and_management() {
     let r = call(&t.app, "DELETE", &format!("/api/operators/{op_id}"), None, c, s).await;
     assert_eq!(r.status, StatusCode::CONFLICT);
 
-    // Credit expiry blocks create/extend/add-volume.
+    // Credit expiry blocks create/extend/add-volume — for the owning
+    // account whoever the actor is (owner cannot bypass it either).
     let past = vireon::now() - 3600;
     let op2 = make_operator(&t.app, c, s, json!({
         "username": "broke", "password": "password123", "role": "operator",
-        "credit_expires_at": past})).await;
+        "credit_expires_at": vireon::now() + 86400})).await;
     let op2_id = op2["id"].as_i64().unwrap();
-    let (cb, sb) = login_as(&t.app, "broke", "password123").await;
-    let r = call(&t.app, "POST", "/api/users",
-        Some(json!({"username": "x1", "volume_limit_bytes": 10})), Some(&cb), Some(&sb)).await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "credit-expired create: {}", r.text);
-    // Owner creates a user owned by the credit-expired operator.
+    // While credit is valid the owner can create for the operator.
     let r = call(&t.app, "POST", "/api/users",
         Some(json!({"username": "x1", "volume_limit_bytes": 10, "owner_admin_id": op2_id})), c, s).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     let x1 = r.body["id"].as_i64().unwrap();
     assert_eq!(r.body["owner_admin_id"], op2_id);
+    // Expire the credit, then every credit-consuming path is blocked.
+    let r = call(&t.app, "PUT", &format!("/api/operators/{op2_id}"),
+        Some(json!({"credit_expires_at": past})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let (cb, sb) = login_as(&t.app, "broke", "password123").await;
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "x2", "volume_limit_bytes": 10})), Some(&cb), Some(&sb)).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "credit-expired create: {}", r.text);
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "x2", "volume_limit_bytes": 10, "owner_admin_id": op2_id})), c, s).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN,
+        "owner create for credit-expired operator must not bypass: {}", r.text);
     let r = call(&t.app, "POST", &format!("/api/users/{x1}/extend"),
         Some(json!({"days": 5})), Some(&cb), Some(&sb)).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "credit-expired extend");
+    let r = call(&t.app, "POST", &format!("/api/users/{x1}/extend"),
+        Some(json!({"days": 5})), c, s).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "owner extend must not bypass credit");
     let r = call(&t.app, "POST", &format!("/api/users/{x1}/add-volume"),
         Some(json!({"volume_bytes": 10})), Some(&cb), Some(&sb)).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "credit-expired add-volume");
+    let r = call(&t.app, "POST", &format!("/api/users/{x1}/add-volume"),
+        Some(json!({"volume_bytes": 10})), c, s).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "owner add-volume must not bypass credit");
 
     // Reset password forces re-login; disable blocks login + session.
     let r = call(&t.app, "POST", &format!("/api/operators/{op2_id}/reset-password"),
@@ -2316,4 +2454,506 @@ async fn speedtest_auth_start_and_cooldown() {
     }
     assert!(done, "speed test job did not finish");
     std::env::remove_var("VIREON_SPEEDTEST_HOST");
+}
+
+#[tokio::test]
+async fn wg_awg_audit_active_peers_admin_only_collision_maintenance() {
+    let t = test_app().await;
+    let (cookie, csrf) = setup_admin(&t.app).await;
+    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
+    let now = vireon::now();
+    // One truly-active user plus every inactive flavour.
+    for (name, body) in [
+        ("active1", json!({"username": "active1", "days": 30})),
+        ("notstarted", json!({"username": "notstarted",
+                              "start_at": now + 86_400, "days": 30})),
+        ("expired1", json!({"username": "expired1",
+                            "expires_at": now - 60})),
+        ("full1", json!({"username": "full1", "volume_limit_bytes": 100})),
+        ("disabled1", json!({"username": "disabled1", "days": 30})),
+    ] {
+        let r = call(&t.app, "POST", "/api/users", Some(body), c, s).await;
+        assert_eq!(r.status, StatusCode::OK, "{name}: {}", r.text);
+        if name == "disabled1" {
+            let id = r.body["id"].as_i64().unwrap();
+            call(&t.app, "POST", &format!("/api/users/{id}/disable"),
+                 None, c, s).await;
+        }
+        if name == "full1" {
+            let id = r.body["id"].as_i64().unwrap();
+            let pool = t.state.pool().await;
+            sqlx::query("UPDATE users SET upload_bytes=100 WHERE id=?")
+                .bind(id).execute(&pool).await.unwrap();
+        }
+    }
+
+    // Core config carries the WG endpoint with ONLY the active peer.
+    let r = call(&t.app, "GET", "/api/inbounds/config?engine=singbox",
+                 None, c, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let eps = r.body["config"]["endpoints"].as_array().unwrap();
+    assert_eq!(eps.len(), 1, "{eps:?}");
+    assert_eq!(eps[0]["type"], "wireguard");
+    assert_eq!(eps[0]["address"][0], "10.66.0.1/16");
+    assert_eq!(B64.decode(eps[0]["private_key"].as_str().unwrap())
+        .unwrap().len(), 32);
+    let peers = eps[0]["peers"].as_array().unwrap();
+    assert_eq!(peers.len(), 1, "only truly-active peer: {peers:?}");
+    // Inbound users are active-only too.
+    for ib in r.body["config"]["inbounds"].as_array().unwrap() {
+        let names: Vec<&str> = ib["users"].as_array().map(|us| us.iter()
+            .filter_map(|u| u["name"].as_str()).collect())
+            .unwrap_or_default();
+        assert_eq!(names, ["active1"], "{ib}");
+    }
+    // Server-config agrees (same peer list), AWG conf too.
+    let r = call(&t.app, "PUT", "/api/protocols/wireguard",
+        Some(json!({"settings": {"awg_enabled": true, "awg_port": 25410}})),
+        c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = call(&t.app, "GET", "/api/protocols/wireguard/server-config",
+                 None, c, None).await;
+    assert_eq!(r.body["config"]["peers"].as_array().unwrap().len(), 1);
+    let awg = r.body["awg_config"].as_str().unwrap();
+    assert_eq!(awg.matches("[Peer]").count(), 1, "{awg}");
+    assert!(awg.contains("ListenPort = 25410"), "{awg}");
+
+    // AWG/WG port collision rejected both ways.
+    let wg_port = r.body["config"]["listen_port"].as_i64().unwrap();
+    let r = call(&t.app, "PUT", "/api/protocols/wireguard",
+        Some(json!({"settings": {"awg_port": wg_port}})), c, s).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    let r = call(&t.app, "PUT", "/api/settings",
+        Some(json!({"ports": {"wireguard": 25410}})), c, s).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+
+    // Operator/viewer never get real core configs.
+    make_operator(&t.app, c, s, json!({"username": "opwg",
+        "password": "password123", "role": "operator"})).await;
+    let (oc, _os) = login_as(&t.app, "opwg", "password123").await;
+    for uri in ["/api/protocols/wireguard/server-config",
+                "/api/protocols/mtproto/server-config",
+                "/api/inbounds/config?engine=singbox"] {
+        let r = call(&t.app, "GET", uri, None, Some(&oc), None).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{uri}: {}", r.text);
+    }
+
+    // Corrupt extra_json is a hard error, not an empty peer.
+    {
+        let pool = t.state.pool().await;
+        sqlx::query("UPDATE user_protocols SET extra_json='{corrupt' \
+                     WHERE protocol='wireguard' AND user_id=\
+                     (SELECT id FROM users WHERE username='active1')")
+            .execute(&pool).await.unwrap();
+    }
+    let r = call(&t.app, "GET", "/api/inbounds/config?engine=singbox",
+                 None, c, None).await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.text);
+    assert!(r.text.contains("corrupt extra_json"), "{}", r.text);
+    {
+        // Restore a valid peer extra (duplicate-IP rejection is unit
+        // tested); keep the same address the user was issued.
+        let pool = t.state.pool().await;
+        let extra = json!({"public_key":
+            "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=",
+            "address": "10.66.0.3/32"}).to_string();
+        sqlx::query("UPDATE user_protocols SET extra_json=? \
+                     WHERE protocol='wireguard' AND user_id=\
+                     (SELECT id FROM users WHERE username='active1')")
+            .bind(extra).execute(&pool).await.unwrap();
+    }
+
+    // Hourly maintenance pass auto-disables expired + volume users
+    // (not not-started, not already-disabled, not active).
+    let r = call(&t.app, "POST", "/api/settings/maintenance",
+                 Some(json!({})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["users_disabled"]["disabled"], 2, "{}", r.text);
+    assert_eq!(r.body["users_disabled"]["expired"], 1);
+    assert_eq!(r.body["users_disabled"]["volume_exceeded"], 1);
+    for (name, want) in [("active1", "active"),
+                         ("notstarted", "not_started"),
+                         ("expired1", "disabled"),
+                         ("full1", "disabled")] {
+        let r = call(&t.app, "GET",
+                     &format!("/api/users?search={name}"), None, c, None).await;
+        assert_eq!(r.body["items"][0]["status"], want, "{name}: {}", r.text);
+    }
+    // Idempotent second pass.
+    let r = call(&t.app, "POST", "/api/settings/maintenance",
+                 Some(json!({})), c, s).await;
+    assert_eq!(r.body["users_disabled"]["disabled"], 0);
+}
+
+// ---------- concurrency / validation / disconnect / logs ----------
+
+#[tokio::test]
+async fn quota_concurrency_first_admin_and_atomic_extend_volume() {
+    // Concurrent first-admin setup: exactly one owner is created.
+    let t = test_app().await;
+    let (r1, r2) = tokio::join!(
+        call(&t.app, "POST", "/api/auth/setup",
+            Some(json!({"username": "admin", "password": "password123"})), None, None),
+        call(&t.app, "POST", "/api/auth/setup",
+            Some(json!({"username": "admin2", "password": "password123"})), None, None),
+    );
+    let mut statuses = vec![r1.status, r2.status];
+    statuses.sort();
+    assert_eq!(statuses, vec![StatusCode::OK, StatusCode::CONFLICT],
+        "exactly one first admin: {} / {}", r1.text, r2.text);
+    let winner = if r1.status == StatusCode::OK { &r1 } else { &r2 };
+    let cookie = session_cookie(winner);
+    let csrf = winner.body["csrf_token"].as_str().unwrap().to_string();
+    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
+
+    // Concurrent creates racing for one quota slot: exactly one wins.
+    let op = make_operator(&t.app, c, s, json!({
+        "username": "racer", "password": "password123", "role": "operator",
+        "quota_volume_bytes": 1000, "quota_users": 10})).await;
+    let op_id = op["id"].as_i64().unwrap();
+    let (co, so) = login_as(&t.app, "racer", "password123").await;
+    let (co, so) = (Some(co.as_str()), Some(so.as_str()));
+    let (r1, r2) = tokio::join!(
+        call(&t.app, "POST", "/api/users",
+            Some(json!({"username": "race1", "volume_limit_bytes": 600})), co, so),
+        call(&t.app, "POST", "/api/users",
+            Some(json!({"username": "race2", "volume_limit_bytes": 600})), co, so),
+    );
+    let mut statuses = vec![r1.status, r2.status];
+    statuses.sort();
+    assert_eq!(statuses, vec![StatusCode::OK, StatusCode::FORBIDDEN],
+        "quota race: {} / {}", r1.text, r2.text);
+    let r = call(&t.app, "GET", &format!("/api/operators/{op_id}"), None, c, None).await;
+    assert_eq!(r.body["allocated_volume_bytes"], 600);
+    assert_eq!(r.body["user_count"], 1);
+
+    // Concurrent extends stack atomically (+10d twice = +20d).
+    let exp0 = vireon::now() + 30 * 86400;
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "stacker", "expires_at": exp0,
+                    "volume_limit_bytes": 1000})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let uid = r.body["id"].as_i64().unwrap();
+    let extend_uri = format!("/api/users/{uid}/extend");
+    let (r1, r2) = tokio::join!(
+        call(&t.app, "POST", &extend_uri, Some(json!({"days": 10})), c, s),
+        call(&t.app, "POST", &extend_uri, Some(json!({"days": 10})), c, s),
+    );
+    assert_eq!(r1.status, StatusCode::OK, "{}", r1.text);
+    assert_eq!(r2.status, StatusCode::OK, "{}", r2.text);
+    let r = call(&t.app, "GET", &format!("/api/users/{uid}"), None, c, None).await;
+    assert_eq!(r.body["expires_at"].as_i64().unwrap(), exp0 + 20 * 86400,
+        "extends must stack, not overwrite");
+    // Concurrent add-volume stacks too.
+    let addvol_uri = format!("/api/users/{uid}/add-volume");
+    let (r1, r2) = tokio::join!(
+        call(&t.app, "POST", &addvol_uri, Some(json!({"volume_bytes": 500})), c, s),
+        call(&t.app, "POST", &addvol_uri, Some(json!({"volume_bytes": 500})), c, s),
+    );
+    assert_eq!(r1.status, StatusCode::OK, "{}", r1.text);
+    assert_eq!(r2.status, StatusCode::OK, "{}", r2.text);
+    let r = call(&t.app, "GET", &format!("/api/users/{uid}"), None, c, None).await;
+    assert_eq!(r.body["volume_limit_bytes"], 2000);
+}
+
+#[tokio::test]
+async fn validation_negative_volume_case_note_password_window_inbounds() {
+    let t = test_app().await;
+    let (cookie, csrf) = setup_admin(&t.app).await;
+    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
+
+    // Negative volume is an error, never clamped to unlimited.
+    for body in [json!({"username": "neg1", "volume_limit_bytes": -1}),
+                 json!({"username": "neg2", "volume_bytes": -100}),
+                 json!({"username": "neg3", "volume_gb": -1.5})] {
+        let r = call(&t.app, "POST", "/api/users", Some(body), c, s).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    }
+    let r = call(&t.app, "GET", "/api/users?search=neg", None, c, None).await;
+    assert_eq!(r.body["total"], 0, "no negative-volume user created");
+
+    // Case-insensitive username uniqueness (users and operators).
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "Alice"})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let alice = r.body["id"].as_i64().unwrap();
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "alice"})), c, s).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "case duplicate: {}", r.text);
+    let r = call(&t.app, "PUT", &format!("/api/users/{alice}"),
+        Some(json!({"volume_limit_bytes": -5})), c, s).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "negative update volume");
+
+    // Note length + start<expiry on create and update.
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "notey", "note": "x".repeat(1001)})), c, s).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "note too long");
+    let now = vireon::now();
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "window", "start_at": now + 86400,
+                    "expires_at": now + 3600})), c, s).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "start>=expiry create");
+    let r = call(&t.app, "PUT", &format!("/api/users/{alice}"),
+        Some(json!({"start_at": now + 86400, "expires_at": now + 3600})), c, s).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "start>=expiry update");
+
+    // Password length cap for operators.
+    let r = call(&t.app, "POST", "/api/operators",
+        Some(json!({"username": "longpw", "password": "x".repeat(257),
+                    "role": "operator"})), c, s).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "password too long: {}", r.text);
+    let _op = make_operator(&t.app, c, s, json!({
+        "username": "CaseOp", "password": "password123", "role": "operator"})).await;
+    let r = call(&t.app, "POST", "/api/operators",
+        Some(json!({"username": "caseop", "password": "password123",
+                    "role": "operator"})), c, s).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "operator case duplicate");
+    // Login is case-insensitive too.
+    let _ = login_as(&t.app, "caseop", "password123").await;
+
+    // Inbound selection: validate before delete — a bad id leaves the
+    // previous selection (and the whole update) untouched.
+    let r = call(&t.app, "GET", "/api/inbounds", None, c, None).await;
+    let inbound_id = r.body["items"][0]["id"].as_i64()
+        .expect("seeded inbound exists");
+    let r = call(&t.app, "PUT", &format!("/api/users/{alice}"),
+        Some(json!({"inbound_ids": [inbound_id]})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["inbound_ids"], json!([inbound_id]));
+    let r = call(&t.app, "PUT", &format!("/api/users/{alice}"),
+        Some(json!({"note": "must not stick", "inbound_ids": [inbound_id, 999999]})),
+        c, s).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "bad inbound: {}", r.text);
+    let r = call(&t.app, "GET", &format!("/api/users/{alice}"), None, c, None).await;
+    assert_eq!(r.body["inbound_ids"], json!([inbound_id]),
+        "selection unchanged after failed update");
+    assert_ne!(r.body["note"], "must not stick", "update rolled back");
+    // Create with a bad inbound creates nothing.
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "badib", "inbound_ids": [999999]})), c, s).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = call(&t.app, "GET", "/api/users?search=badib", None, c, None).await;
+    assert_eq!(r.body["total"], 0);
+}
+
+#[tokio::test]
+async fn block_disable_delete_disconnect_lifecycle_and_tombstone() {
+    let t = test_app().await;
+    let (cookie, csrf) = setup_admin(&t.app).await;
+    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
+    let token = rotate_telemetry_token(&t.app, c, s).await;
+    let now = vireon::now();
+    let ingest = |conns: Value| {
+        let app = t.app.clone(); let token = token.clone();
+        async move { call_ingest(&app, "/api/telemetry/ingest",
+            json!({"connections": conns}), Some(&token)).await }
+    };
+    let conn_of = |body: &Value, ext: &str| body["items"].as_array().unwrap().iter()
+        .find(|x| x["external_id"] == ext).cloned();
+
+    // Dashboard freshness: stale before any ingest.
+    let r = call(&t.app, "GET", "/api/dashboard", None, c, None).await;
+    assert!(r.body["generated_at"].as_i64().unwrap() >= now);
+    assert_eq!(r.body["ingest_stale"], true);
+    assert_eq!(r.body["last_ingest_at"], Value::Null);
+
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "victim"})), c, s).await;
+    let victim = r.body["id"].as_i64().unwrap();
+    let r = ingest(json!([{"external_id": "v1", "username": "victim",
+        "ip": "203.0.113.7", "protocol": "vless", "last_seen_at": now,
+        "upload_delta": 10, "download_delta": 10}])).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["ingest_stale"], false);
+    let r = call(&t.app, "GET", "/api/dashboard", None, c, None).await;
+    assert_eq!(r.body["ingest_stale"], false);
+    assert!(r.body["last_ingest_at"].as_i64().is_some());
+
+    // Disable enqueues a pending disconnect for the live connection.
+    let r = call(&t.app, "POST", &format!("/api/users/{victim}/disable"),
+        None, c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["disconnect_enqueued"], 1);
+    assert_eq!(r.body["disconnect_pending"], 1);
+    let r = call(&t.app, "GET", "/api/connections?status=disconnect_pending",
+        None, c, None).await;
+    let conn = conn_of(&r.body, "v1").expect("pending conn listed");
+    assert_eq!(conn["disconnect_status"], "pending");
+    assert_eq!(conn["disconnect_reason"], "disabled");
+    // Agent sees it in the disconnect list.
+    let r = ingest(json!([])).await;
+    assert!(r.body["disconnect"].as_array().unwrap().iter()
+        .any(|d| d["external_id"] == "v1" && d["reason"] == "disabled"),
+        "{}", r.text);
+    // Agent reports failure: status failed, still retried next ingest.
+    let r = call_ingest(&t.app, "/api/telemetry/ack",
+        json!({"acks": [{"external_id": "v1", "status": "failed",
+                         "error": "clash delete refused"}]}), Some(&token)).await;
+    assert_eq!(r.body["failed"], 1, "{}", r.text);
+    let r = call(&t.app, "GET", "/api/connections?status=disconnect_failed",
+        None, c, None).await;
+    let conn = conn_of(&r.body, "v1").expect("failed conn listed");
+    assert_eq!(conn["disconnect_status"], "failed");
+    assert!(conn["disconnect_last_error"].as_str().unwrap().contains("clash"));
+    assert!(conn["disconnect_attempts"].as_i64().unwrap() >= 1);
+    let r = ingest(json!([])).await;
+    assert!(r.body["disconnect"].as_array().unwrap().iter()
+        .any(|d| d["external_id"] == "v1" && d["disconnect_status"] == "failed"),
+        "failed disconnect retried: {}", r.text);
+    // Re-enabling cancels the pending/failed block disconnect.
+    let r = call(&t.app, "POST", &format!("/api/users/{victim}/enable"),
+        None, c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = call(&t.app, "GET", "/api/connections?status=all", None, c, None).await;
+    let conn = conn_of(&r.body, "v1").unwrap();
+    assert_eq!(conn["disconnect_status"], "none");
+    let r = ingest(json!([])).await;
+    assert!(!r.body["disconnect"].as_array().unwrap().iter()
+        .any(|d| d["external_id"] == "v1"), "cancelled disconnect not listed");
+
+    // Expiry block: expired user's live conn enqueued as expired;
+    // extending cancels it.
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "oldtimer", "expires_at": now - 60})), c, s).await;
+    let oldtimer = r.body["id"].as_i64().unwrap();
+    let r = ingest(json!([{"external_id": "o1", "username": "oldtimer",
+        "ip": "203.0.113.8", "protocol": "trojan", "last_seen_at": now}])).await;
+    assert!(r.body["disconnect"].as_array().unwrap().iter()
+        .any(|d| d["external_id"] == "o1" && d["reason"] == "expired"), "{}", r.text);
+    let r = call(&t.app, "POST", &format!("/api/users/{oldtimer}/extend"),
+        Some(json!({"days": 30})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = ingest(json!([])).await;
+    assert!(!r.body["disconnect"].as_array().unwrap().iter()
+        .any(|d| d["external_id"] == "o1"), "extend cancels expiry disconnect");
+
+    // Delete: tombstone + pending user_deleted until ack.
+    let r = call(&t.app, "DELETE", &format!("/api/users/{victim}"), None, c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["tombstone"], true);
+    assert_eq!(r.body["disconnect_pending"], 1);
+    let r = ingest(json!([])).await;
+    assert!(r.body["disconnect"].as_array().unwrap().iter()
+        .any(|d| d["external_id"] == "v1" && d["reason"] == "user_deleted"),
+        "{}", r.text);
+    assert!(r.body["tombstones"].as_array().unwrap().iter()
+        .any(|x| x["username"] == "victim" && x["status"] == "pending"),
+        "tombstone reported: {}", r.text);
+    let r = call(&t.app, "GET", "/api/connections?status=tombstone", None, c, None).await;
+    let conn = conn_of(&r.body, "v1").expect("tombstone conn listed");
+    assert_eq!(conn["tombstone"], true);
+    assert_eq!(conn["disconnect_status"], "pending");
+    // Deleted user still connecting is tracked as tombstone, not lost.
+    let r = ingest(json!([{"external_id": "v2", "username": "victim",
+        "ip": "203.0.113.9", "protocol": "vless", "last_seen_at": now}])).await;
+    assert_eq!(r.body["accepted"], 1, "{}", r.text);
+    assert!(r.body["disconnect"].as_array().unwrap().iter()
+        .any(|d| d["external_id"] == "v2" && d["reason"] == "user_deleted"));
+    // Ack both: disconnect acked, tombstone settles.
+    let r = call_ingest(&t.app, "/api/telemetry/ack",
+        json!({"external_ids": ["v1", "v2"]}), Some(&token)).await;
+    assert_eq!(r.body["acked"], 2, "{}", r.text);
+    assert!(r.body["tombstones_acked"].as_u64().unwrap() >= 1);
+    let r = call(&t.app, "GET", "/api/connections?status=disconnect_acked",
+        None, c, None).await;
+    assert!(conn_of(&r.body, "v1").is_some());
+    let r = ingest(json!([])).await;
+    assert!(!r.body["tombstones"].as_array().unwrap().iter()
+        .any(|x| x["username"] == "victim"), "tombstone settled after ack");
+
+    // Delete with no live connections: tombstone persists until the
+    // agent explicitly acks the username.
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "ghostuser"})), c, s).await;
+    let ghost = r.body["id"].as_i64().unwrap();
+    let r = call(&t.app, "DELETE", &format!("/api/users/{ghost}"), None, c, s).await;
+    assert_eq!(r.body["disconnect_pending"], 0);
+    let r = ingest(json!([])).await;
+    assert!(r.body["tombstones"].as_array().unwrap().iter()
+        .any(|x| x["username"] == "ghostuser"), "tombstone persists: {}", r.text);
+    let r = call_ingest(&t.app, "/api/telemetry/ack",
+        json!({"tombstone_usernames": ["ghostuser"]}), Some(&token)).await;
+    assert_eq!(r.body["tombstones_acked"], 1, "{}", r.text);
+    let r = ingest(json!([])).await;
+    assert!(!r.body["tombstones"].as_array().unwrap().iter()
+        .any(|x| x["username"] == "ghostuser"));
+}
+
+#[tokio::test]
+async fn agent_report_idempotency_and_structured_logs() {
+    let t = test_app().await;
+    let (cookie, csrf) = setup_admin(&t.app).await;
+    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
+    let token = rotate_telemetry_token(&t.app, c, s).await;
+    let now = vireon::now();
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "metered"})), c, s).await;
+    let uid = r.body["id"].as_i64().unwrap();
+
+    let report = json!({"report_id": "agent-report-0001", "connections": [
+        {"external_id": "m1", "username": "metered", "ip": "203.0.113.7",
+         "protocol": "vless", "last_seen_at": now,
+         "upload_delta": 1000, "download_delta": 2000}]});
+    let r = call_ingest(&t.app, "/api/telemetry/ingest", report.clone(), Some(&token)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["duplicate"], false);
+    // Replay: same id + payload -> duplicate, deltas not re-applied.
+    let r = call_ingest(&t.app, "/api/telemetry/ingest", report.clone(), Some(&token)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["duplicate"], true);
+    assert_eq!(r.body["accepted"], 1);
+    let r = call(&t.app, "GET", &format!("/api/users/{uid}"), None, c, None).await;
+    assert_eq!(r.body["upload_bytes"], 1000, "delta applied exactly once");
+    assert_eq!(r.body["download_bytes"], 2000);
+    // Same id, different payload -> 409.
+    let mut other = report.clone();
+    other["connections"][0]["upload_delta"] = json!(9999);
+    let r = call_ingest(&t.app, "/api/telemetry/ingest", other, Some(&token)).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text);
+    // Invalid report id -> 400.
+    let r = call_ingest(&t.app, "/api/telemetry/ingest",
+        json!({"report_id": "x", "connections": []}), Some(&token)).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    // Ack idempotency.
+    let ack_body = json!({"report_id": "agent-ack-0001", "external_ids": ["m1"]});
+    let r = call_ingest(&t.app, "/api/telemetry/ack", ack_body.clone(), Some(&token)).await;
+    assert_eq!(r.body["acked"], 1);
+    assert_eq!(r.body["duplicate"], false);
+    let r = call_ingest(&t.app, "/api/telemetry/ack", ack_body, Some(&token)).await;
+    assert_eq!(r.body["duplicate"], true);
+    assert_eq!(r.body["acked"], 1);
+
+    // Structured logs: request log + domain events, filterable.
+    let r = call(&t.app, "POST", &format!("/api/users/{uid}/disable"), None, c, s).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = call(&t.app, "GET", "/api/logs?level=WARN&service=users&user=metered",
+        None, c, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.body["items"].as_array().unwrap().iter()
+        .any(|l| l["event"] == "user_disabled" && l["level"] == "WARN"),
+        "filtered log: {}", r.text);
+    let r = call(&t.app, "GET", "/api/logs?service=http&q=/api/users", None, c, None).await;
+    assert!(r.body["items"].as_array().unwrap().iter()
+        .any(|l| l["event"] == "http_request" && l["path"] == "/api/users"),
+        "request log: {}", r.text);
+    let r = call(&t.app, "GET", "/api/logs?level=CRITICAL", None, c, None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = call(&t.app, "GET", "/api/logs?level=bogus", None, c, None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    // Operators/viewers cannot read structured logs.
+    let _op = make_operator(&t.app, c, s, json!({
+        "username": "logop", "password": "password123", "role": "operator"})).await;
+    let (co, _so) = login_as(&t.app, "logop", "password123").await;
+    let r = call(&t.app, "GET", "/api/logs", None, Some(&co), None).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+
+    // Audit failure is not silent: with the audit table gone, a
+    // mutation that must audit rolls back instead of committing.
+    let pool = t.state.pool().await;
+    sqlx::query("DROP TABLE audit_log").execute(&pool).await.unwrap();
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "noaudit"})), c, s).await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.text);
+    let r = call(&t.app, "GET", "/api/users?search=noaudit", None, c, None).await;
+    assert_eq!(r.body["total"], 0, "mutation rolled back without audit");
 }

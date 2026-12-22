@@ -1,0 +1,84 @@
+# Vireon single-port direct front (example template).
+#
+# All domain-mode transports (ws / httpupgrade / grpc / xhttp /
+# Shadowsocks-WS) share ONE allocated TCP port on the owner's own
+# domain; nginx terminates TLS and routes by path. WireGuard/AmneziaWG
+# keep the UDP side of allocated ports; neither is handled here.
+#
+# TWO MODES - pick one:
+#   Mode A (front alone, as written below): both server blocks listen
+#     directly on the allocated front port (example 25235). MTProto
+#     keeps its own separate port. Use only when that MTProto port
+#     really passes raw TCP from outside.
+#   Mode B (MTProto-shared front): measured live 2026-12-22, the
+#     primary allocated port on Altare does NOT pass raw TCP, so
+#     MTProto on its own port was unreachable. In mode B the stream
+#     template installer/nginx-front-stream.conf.example owns the
+#     public front port and splits by SNI (MTProto FakeTLS SNI -> mtg
+#     on loopback, default -> here), and BOTH server blocks below
+#     listen loopback-only instead (example 127.0.0.1:25236 - change
+#     both listen lines, keep default_server on the reject block).
+#     Panel MTProto settings must then point at the front:
+#     proto_mtproto_host = front domain, port_mtproto = front port.
+#     See the stream template header for the full checklist.
+#
+# Replace the placeholders, then include this file from the nginx
+# http context (e.g. sites-enabled). On nginx >= 1.25.1 replace
+# "listen <port> ssl http2;" with "listen <port> ssl;" + "http2 on;".
+#
+# IMPORTANT - generated routes are the single source of truth:
+# the server block below includes vireon-routes.conf, which the panel
+# regenerates (GET /api/inbounds/nginx, applied by the panel itself or
+# scripts/sync_nginx_routes.py) for EVERY enabled domain inbound.
+# Do NOT add static per-inbound locations here: a static copy of a
+# generated path makes nginx reject the whole config (duplicate
+# location) or, worse, silently shadows the generated route with a
+# stale upstream. New inbounds need no edit to this file - they appear
+# in the generated routes automatically. (Live lesson 2026-12-22:
+# hand-written static locations covered only the original inbounds,
+# so newly created vmess/trojan transports fell through to the decoy
+# and showed no ping.)
+#
+# grpc/xhttp generated locations are prefix matches on purpose:
+# clients append sub-paths (/<serviceName>/Tun, xhttp sessions), so an
+# exact "location =" would never match the real request.
+
+# Probe rate-limit zone (this file is included in http context).
+limit_req_zone $binary_remote_addr zone=vireon_probe:10m rate=10r/s;
+
+# Unknown SNI: reject the handshake, reveal nothing.
+# Mode B: listen 127.0.0.1:25236 ssl default_server; (loopback only,
+# the stream template owns the public port - see header).
+server {
+    listen 25235 ssl default_server;
+    server_name _;
+    ssl_reject_handshake on;
+}
+
+server {
+    # Mode B: listen 127.0.0.1:25236 ssl http2; (loopback only).
+    listen 25235 ssl http2;
+    server_name vireon.example.com;
+
+    ssl_certificate     /opt/vireon/tls/vireon.example.com.crt;
+    ssl_certificate_key /opt/vireon/tls/vireon.example.com.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+
+    client_max_body_size 0;
+    server_tokens off;
+    root /opt/vireon/decoy;
+
+    # Generated inbound routes (ws/httpupgrade/grpc/xhttp/SS-WS).
+    # Create this file empty before the first nginx -t; the panel /
+    # sync watcher fills it. This include is the ONLY place inbound
+    # locations come from - no static duplicates in this block.
+    include /opt/vireon/nginx/vireon-routes.conf;
+
+    # Decoy fallback: unknown paths look like a plain static site.
+    # No panel/admin/API is reachable on the front hostname/port.
+    location / {
+        limit_req zone=vireon_probe burst=20 nodelay;
+        try_files $uri $uri/ /index.html;
+    }
+}

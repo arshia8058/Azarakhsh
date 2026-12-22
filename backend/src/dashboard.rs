@@ -161,6 +161,17 @@ pub async fn dashboard(State(state): State<AppState>, Extension(ctx): Extension<
     servers::enrich_stats(&pool, &mut stats).await;
     let services = servers::services_json(&state).await;
     let (online_users, active_connections) = telemetry::online_counts(&pool, &ctx).await;
+    let last_ingest_at = telemetry::last_ingest_at(&pool).await;
+    let ingest_stale = telemetry::ingest_is_stale(last_ingest_at, t);
+    if ingest_stale && ctx.is_full() {
+        alerts.push(json!({"type": "telemetry_stale",
+            "last_ingest_at": last_ingest_at,
+            "message": match last_ingest_at {
+                Some(last) => format!(
+                    "core agent telemetry is stale (last report {}s ago)", t - last),
+                None => "core agent has never reported telemetry".to_string(),
+            }}));
+    }
     // Host alerts (disk/RAM/TLS/core) only for non-operator roles;
     // operators get their scoped user alerts + online counts.
     if !ctx.is_operator() {
@@ -201,6 +212,10 @@ pub async fn dashboard(State(state): State<AppState>, Extension(ctx): Extension<
         }
     }
     Ok(Json(json!({
+        "generated_at": t,
+        "last_ingest_at": last_ingest_at,
+        "ingest_stale": ingest_stale,
+        "ingest_age_seconds": last_ingest_at.map(|l| (t - l).max(0)),
         "role": ctx.role,
         "users": {"total": total, "active": active, "enabled": enabled,
                   "disabled": disabled, "expired": expired, "not_started": not_started,

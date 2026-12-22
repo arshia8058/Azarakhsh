@@ -1,0 +1,74 @@
+# Vireon MTProto-shared front (example template) - nginx STREAM context.
+#
+# WHY THIS EXISTS (measured live 2026-12-22): on some hosts (Altare)
+# the primary allocated port does NOT pass raw TCP from outside, so
+# MTProto (mtg, raw TCP) on its own allocated port is unreachable
+# even though the core is healthy. The fix is to share the ONE
+# allocated TCP port that does pass traffic - the single-port direct
+# front port - between the HTTPS front and MTProto, split by TLS SNI:
+#
+#   client -> <front-port> (this stream server, ssl_preread)
+#     SNI = MTProto FakeTLS SNI  -> mtg on loopback
+#     anything else (default)    -> HTTPS front blocks on loopback
+#
+# Telegram's FakeTLS handshake carries the configured SNI
+# (proto_mtproto_sni) in cleartext, so ssl_preread can route it
+# without terminating TLS; mtg still does its own FakeTLS handling.
+# Front-domain clients carry the front SNI (or an unknown one) and
+# fall to the default branch, where the http front blocks terminate
+# TLS as before (generated routes + decoy + reject-handshake).
+#
+# HOW TO USE - mode B of installer/nginx-front.conf.example:
+#   1. In the http front template, change BOTH server blocks to
+#      listen loopback-only (example: 127.0.0.1:25236).
+#   2. Include THIS file from the nginx stream {} context - NOT from
+#      http {} and NOT from sites-enabled. In nginx.conf:
+#          stream {
+#              include /opt/vireon/nginx/nginx-front-stream.conf;
+#          }
+#      Requires the stream module with ssl_preread
+#      (ngx_stream_ssl_preread_module; stock on Debian/Ubuntu nginx).
+#   3. Run mtg on a loopback-only port (example 127.0.0.1:8446):
+#      set bind-to = "127.0.0.1:<mtg-port>" in the mtg TOML. CAUTION:
+#      the panel-generated mtg_config_toml binds 0.0.0.0:<port_mtproto>;
+#      in shared mode port_mtproto is the PUBLIC front port (see 4),
+#      so do NOT copy that bind-to verbatim - it would collide with
+#      this stream listener. Override bind-to to the loopback port.
+#   4. Point the panel MTProto settings at the front, so subscription
+#      tg://proxy links use the front domain + front port:
+#          proto_mtproto_host = <front domain, e.g. vireon.example.com>
+#          port_mtproto       = <front port, e.g. 25235>
+#          proto_mtproto_sni  = <FakeTLS SNI below, must match exactly>
+#      (proto_mtproto_host empty falls back to the global host
+#      setting; the shared secret proto_mtproto_secret is unchanged.)
+#      Then users must refresh their subscription to get the new link.
+#
+# WARNING - no PROXY protocol: do NOT add "proxy_protocol on;" here
+# and do not expect mtg to parse a PROXY header - mtg rejects it and
+# the FakeTLS handshake breaks. The split is SNI-only, byte-transparent.
+#
+# Replace every placeholder below: the FakeTLS SNI, the mtg loopback
+# port, the loopback front port (must match mode B listens in the
+# http template) and the public front port.
+#
+# Verification status (2026-12-22): front configs verified still
+# working through this split and the mtg branch verified via its
+# TLS-fronting certificate; the authenticated FakeTLS handshake from
+# a real Telegram client was NOT yet phone-verified at that date.
+
+map $ssl_preread_server_name $vireon_front_upstream {
+    # MTProto FakeTLS SNI (= proto_mtproto_sni) -> mtg on loopback.
+    mtproto-sni.example.com   127.0.0.1:8446;
+    # Front domain + unknown SNI -> HTTPS front blocks on loopback
+    # (mode B listens in installer/nginx-front.conf.example; the
+    # unknown-SNI block there still rejects the handshake).
+    default                   127.0.0.1:25236;
+}
+
+server {
+    # The ONE public allocated TCP port (the direct-front port).
+    listen 25235;
+    ssl_preread on;
+    proxy_pass $vireon_front_upstream;
+    # No proxy_protocol here - mtg rejects it (see header).
+}

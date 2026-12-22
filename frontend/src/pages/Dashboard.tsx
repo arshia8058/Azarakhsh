@@ -1,6 +1,6 @@
 import { api, unwrap, listOf, pick, num, fmtBytes, fmtDate, fmtRate } from '../lib/api';
 import { useI18n } from '../lib/i18n';
-import { Badge, Card, Empty, ErrorBox, Progress, ResourceChart, Spinner, useFetch } from '../lib/ui';
+import { Badge, Card, Empty, ErrorBox, FreshnessBanner, Progress, ResourceChart, Spinner, useFetch } from '../lib/ui';
 
 function Stat({ title, value, sub }: { title: string; value: string; sub?: string }) {
   return <Card><p className="text-muted text-[12.5px] font-semibold">{title}</p>
@@ -66,6 +66,7 @@ export default function Dashboard() {
     [t('disk'), pct(pick(sys, 'disk_used_bytes'), pick(sys, 'disk_total_bytes'), pick(sys, 'disk_percent', 'disk_usage'))],
   ];
   return <div className="space-y-4">
+    <FreshnessBanner data={d} />
     <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
       <Stat title={t('totalUsers')} value={fmtN(pick(users, 'total', 'total_users', 'count'))} />
       <Stat title={t('active')} value={fmtN(pick(users, 'active', 'active_users'))} />

@@ -24,8 +24,13 @@ Wrong/missing token, or no token configured → `401`.
 
 ## Ingest: `POST /api/telemetry/ingest`
 
-Body: `{"connections": [ ... ]}` (max 5000 per report). Report every
-~15–30s. Each connection:
+Body: `{"report_id": "<id>", "connections": [ ... ]}` (max 5000 per
+report). Report every ~15–30s. `report_id` is the idempotency id:
+generate one per report and retry an ambiguous failure with the
+**same id and same payload** — the panel returns the stored outcome
+with `"duplicate": true` and does not re-apply byte deltas. The same
+id with a different payload is a `409`. Ids are retained 30 days.
+Each connection:
 
 | field | required | meaning |
 |---|---|---|
@@ -37,7 +42,7 @@ Body: `{"connections": [ ... ]}` (max 5000 per report). Report every
 | `device` | no | stable device id **only if the core really knows it**; used for the device limit, else source IP is the device key. |
 | `started_at` | no | epoch seconds the connection started. |
 | `last_seen_at` | no | epoch seconds of latest activity (default: server now). |
-| `upload_delta` / `download_delta` | no (0) | **bytes since the previous report for this connection — deltas, never totals.** Each delta is applied exactly once to the user total, `traffic_daily`, and the connection row. If a report is lost, resend the same deltas only if you are sure it was not applied; the panel cannot deduplicate deltas. |
+| `upload_delta` / `download_delta` | no (0) | **bytes since the previous report for this connection — deltas, never totals.** Each delta is applied exactly once to the user total, `traffic_daily`, and the connection row. Retry a lost/ambiguous report verbatim with its `report_id`; the panel deduplicates it. |
 | `ended` | no (false) | true when the connection has closed (final deltas included). |
 
 Response:
@@ -56,10 +61,33 @@ Response:
 
 `disconnect` lists **all** not-ended connections that must be closed,
 not only ones in this report. Reasons, in precedence order:
-`admin_requested` (panel disconnect button) → `disabled` →
-`not_started` → `expired` → `volume_exceeded` → `device_limit`
-(distinct device/IP count above the user's `device_limit`; the
-**newest** devices are excess, older devices stay).
+`user_deleted` → `admin_requested` (panel disconnect button) →
+`disabled` → `not_started` → `expired` → `volume_exceeded` →
+`device_limit` (distinct device/IP count above the user's
+`device_limit`; the **newest** devices are excess, older devices stay).
+Each entry carries `disconnect_status`: `pending`, or `failed` when a
+previous attempt was reported failed (it stays listed for retry).
+
+### Block / disable / disconnect / delete semantics
+
+- **Block** (expired, volume exceeded, not started) and **disable**
+  (`enabled=0`) enqueue a disconnect for every live connection of the
+  user with that reason. If the block lifts or the user is re-enabled
+  before the agent acks, the pending block/disable disconnect is
+  cancelled.
+- **Disconnect** (panel button) targets one connection
+  (`admin_requested`) and is *not* cancelled by re-enabling the user.
+- **Delete** removes the user and leaves a **tombstone**: live
+  connections remain listed with a pending `user_deleted` disconnect,
+  the ingest response carries `tombstones: [{username, deleted_at,
+  status: "pending"}]`, and a deleted user who keeps connecting is
+  tracked as a tombstoned connection instead of being rejected. The
+  tombstone clears when every tombstoned connection is acked/ended,
+  or when the agent explicitly acks the username (below).
+- Lifecycle per connection: `disconnect_status` is
+  `none → pending → acked`, or `pending → failed` (agent-reported,
+  with `disconnect_last_error`/`disconnect_attempts` visible in the
+  connections API/UI).
 
 ## Ack: `POST /api/telemetry/ack`
 
@@ -69,17 +97,35 @@ After actually closing connections, confirm:
 {"external_ids": ["a2", "g1"]}
 ```
 
-(`{"acks": [{"external_id": "a2"}]}` is also accepted.)
-Response: `{"ok": true, "acked": 2, "unknown": 0}`. Acked connections
-become `ended`. Sending `ended: true` in ingest also closes a
-connection. Until the agent acks, the panel shows the disconnect as
-*requested* — it is **not** an instant kill by the panel.
+(`{"acks": [{"external_id": "a2"}]}` is also accepted.) A failed
+attempt is reported as
+`{"acks": [{"external_id": "a2", "status": "failed", "error": "..."}]}`
+(or `failed_external_ids: [...]`): the connection stays live with
+`disconnect_status: "failed"` and is retried on the next ingest.
+Tombstones are acked with `{"tombstone_usernames": ["gone"]}` once
+the core no longer serves that user. Ack bodies also accept a
+`report_id` with the same idempotency contract as ingest.
+Response: `{"ok": true, "acked": 2, "failed": 0, "unknown": 0,
+"tombstones_acked": 0, "duplicate": false}`. Acked connections become
+`ended` with `disconnect_status: "acked"`. Sending `ended: true` in
+ingest also closes a connection (and acks a pending disconnect).
+Until the agent acks, the panel shows the disconnect as *pending* —
+it is **not** an instant kill by the panel.
 
 ## Panel APIs (session auth)
 
-- `GET /api/connections?status=active|ended|disconnect_requested|all&search=&limit=&offset=`
-  — owner/admin: all; operator: own users only; viewer: **denied**
-  (IPs/devices are sensitive).
+- `GET /api/connections?status=active|ended|disconnect_pending|disconnect_failed|disconnect_acked|tombstone|all&search=&limit=&offset=`
+  — owner/admin: all; operator: own users only (including tombstones
+  of their deleted users); viewer: **denied** (IPs/devices are
+  sensitive). Responses carry `generated_at`, `last_ingest_at` and
+  `ingest_stale` (agent silent > 180s); dashboard and user list carry
+  the same freshness fields, and the UI auto-refreshes every 30s and
+  shows a stale banner.
+- `GET /api/logs?level=INFO|WARN|ERROR|CRITICAL&protocol=&user=&service=&q=`
+  — structured application log (request log + auth/quota/disconnect/
+  telegram/telemetry events), owner/admin only. Secrets (Telegram bot
+  tokens, bearer tokens, `token=`/`password=` pairs, subscription
+  tokens in paths) are redacted before storage.
 - `GET /api/users/{id}/connections` — history, same scoping.
 - `POST /api/connections/{id}/disconnect` — owner/admin/operator-own.
   Sets `disconnect_requested_at`; the agent receives it on its next
@@ -122,7 +168,8 @@ Clash API are unverified.
   with the `openssl` CLI when available; missing file/openssl →
   `status: "unknown"`, `days_left: null`. Alert when < 14 days.
 - `GET /api/server/logs?lines=&q=&level=` — substring + level
-  (`error|warn|info|debug|trace`) filtering of the panel log tail.
+  filtering of the panel log *file* tail (legacy). The structured
+  log above (`/api/logs`) is what the Server page uses.
 
 
 ## Speed limits (per-user upload/download)

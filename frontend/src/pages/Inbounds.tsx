@@ -6,7 +6,18 @@ import { Badge, btnDanger, btnGhost, btnPrimary, Card, Confirm, Empty, ErrorBox,
 const PROTOCOLS = ['vless', 'vmess', 'trojan', 'shadowsocks'];
 const TRANSPORTS = ['tcp', 'ws', 'grpc', 'httpupgrade', 'xhttp'];
 const SECURITIES = ['none', 'tls', 'reality'];
-const blank: any = { tag: '', name: '', protocol: 'vless', transport: 'ws', security: 'tls', port: 443, path: '', host: '', sni: '', enabled: true, extra: {} };
+const blank: any = { mode: 'domain', tag: '', name: '', protocol: 'vless', transport: 'ws', security: 'tls', port: '', path: '', host: '', sni: '', enabled: true, extra: {} };
+const DOMAIN_TRANSPORTS = ['ws', 'xhttp', 'httpupgrade', 'grpc'];
+// Domain topology however the inbound was created (legacy/manual rows
+// may lack extra.mode/public_port): always shown/served on the front
+// port (VIREON_FRONT_PORT from the API, default 443; legacy 443 rows
+// still count).
+const isDomainInbound = (ib: any, frontPort = 443) => DOMAIN_TRANSPORTS.includes(ib?.transport) && (
+  ib?.extra?.mode === 'domain' || ib?.extra?.bridge === true ||
+  ib?.extra?.tls_mode === 'proxy' || Number(ib?.extra?.public_port) === 443 ||
+  Number(ib?.extra?.public_port) === frontPort ||
+  (ib?.security === 'tls' && Number(ib?.port) >= 11001 && Number(ib?.port) <= 11999 &&
+   Boolean(ib?.path) && Boolean(ib?.host) && !/^[0-9.]+$/.test(ib.host)));
 
 export default function Inbounds() {
   const { t } = useI18n();
@@ -22,6 +33,7 @@ export default function Inbounds() {
       .catch(() => setPorts([]));
   }, [Boolean(form)]);
   const items = listOf(data);
+  const frontPort = Number(data?.front_port) || 443;
   const set = (k: string, v: any) => setForm((f: any) => ({ ...f, [k]: v }));
   const setExtra = (k: string, v: string) => setForm((f: any) => ({ ...f, extra: { ...(f.extra ?? {}), [k]: v } }));
   const save = async () => {
@@ -29,7 +41,16 @@ export default function Inbounds() {
     const extra = { ...(form.extra ?? {}) };
     if (extra.public_port === '' || extra.public_port == null) delete extra.public_port;
     else extra.public_port = Number(extra.public_port);
-    const body = { ...form, port: Number(form.port), extra };
+    const isDomain = form.mode === 'domain' || isDomainInbound(form, frontPort);
+    const body: any = { ...form, extra };
+    if (isDomain) {
+      // Domain mode: panel auto-assigns internal port/path/host/SNI.
+      body.mode = 'domain'; body.security = 'tls';
+      if (!form.id) { delete body.port; delete body.path; delete body.host; delete body.sni; delete body.tag; }
+    } else {
+      if (!form.id) body.mode = 'direct'; else delete body.mode;
+      body.port = Number(form.port);
+    }
     try {
       if (form.id) await api.put(`/inbounds/${form.id}`, body);
       else await api.post('/inbounds', body);
@@ -59,7 +80,7 @@ export default function Inbounds() {
         <tbody>{items.map((ib: any) => <tr key={ib.id} className="border-t border-line">
           <td className="p-2 font-mono" dir="ltr">{ib.tag}</td>
           <td className="p-2">{ib.protocol}</td><td className="p-2">{ib.transport}</td>
-          <td className="p-2">{ib.security}</td><td className="p-2">{ib.port}</td>
+          <td className="p-2">{ib.security}</td><td className="p-2">{isDomainInbound(ib, frontPort) ? <span dir="ltr">{(ib.extra?.public_host || ib.host || data?.domain || '')}:{frontPort}</span> : ib.port}</td>
           <td className="p-2"><Badge value={ib.enabled ? 'enabled' : 'disabled'} /></td>
           <td className="p-2"><div className="flex gap-1.5">
             <button className={btnGhost} onClick={() => setForm({ ...ib })}>{t('edit')}</button>
@@ -69,11 +90,33 @@ export default function Inbounds() {
       </table></div>}
     </Card>
     {form && <Modal title={t('inbounds')} onClose={() => setForm(null)}>
-      <div className="grid sm:grid-cols-2 gap-3">
-        {field('Tag', 'tag')}{field(t('name'), 'name')}
+      {(() => { const isNew = !form.id;
+        const isDomain = form.mode === 'domain' || isDomainInbound(form, frontPort);
+        const transports = isDomain
+          ? (form.protocol === 'shadowsocks' ? ['ws'] : DOMAIN_TRANSPORTS)
+          : TRANSPORTS;
+        return <div className="grid sm:grid-cols-2 gap-3">
+        {isNew && <div className="sm:col-span-2">
+          <div className="grid grid-cols-2 gap-2">
+            {(['domain', 'direct'] as const).map(m =>
+              <button type="button" key={m}
+                className={`border rounded-md px-3 py-2.5 text-sm cursor-pointer transition ${form.mode === m ? 'border-primary/60 text-primaryText bg-primary/10' : 'border-line text-muted'}`}
+                onClick={() => setForm((f: any) => ({ ...f, mode: m,
+                  transport: m === 'domain' && !DOMAIN_TRANSPORTS.includes(f.transport) ? 'ws' : f.transport,
+                  security: m === 'domain' ? 'tls' : f.security }))}>
+                {m === 'domain' ? `${t('inboundModeDomain')} (${frontPort})` : t('inboundModeDirect')}
+              </button>)}
+          </div>
+          <p className="text-[11px] text-muted mt-1">{isDomain ? t('inboundDomainHint') : t('inboundDirectHint')}</p>
+        </div>}
+        {!isNew && isDomain && <p className="sm:col-span-2 text-[11px] text-muted">
+          {t('inboundDomainSummary')} <span dir="ltr">{form.extra?.public_host || form.host}:{frontPort}{form.path}</span></p>}
+        {!isDomain && field('Tag', 'tag')}
+        {field(t('name'), 'name')}
         {select(t('protocol'), 'protocol', PROTOCOLS)}
-        {select(t('transport'), 'transport', TRANSPORTS)}
-        {select(t('security'), 'security', SECURITIES)}
+        {select(t('transport'), 'transport', transports)}
+        {!isDomain && select(t('security'), 'security', SECURITIES)}
+        {!isDomain && <>
         <div className="sm:col-span-2"><label className={label}>{t('openPorts')}</label>
           {ports.length > 0 && <div className="flex flex-wrap gap-2 mb-2">{ports.map((p: any) =>
             <button type="button" key={p.port} title={p.source === 'allocated' ? t('allocatedPort') : t('freePort')}
@@ -88,7 +131,7 @@ export default function Inbounds() {
         </div>
         {field(t('path'), 'path')}{field('Host', 'host')}{field('SNI', 'sni')}
         <div><label className={label}>{t('publicPort')}</label>
-          <input className={input} type="number" dir="ltr" placeholder="443"
+          <input className={input} type="number" dir="ltr" placeholder={String(frontPort)}
             value={form.extra?.public_port ?? ''}
             onChange={e => setExtra('public_port', e.target.value)} /></div>
         <div><label className={label}>{t('tlsMode')}</label>
@@ -96,9 +139,10 @@ export default function Inbounds() {
             onChange={e => setExtra('tls_mode', e.target.value)}>
             <option value="core">core</option><option value="proxy">proxy</option>
           </select></div>
+        </>}
         <label className="flex items-center gap-2 text-sm"><input type="checkbox"
           checked={Boolean(form.enabled)} onChange={e => set('enabled', e.target.checked)} />{t('enabled')}</label>
-        {form.security === 'reality' && <>
+        {!isDomain && form.security === 'reality' && <>
           <div><label className={label}>Reality Public Key</label>
             <input className={input} dir="ltr" value={form.extra?.reality_public_key ?? ''}
               onChange={e => setExtra('reality_public_key', e.target.value)} /></div>
@@ -109,7 +153,7 @@ export default function Inbounds() {
             <input className={input} dir="ltr" value={form.extra?.reality_short_id ?? ''}
               onChange={e => setExtra('reality_short_id', e.target.value)} /></div>
         </>}
-      </div>
+      </div>; })()}
       {msg && <p className="text-red-300 text-sm mt-3">{msg}</p>}
       <div className="flex gap-2 mt-4">
         <button className={btnPrimary} disabled={busy} onClick={save}>{t('save')}</button>

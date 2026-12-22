@@ -239,3 +239,20 @@ only (never an expiring download link), and never delete the live
 binary before a verified replacement exists. Use `bsdtar` for
 extraction inside proot. Full protocol status:
 [docs/PROTOCOLS.md](../PROTOCOLS.md).
+
+
+## اینباند دامنه‌ای خودکار (بدون پورت جدا)
+
+در فرم اینباند حالت پیش‌فرض «روی دامنه (۴۴۳)» است: پنل خودش پورت
+داخلی آزاد و مسیر یکتا می‌سازد و کانفیگ روی دامنه:۴۴۳ کار می‌کند؛
+چند اینباند روی همین ۴۴۳ جا می‌شوند و برای هرکدام پورت تخصیصی لازم
+نیست. فقط اینباند «مستقیم روی آی‌پی» پورت Allocation می‌خواهد.
+راه‌اندازی یک‌باره روی سندباکس: داخل بلوک HTTP دامنه پنل در nginx
+خط `include /opt/vireon-test/nginx/vireon-routes.conf;` را اضافه
+کنید (فایل را اول خالی بسازید)، بعد در Startup یا پنل این‌ها را ست
+کنید: `VIREON_NGINX_ROUTES_FILE=/opt/vireon-test/nginx/vireon-routes.conf`
+و دستورهای تست/ری‌لود nginx سندباکس در `VIREON_NGINX_TEST_CMD` و
+`VIREON_NGINX_RELOAD_CMD`؛ یا در sync watcher کنار `sync_inbounds.py`
+اسکریپت `scripts/sync_nginx_routes.py` را با همان env اجرا کنید.
+اگر تست/ری‌لود nginx خطا بدهد، فایل مسیرها به حالت قبلی برمی‌گردد
+(rollback) و خطا صادقانه در پاسخ پنل دیده می‌شود.

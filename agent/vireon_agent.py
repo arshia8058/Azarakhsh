@@ -66,6 +66,7 @@ import struct
 import sys
 import time
 import urllib.parse
+import uuid
 from dataclasses import dataclass, field
 
 VERSION = "1.0.0"
@@ -75,7 +76,7 @@ MAX_DELTA = 10 * 1024 * 1024 * 1024 * 1024  # panel per-report cap (10 TiB)
 MAX_CONNECTIONS_PER_REPORT = 5000           # panel cap
 ONLINE_WINDOW_SECONDS = 120                 # must match panel ONLINE_WINDOW_SECS
 KNOWN_PROTOCOLS = {
-    "vless", "vmess", "trojan", "shadowsocks", "wireguard", "mtproto",
+    "vless", "vmess", "trojan", "shadowsocks", "wireguard", "mtproto", "sudoku",
     "tuic", "hysteria", "hysteria2", "socks", "http", "mixed",
     "anytls", "shadowtls", "naive", "direct",
 }
@@ -123,6 +124,8 @@ class Config:
     clash_url: str = "http://127.0.0.1:9090"   # "" disables Clash polling
     clash_secret: str = ""
     v2ray_stats_addr: str = ""                  # "host:port", "" disables
+    sudoku_url: str = ""                        # sidecar controller, "" disables
+    sudoku_secret: str = ""
     traffic_source: str = "auto"                # auto | clash | v2ray
     poll_seconds: float = 20.0
     http_timeout: float = 10.0
@@ -146,6 +149,8 @@ class Config:
             clash_url=env.get("VIREON_CLASH_URL", "http://127.0.0.1:9090").strip().rstrip("/"),
             clash_secret=_read_secret(env, "VIREON_CLASH_SECRET"),
             v2ray_stats_addr=env.get("VIREON_V2RAY_STATS_ADDR", "").strip(),
+            sudoku_url=env.get("VIREON_SUDOKU_URL", "").strip().rstrip("/"),
+            sudoku_secret=_read_secret(env, "VIREON_SUDOKU_SECRET"),
             traffic_source=env.get("VIREON_TRAFFIC_SOURCE", "auto").strip().lower(),
             poll_seconds=float(env.get("VIREON_POLL_SECONDS", "20")),
             http_timeout=float(env.get("VIREON_HTTP_TIMEOUT", "10")),
@@ -183,8 +188,12 @@ class Config:
             raise ValueError("VIREON_TRAFFIC_SOURCE must be auto, clash or v2ray")
         if self.traffic_source == "v2ray" and not self.v2ray_stats_addr:
             raise ValueError("VIREON_TRAFFIC_SOURCE=v2ray needs VIREON_V2RAY_STATS_ADDR")
-        if not self.clash_url and not self.v2ray_stats_addr:
-            raise ValueError("nothing to poll: set VIREON_CLASH_URL and/or VIREON_V2RAY_STATS_ADDR")
+        if self.sudoku_url:
+            parsed = urllib.parse.urlsplit(self.sudoku_url)
+            if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                raise ValueError("VIREON_SUDOKU_URL must be an http(s) URL or empty to disable")
+        if not self.clash_url and not self.v2ray_stats_addr and not self.sudoku_url:
+            raise ValueError("nothing to poll: set VIREON_CLASH_URL, VIREON_V2RAY_STATS_ADDR and/or VIREON_SUDOKU_URL")
         self.poll_seconds = min(max(self.poll_seconds, 2.0), 600.0)
         self.http_timeout = min(max(self.http_timeout, 1.0), 120.0)
         self.max_backoff_seconds = min(max(self.max_backoff_seconds, 5.0), 3600.0)
@@ -196,6 +205,8 @@ class Config:
             "clash_url": _redact_url(self.clash_url) if self.clash_url else "<disabled>",
             "clash_secret": "<set>" if self.clash_secret else "<none>",
             "v2ray_stats_addr": self.v2ray_stats_addr or "<disabled>",
+            "sudoku_url": _redact_url(self.sudoku_url) if self.sudoku_url else "<disabled>",
+            "sudoku_secret": "<set>" if self.sudoku_secret else "<none>",
             "traffic_source": self.traffic_source,
             "poll_seconds": self.poll_seconds,
             "state_file": self.state_file or "<memory only>",
@@ -405,6 +416,53 @@ class ClashClient:
         return status
 
 
+class SudokuClient:
+    """Official SUDOKU-ASCII/sudoku external controller (doc/api.en.md).
+
+    GET /users with a Bearer secret returns a snapshot
+    {count, active, up, down, users:[{name, blocked, exceeded, conns,
+    up, down, upTotal, downTotal, used, limit}]}. upTotal/downTotal
+    are cumulative wire bytes since sidecar start (Sudoku overhead
+    included), so panel volume counts wire bytes for this protocol.
+    """
+
+    def __init__(self, base_url, secret="", timeout=10.0):
+        self.base_url = base_url.rstrip("/")
+        self.secret = secret
+        self.timeout = timeout
+
+    def get_users(self):
+        headers = {"Accept": "application/json",
+                   "User-Agent": f"vireon-agent/{VERSION}"}
+        if self.secret:
+            headers["Authorization"] = f"Bearer {self.secret}"
+        status, _h, data = http_request(
+            "GET", self.base_url + "/users",
+            headers=headers, timeout=self.timeout)
+        if status != 200:
+            raise AmbiguousFailure(f"sudoku GET /users -> HTTP {status}")
+        payload = json.loads(data.decode("utf-8", "replace"))
+        users = payload.get("users") if isinstance(payload, dict) else None
+        if not isinstance(users, list):
+            raise AmbiguousFailure("sudoku /users: 'users' is not a list")
+        out = []
+        for raw in users:
+            if not isinstance(raw, dict):
+                continue
+            name = str(raw.get("name") or "").strip()
+            if not name:
+                continue
+            def _int(key):
+                try:
+                    return max(0, int(raw.get(key) or 0))
+                except (TypeError, ValueError):
+                    return 0
+            out.append({"name": name, "conns": _int("conns"),
+                        "up_total": _int("upTotal"),
+                        "down_total": _int("downTotal")})
+        return out
+
+
 # --------------------------------------------------------------------------
 # Counter deltas
 # --------------------------------------------------------------------------
@@ -445,8 +503,15 @@ class State:
             "last_snapshot_at": None,
             "conns": {},               # clash_id -> tracked connection
             "v2ray": {},               # username -> {upload, download, first_seen}
+            "sudoku": {},              # username -> {upload, download, first_seen}
             "outbox": {},              # external_id -> panel payload entry
+            # Frozen ingest reports [{report_id, connections,
+            # enforcement}] not yet confirmed by the panel. Retried
+            # verbatim (same report_id + payload) so the panel can
+            # deduplicate instead of double-counting deltas.
+            "pending_reports": [],
             "pending_acks": [],        # external_ids confirmed closed, ack unsent
+            "pending_failed_acks": {}, # external_id -> error (disconnect failed)
             "pending_disconnects": {}, # external_id -> clash_id (DELETE issued)
             "known_external": {},      # external_id -> clash_id (seen/reported)
             "last_rejected": [],
@@ -1065,13 +1130,18 @@ def build_tc_commands(interface, user_ips, limits):
 
 class Agent:
     def __init__(self, config, clash_client=None, stats_fn=None,
-                 tc_runner=None):
+                 tc_runner=None, sudoku_client=None):
         self.cfg = config
         self.state = State(config.state_file)
         self.clash = clash_client
         if self.clash is None and config.clash_url:
             self.clash = ClashClient(config.clash_url, config.clash_secret,
                                      config.http_timeout)
+        self.sudoku = sudoku_client
+        if self.sudoku is None and config.sudoku_url:
+            self.sudoku = SudokuClient(config.sudoku_url,
+                                       config.sudoku_secret,
+                                       config.http_timeout)
         self.stats_fn = stats_fn or (
             lambda: v2ray_query_stats(config.v2ray_stats_addr,
                                       timeout=config.http_timeout))
@@ -1360,6 +1430,93 @@ class Agent:
         summary["v2ray_users"] = len(per_user)
         return True
 
+    def _poll_sudoku(self, now, summary):
+        """Sudoku controller /users deltas -> sudoku:<username> entries.
+
+        Same accounting rules as v2ray stats: first sight baselines at
+        delta 0, counter reset counts bytes since reset, presence from
+        live conns or recent traffic. Without VIREON_SUDOKU_URL this
+        never runs and Sudoku traffic is honestly NOT counted.
+        Returns True on success."""
+        try:
+            users = self.sudoku.get_users()
+        except Exception as exc:
+            log.warning("sudoku controller poll failed (%s); traffic "
+                        "deltas deferred to next successful poll "
+                        "(counters are cumulative, nothing lost)", exc)
+            summary["sudoku_ok"] = False
+            return False
+        summary["sudoku_ok"] = True
+        tracked = self.state.data.setdefault("sudoku", {})
+        seen = set()
+        for entry in users:
+            username = self.resolve_username(entry["name"])
+            if not username:
+                continue
+            seen.add(username)
+            prev = tracked.get(username)
+            up_delta = down_delta = 0
+            if prev is not None:
+                up_delta, reset = counter_delta(entry["up_total"],
+                                                prev.get("upload", 0))
+                if reset:
+                    log.info("sudoku counter reset for user %s "
+                             "(sidecar restart?); counting bytes "
+                             "since reset", username)
+                down_delta, _ = counter_delta(entry["down_total"],
+                                              prev.get("download", 0))
+            if up_delta or down_delta:
+                self._observe(username, up_delta, down_delta)
+            last_active = (prev or {}).get("last_active_at")
+            first_sight_active = prev is None and (
+                entry["conns"] > 0 or entry["up_total"] > 0
+                or entry["down_total"] > 0)
+            if up_delta or down_delta or entry["conns"] > 0 \
+                    or first_sight_active:
+                last_active = int(now)
+            presence = entry["conns"] > 0 or (
+                last_active is not None
+                and now - last_active <= ONLINE_WINDOW_SECONDS)
+            was_present = bool((prev or {}).get("presence_reported"))
+            if (up_delta or down_delta or first_sight_active
+                    or entry["conns"] > 0) or (was_present and not presence):
+                self._merge_outbox({
+                    "external_id": f"sudoku:{username}"[:128],
+                    "username": username,
+                    "ip": "",
+                    "protocol": "sudoku",
+                    "started_at": (prev or {}).get("first_seen") or int(now),
+                    "last_seen_at": int(last_active or now),
+                    "upload_delta": up_delta,
+                    "download_delta": down_delta,
+                    "ended": not presence,
+                })
+            tracked[username] = {
+                "upload": entry["up_total"],
+                "download": entry["down_total"],
+                "first_seen": (prev or {}).get("first_seen") or int(now),
+                "last_active_at": last_active,
+                "presence_reported": presence,
+            }
+        # Users gone from the snapshot (revoked/disabled): end any
+        # reported presence once; counters restart from baseline if
+        # they ever return.
+        for username in list(tracked):
+            if username in seen:
+                continue
+            prev = tracked.pop(username)
+            if prev.get("presence_reported"):
+                self._merge_outbox({
+                    "external_id": f"sudoku:{username}"[:128],
+                    "username": username, "ip": "", "protocol": "sudoku",
+                    "started_at": prev.get("first_seen") or int(now),
+                    "last_seen_at": int(prev.get("last_active_at") or now),
+                    "upload_delta": 0, "download_delta": 0,
+                    "ended": True,
+                })
+        summary["sudoku_users"] = len(seen)
+        return True
+
     # -- panel --------------------------------------------------------
     def _panel_post(self, path, payload):
         body = json.dumps(payload).encode("utf-8")
@@ -1519,44 +1676,88 @@ class Agent:
         return {"mode": mode, "enforced_users": enforced,
                 "unenforced_users": unenforced, "detail": detail}
 
-    def _send_ingest(self, now, summary, enforcement=None):
-        """Send outbox (or an empty heartbeat to fetch the disconnect
-        list). Returns disconnect list from the panel, or []."""
-        if now < self.panel_next_try:
-            summary["panel"] = "backoff"
-            return []
+    def _freeze_reports(self, enforcement):
+        """Move current outbox entries into frozen pending reports.
+
+        Each report gets a stable report_id and its deltas are
+        subtracted from the outbox at freeze time, so new deltas keep
+        accumulating separately while a report is retried verbatim.
+        The panel deduplicates on report_id, so retrying after an
+        ambiguous failure can neither lose nor double-count bytes.
+        """
         outbox = self.state.data["outbox"]
+        if not outbox:
+            return
+        # Bound frozen-report growth while the panel is down: keep
+        # merging into the outbox until pending reports drain.
+        pending_entries = sum(len(r.get("connections") or [])
+                              for r in self.state.data["pending_reports"])
+        if pending_entries >= self.cfg.max_outbox_entries:
+            return
         entries = [outbox[k] for k in sorted(outbox)]
-        chunks = []
         expanded = self._expand_chunk(entries)
-        for i in range(0, len(expanded), MAX_CONNECTIONS_PER_REPORT):
-            chunks.append(expanded[i:i + MAX_CONNECTIONS_PER_REPORT])
-        if not chunks:
-            chunks = [[]]  # heartbeat: still need the disconnect list
-        # An entry split into pieces (huge delta) may span chunks; it
-        # leaves the outbox only when every piece was accepted, and
-        # its remaining delta shrinks as pieces land.
+        chunks = [expanded[i:i + MAX_CONNECTIONS_PER_REPORT]
+                  for i in range(0, len(expanded), MAX_CONNECTIONS_PER_REPORT)]
         pieces_remaining = {}
         for piece in expanded:
             pieces_remaining[piece["external_id"]] = \
                 pieces_remaining.get(piece["external_id"], 0) + 1
-        disconnect = []
         for chunk in chunks:
-            chunk_ids = {e["external_id"] for e in chunk}
+            report = {"report_id": uuid.uuid4().hex, "connections": chunk}
+            if enforcement is not None:
+                report["enforcement"] = enforcement
+            self.state.data["pending_reports"].append(report)
+            for piece in chunk:
+                external_id = piece["external_id"]
+                entry = outbox.get(external_id)
+                if entry is not None:
+                    entry["upload_delta"] = max(
+                        0, entry["upload_delta"] - piece["upload_delta"])
+                    entry["download_delta"] = max(
+                        0, entry["download_delta"] - piece["download_delta"])
+                pieces_remaining[external_id] -= 1
+                if pieces_remaining[external_id] <= 0:
+                    outbox.pop(external_id, None)
+        # Frozen reports must be durable before the first send.
+        self.state.save()
+
+    def _send_ingest(self, now, summary, enforcement=None):
+        """Send frozen reports (or an empty heartbeat to fetch the
+        disconnect list). Returns disconnect list from the panel,
+        or []. A failed report stays at the head of pending_reports
+        and is retried verbatim (same report_id + payload)."""
+        if now < self.panel_next_try:
+            summary["panel"] = "backoff"
+            return []
+        self._freeze_reports(enforcement)
+        pending = self.state.data["pending_reports"]
+        disconnect = []
+        if not pending:
+            # Heartbeat: still need the disconnect list + tombstones.
+            payload_out = {"report_id": uuid.uuid4().hex, "connections": []}
+            if enforcement is not None:
+                payload_out["enforcement"] = enforcement
+            pending = [payload_out]
+            heartbeat = True
+        else:
+            heartbeat = False
+        while pending:
+            report = pending[0]
             try:
-                payload_out = {"connections": chunk}
-                if enforcement is not None:
-                    payload_out["enforcement"] = enforcement
                 status, _h, data = self._panel_post(
-                    "/api/telemetry/ingest", payload_out)
+                    "/api/telemetry/ingest", report)
             except ConnectFailed as exc:
-                log.warning("panel connect failed (%s); %d entr(ies) kept "
-                            "in outbox for retry", exc, len(outbox))
+                log.warning("panel connect failed (%s); %d report(s) kept "
+                            "for retry", exc, len(pending))
                 self._backoff(now)
                 summary["panel"] = "connect_failed"
                 return []
             except AmbiguousFailure as exc:
-                self._drop_ambiguous(chunk_ids, f"ingest failed ambiguously ({exc})")
+                # May or may not have been applied: retrying the same
+                # report_id is safe (panel deduplicates), so keep it.
+                log.warning("ingest failed ambiguously (%s); report %s "
+                            "will be retried verbatim", exc,
+                            str(report.get("report_id"))[:8])
                 self._backoff(now)
                 summary["panel"] = "ambiguous"
                 return []
@@ -1565,17 +1766,9 @@ class Agent:
                     payload = json.loads(data.decode("utf-8", "replace"))
                 except ValueError:
                     payload = {}
-                for piece in chunk:
-                    external_id = piece["external_id"]
-                    entry = outbox.get(external_id)
-                    if entry is not None:
-                        entry["upload_delta"] = max(
-                            0, entry["upload_delta"] - piece["upload_delta"])
-                        entry["download_delta"] = max(
-                            0, entry["download_delta"] - piece["download_delta"])
-                    pieces_remaining[external_id] -= 1
-                    if pieces_remaining[external_id] <= 0:
-                        outbox.pop(external_id, None)
+                if not heartbeat:
+                    pending.pop(0)
+                    self.state.save()
                 disconnect = payload.get("disconnect") or []
                 if isinstance(payload.get("speed_limits"), list):
                     self.state.data["speed_limits"] = {
@@ -1597,11 +1790,16 @@ class Agent:
                         known_rejected.append(name)
                 summary["accepted"] = summary.get("accepted", 0) + int(payload.get("accepted") or 0)
                 summary["rejected"] = summary.get("rejected", 0) + int(payload.get("rejected") or 0)
+                if payload.get("duplicate"):
+                    summary["duplicate_reports"] = \
+                        summary.get("duplicate_reports", 0) + 1
                 self.panel_backoff = 0.0
                 self.panel_next_try = 0.0
                 summary["panel"] = "ok"
-            elif status in (400, 401, 403, 404, 413):
-                log.error("panel ingest -> HTTP %d (%s); outbox kept. "
+                if heartbeat:
+                    break
+            elif status in (400, 401, 403, 404, 409, 413):
+                log.error("panel ingest -> HTTP %d (%s); report kept. "
                           "Check VIREON_PANEL_URL and the ingest token.",
                           status,
                           "unauthorized: token wrong or not configured on panel"
@@ -1611,37 +1809,18 @@ class Agent:
                 return []
             elif 300 <= status < 400:
                 log.error("panel ingest -> HTTP %d redirect (not followed); "
-                          "fix VIREON_PANEL_URL. Outbox kept.", status)
+                          "fix VIREON_PANEL_URL. Report kept.", status)
                 self._backoff(now)
                 summary["panel"] = f"http_{status}"
                 return []
-            else:  # 5xx etc: may have been applied before failing
-                self._drop_ambiguous(chunk_ids, f"panel ingest -> HTTP {status}")
+            else:  # 5xx etc: may have been applied; retry verbatim.
+                log.warning("panel ingest -> HTTP %d; report %s will be "
+                            "retried verbatim (panel deduplicates)",
+                            status, str(report.get("report_id"))[:8])
                 self._backoff(now)
                 summary["panel"] = f"http_{status}"
                 return []
         return disconnect
-
-    def _drop_ambiguous(self, external_ids, why):
-        outbox = self.state.data["outbox"]
-        dropped_up = dropped_down = 0
-        for external_id in external_ids:
-            entry = outbox.get(external_id)
-            if entry is None:
-                continue
-            dropped_up += entry["upload_delta"]
-            dropped_down += entry["download_delta"]
-            if entry.get("ended"):
-                del outbox[external_id]
-            else:
-                # Keep presence, zero the deltas: resending them could
-                # double-count if the panel did apply the report.
-                entry["upload_delta"] = 0
-                entry["download_delta"] = 0
-        log.error("%s; deltas in that report may already be applied, so "
-                  "they will NOT be resent (up=%d down=%d bytes possibly "
-                  "lost, never duplicated). Live presence re-reports "
-                  "next poll.", why, dropped_up, dropped_down)
 
     # -- disconnect / ack ---------------------------------------------
     def _clash_id_for(self, external_id):
@@ -1656,6 +1835,13 @@ class Agent:
         acks = self.state.data["pending_acks"]
         if external_id not in acks:
             acks.append(external_id)
+        self.state.data["pending_failed_acks"].pop(external_id, None)
+
+    def _queue_failed_ack(self, external_id, error):
+        # Panel marks the disconnect failed (visible, retried); a
+        # later successful ack supersedes it.
+        if external_id not in self.state.data["pending_acks"]:
+            self.state.data["pending_failed_acks"][external_id] = str(error)[:300]
 
     def _process_disconnects(self, disconnect, live_ids, summary):
         if not disconnect:
@@ -1728,6 +1914,7 @@ class Agent:
         except Exception as exc:
             log.warning("clash DELETE /connections/%s failed (%s); not acking",
                         clash_id[:8], exc)
+            self._queue_failed_ack(external_id, f"clash delete failed: {exc}")
             return False
         if status in (200, 204, 404):
             # Ack only after a fresh snapshot confirms it is gone.
@@ -1735,6 +1922,7 @@ class Agent:
             return True
         log.warning("clash DELETE /connections/%s -> HTTP %d; not acking",
                     clash_id[:8], status)
+        self._queue_failed_ack(external_id, f"clash delete HTTP {status}")
         return False
 
     def _verify_pending_disconnects(self, summary):
@@ -1758,27 +1946,37 @@ class Agent:
 
     def _send_acks(self, now, summary):
         acks = self.state.data["pending_acks"]
-        if not acks:
+        failed = self.state.data["pending_failed_acks"]
+        if not acks and not failed:
             return
         if now < self.panel_next_try and summary.get("panel") != "ok":
             return
         acked = 0
-        while acks:
+        while acks or failed:
             batch = list(acks[:MAX_CONNECTIONS_PER_REPORT])
+            failed_batch = dict(list(failed.items())
+                                [:MAX_CONNECTIONS_PER_REPORT - len(batch)])
+            payload = {"report_id": uuid.uuid4().hex,
+                       "external_ids": batch,
+                       "acks": [{"external_id": ext, "status": "failed",
+                                 "error": err}
+                                for ext, err in failed_batch.items()]}
             try:
                 status, _h, _data = self._panel_post(
-                    "/api/telemetry/ack", {"external_ids": batch})
+                    "/api/telemetry/ack", payload)
             except (ConnectFailed, AmbiguousFailure) as exc:
                 # Ack is idempotent on the panel: safe to retry later.
                 log.warning("ack delivery failed (%s); will retry (%d pending)",
-                            exc, len(acks))
+                            exc, len(acks) + len(failed))
                 break
             if status != 200:
                 log.warning("panel ack -> HTTP %d; will retry (%d pending)",
-                            status, len(acks))
+                            status, len(acks) + len(failed))
                 break
             acked += len(batch)
             del acks[:len(batch)]
+            for ext in failed_batch:
+                failed.pop(ext, None)
         if acked:
             summary["acked"] = acked
 
@@ -1786,7 +1984,8 @@ class Agent:
     def cycle(self, now=None):
         now = time.time() if now is None else now
         summary = {"live": 0, "unmapped": 0, "ended": 0,
-                   "clash_ok": None, "v2ray_ok": None, "panel": None}
+                   "clash_ok": None, "v2ray_ok": None, "sudoku_ok": None,
+                   "panel": None}
         source = self.cfg.traffic_source
         use_v2ray = bool(self.cfg.v2ray_stats_addr) and source in ("auto", "v2ray")
         # Traffic comes from exactly one source to avoid double counting.
@@ -1800,6 +1999,8 @@ class Agent:
             live_ids = self._poll_clash(now, traffic_from_clash, summary)
         if use_v2ray:
             self._poll_v2ray(now, summary)
+        if self.sudoku is not None:
+            self._poll_sudoku(now, summary)
         self._cap_outbox()
         enforcement = self._enforce_speed(now, summary)
         self._observed = {}
@@ -1811,6 +2012,7 @@ class Agent:
         self._send_acks(now, summary)
         self.state.save()
         summary["outbox"] = len(self.state.data["outbox"])
+        summary["pending_reports"] = len(self.state.data["pending_reports"])
         summary["pending_acks"] = len(self.state.data["pending_acks"])
         return summary
 

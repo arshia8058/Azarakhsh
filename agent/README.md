@@ -51,6 +51,13 @@ Other honest limitations:
   so `sourceIP` is `127.0.0.1` for those connections. Device limit
   by IP then collapses to one device. The agent reports what the
   core says; it does not invent the real client IP.
+- **Sudoku** (official SUDOKU-ASCII/sudoku sidecar) is polled via
+  its documented external controller `GET /users` when
+  `VIREON_SUDOKU_URL` is set: cumulative `upTotal`/`downTotal` wire
+  bytes (the ~4x Sudoku overhead included) are diffed per user and
+  reported as `sudoku:<username>` with protocol `sudoku`; presence
+  comes from live `conns` or recent traffic. Without
+  `VIREON_SUDOKU_URL`, Sudoku traffic is **not counted**.
 - **MTProto (mtg)** is a separate process and is not covered.
   **WireGuard** endpoint flows in the Clash API are unverified —
   treat as not covered until observed live.
@@ -158,6 +165,8 @@ the same env vars and a persistent `VIREON_STATE_FILE` path.
 | `VIREON_CLASH_URL` | `http://127.0.0.1:9090` | Clash API base URL; empty disables Clash polling |
 | `VIREON_CLASH_SECRET_FILE` / `VIREON_CLASH_SECRET` | — | Clash API bearer secret |
 | `VIREON_V2RAY_STATS_ADDR` | — | V2Ray stats gRPC `host:port`; empty disables |
+| `VIREON_SUDOKU_URL` | — | Sudoku sidecar controller base URL (e.g. `http://127.0.0.1:19090`); empty disables Sudoku polling — **without it Sudoku traffic is not counted** |
+| `VIREON_SUDOKU_SECRET_FILE` / `VIREON_SUDOKU_SECRET` | — | Sudoku controller Bearer secret (file preferred) |
 | `VIREON_TRAFFIC_SOURCE` | `auto` | `auto` (V2Ray if configured, else Clash), `clash`, or `v2ray`. Traffic always comes from exactly one source — never both. In `auto`+V2Ray, a stats outage defers deltas instead of falling back to Clash (which would double-count). |
 | `VIREON_INBOUND_USER_MAP` | — | `tag=username,...` or JSON object |
 | `VIREON_USERNAME_MAP` | — | Rename core usernames to Vireon usernames, same format |

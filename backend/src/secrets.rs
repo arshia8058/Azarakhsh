@@ -144,7 +144,8 @@ pub fn decrypt_secret(stored: &str) -> Result<String, String> {
 /// Settings keys whose values are secrets. `proto_<p>_obfs_password`
 /// is matched by suffix.
 fn is_secret_setting(key: &str) -> bool {
-    matches!(key, "telegram_token" | "wg_server_private" | "proto_mtproto_secret")
+    matches!(key, "telegram_token" | "wg_server_private" | "proto_mtproto_secret"
+        | "proto_sudoku_master_private" | "proto_sudoku_controller_secret")
         || (key.starts_with("proto_") && key.ends_with("_obfs_password"))
 }
 

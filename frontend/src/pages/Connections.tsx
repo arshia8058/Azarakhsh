@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { api, unwrap, listOf, pick, fmtBytes, fmtDate } from '../lib/api';
 import { useI18n } from '../lib/i18n';
-import { Badge, btnDanger, btnGhost, Card, Confirm, CopyBtn, Empty, ErrorBox, input, Spinner, useFetch } from '../lib/ui';
+import { Badge, btnDanger, btnGhost, Card, Confirm, CopyBtn, Empty, ErrorBox, FreshnessBanner, input, Spinner, useFetch } from '../lib/ui';
 
 export function ConnectionTable({ rows, onDisconnect }: {
   rows: any[]; onDisconnect?: (id: number) => void;
@@ -26,13 +26,22 @@ export function ConnectionTable({ rows, onDisconnect }: {
           <td className="p-3 whitespace-nowrap text-muted">{fmtDate(r.last_seen_at, locale)}</td>
           <td className="p-3 tabular-nums whitespace-nowrap" dir="ltr">
             ↓ {fmtBytes(r.download_bytes, locale)} · ↑ {fmtBytes(r.upload_bytes, locale)}</td>
-          <td className="p-3"><Badge value={r.online ? 'online' : r.ended_at ? 'ended' : 'offline'} /></td>
+          <td className="p-3"><div className="flex flex-col items-start gap-1">
+            <Badge value={r.online ? 'online' : r.ended_at ? 'ended' : 'offline'} />
+            {r.disconnect_status && r.disconnect_status !== 'none' &&
+              <Badge value={r.disconnect_status} />}
+            {r.tombstone && <span className="text-[11px] text-amber-300">{t('tombstone')}</span>}
+            {r.disconnect_reason &&
+              <span className="text-[11px] text-muted" dir="ltr">
+                {t('disconnectReason')}: {r.disconnect_reason}
+                {r.disconnect_attempts ? ` · ×${r.disconnect_attempts}` : ''}</span>}
+            {r.disconnect_last_error &&
+              <span className="text-[11px] text-red-300" dir="auto">{r.disconnect_last_error}</span>}
+          </div></td>
           <td className="p-3">
-            {onDisconnect && !r.ended_at && r.status !== 'disconnect_requested' &&
+            {onDisconnect && !r.ended_at && r.disconnect_status !== 'pending' &&
               <button className={`${btnDanger} !px-2.5 !py-1.5 text-xs`}
                 onClick={() => onDisconnect(r.id)}>{t('disconnect')}</button>}
-            {r.status === 'disconnect_requested' && !r.ended_at &&
-              <span className="text-xs text-amber-300">{t('disconnectRequested')}</span>}
           </td>
         </tr>)}
       </tbody>
@@ -67,6 +76,7 @@ export default function Connections({ role = 'owner' }: { role?: string }) {
     } catch (e: any) { setNotice(e?.message || String(e)); }
   };
   return <div className="space-y-4">
+    <FreshnessBanner data={data ?? {}} />
     <Card>
       <div className="flex flex-wrap items-center gap-2 mb-3">
         <h3 className="font-bold">{t('connections')}</h3>
@@ -79,7 +89,10 @@ export default function Connections({ role = 'owner' }: { role?: string }) {
             <option value="active">{t('activeOnly')}</option>
             <option value="all">{t('allConnections')}</option>
             <option value="ended">{t('endedAt')}</option>
-            <option value="disconnect_requested">{t('disconnectRequested')}</option>
+            <option value="disconnect_pending">{t('disconnectPending')}</option>
+            <option value="disconnect_failed">{t('disconnectFailed')}</option>
+            <option value="disconnect_acked">{t('disconnectAcked')}</option>
+            <option value="tombstone">{t('tombstone')}</option>
           </select>
           <button className={btnGhost} onClick={reload}>↻ {t('refresh')}</button>
         </div>

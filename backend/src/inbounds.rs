@@ -75,12 +75,13 @@ pub async fn list_inbounds(pool: &SqlitePool) -> Vec<Inbound> {
 /// Seed default inbounds from legacy protocol settings on first run
 /// (SS enabled). Existing deployments keep their host/port/path.
 /// Iran fallback: direct SS TCP to IP:port is blocked/no-response on
-/// some ISPs while the panel domain:443 (VLESS/VMess/Trojan WS) works.
+/// some ISPs while the front domain (VLESS/VMess/Trojan WS) works.
 /// Ensure an additional SS-over-WebSocket+TLS inbound exists so every
 /// subscription carries BOTH "Shadowsocks" (direct) and
-/// "Shadowsocks WS" (domain:443, path /vireon-ss, v2ray-plugin).
+/// "Shadowsocks WS" (front domain, neutral /api/v1/<random> path,
+/// v2ray-plugin).
 /// The WS side MUST be terminated by the real v2ray-plugin in
-/// server mode (scripts/ss_ws_server.sh; nginx /vireon-ss ->
+/// server mode (scripts/ss_ws_server.sh; nginx <path> ->
 /// 127.0.0.1:11005 -> direct SS inbound). sing-box has no
 /// v2ray-plugin server and its shadowsocks inbound rejects a
 /// `transport` field outright (verified sing-box 1.14.10:
@@ -92,6 +93,160 @@ pub async fn list_inbounds(pool: &SqlitePool) -> Vec<Inbound> {
 /// failure, config pings but carries no traffic). Bridge
 /// inbounds are excluded from the generated core config and
 /// reported under "bridges" with kind/upstream for host tooling.
+
+/// Client-facing port of the domain/front endpoint:
+/// VIREON_FRONT_PORT, default 443. 443 = CDN/tunnel front (or the
+/// panel domain HTTPS ingress); any other value = a direct front
+/// (e.g. an allocated port forwarded to the nginx TLS listener),
+/// so links dial domain:<that port>. Invalid values fall back to
+/// 443 rather than emitting unusable links.
+pub fn parse_front_port(raw: Option<&str>) -> i64 {
+    raw.and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|p| (1..=65535).contains(p)).unwrap_or(443)
+}
+pub fn front_port() -> i64 {
+    parse_front_port(std::env::var("VIREON_FRONT_PORT").ok().as_deref())
+}
+/// True only for a CDN/tunnel front on :443, where xhttp must use
+/// packet-up. A direct front (VIREON_FRONT_PORT != 443) talks to
+/// nginx/xray without CDN buffering, so xhttp stays auto.
+pub fn cdn_front(front_domain: &str, front_port: i64) -> bool {
+    !front_domain.is_empty() && front_port == 443
+}
+
+/// True when this inbound is served behind the front domain
+/// (domain:VIREON_FRONT_PORT, nginx path route -> internal listen
+/// port), however it was created. Legacy/manual inbounds often
+/// lack extra.mode/public_port (empty public_port in the form,
+/// API creates): tls_mode=proxy, the SS-WS bridge flag,
+/// public_port=443 or =VIREON_FRONT_PORT (rows written before a
+/// front-port change still count), or a domain transport
+/// (ws/xhttp/httpupgrade/grpc) + tls + path + domain host on an
+/// internal 11001..=11999 port all mean domain topology. A direct
+/// allocated-port inbound (e.g. SS ws on 25235 with no domain
+/// markers) matches none.
+pub fn is_domain_inbound_with(ib: &Inbound, front_port: i64) -> bool {
+    if !DOMAIN_TRANSPORTS.contains(&ib.transport.as_str()) { return false; }
+    if ib.extra_str("mode") == "domain" { return true; }
+    if ib.extra.get("bridge").and_then(|v| v.as_bool()) == Some(true) {
+        return true;
+    }
+    if ib.path.is_empty() { return false; }
+    if ib.extra_str("tls_mode") == "proxy" { return true; }
+    let pp = ib.extra.get("public_port").and_then(|v| v.as_i64());
+    if pp == Some(443) || pp == Some(front_port) {
+        return true;
+    }
+    ib.security == "tls"
+        && (11001..=11999).contains(&ib.port)
+        && !ib.host.is_empty()
+        && ib.host.parse::<std::net::IpAddr>().is_err()
+}
+pub fn is_domain_inbound(ib: &Inbound) -> bool {
+    is_domain_inbound_with(ib, front_port())
+}
+
+/// Client-facing port: domain inbounds are ALWAYS the front port
+/// (VIREON_FRONT_PORT, default 443), never the internal listen
+/// port, even when extra.public_port is missing/stale.
+pub fn public_port_with(ib: &Inbound, front_port: i64) -> i64 {
+    if is_domain_inbound_with(ib, front_port) { return front_port; }
+    ib.extra.get("public_port").and_then(|v| v.as_i64())
+        .filter(|p| (1..=65535).contains(p)).unwrap_or(ib.port)
+}
+pub fn public_port(ib: &Inbound) -> i64 {
+    public_port_with(ib, front_port())
+}
+
+/// Client-facing host: extra.public_host, else inbound host,
+/// else the global host setting.
+pub fn public_host<'a>(ib: &'a Inbound, global_host: &'a str) -> &'a str {
+    let ph = ib.extra_str("public_host");
+    if !ph.is_empty() { ph }
+    else if ib.host.is_empty() { global_host } else { &ib.host }
+}
+
+/// Backfill existing domain inbounds (migration 0009 does the same
+/// in SQL; this also covers rows created after, and is idempotent):
+/// mode=domain, public_port=VIREON_FRONT_PORT, public_host,
+/// tls_mode=proxy.
+/// Optional CDN/tunnel front domain (e.g. Cloudflare Tunnel on the
+/// owner's own domain). The Altare go-domain ingress only passes
+/// WebSocket-style traffic (measured: httpupgrade 400, grpc 403,
+/// xhttp dropped before nginx), so httpupgrade/grpc/xhttp need a
+/// front that forwards them; cloudflared dials out from the sandbox
+/// and bypasses the Altare ingress entirely.
+pub fn front_domain() -> String {
+    let v = std::env::var("VIREON_FRONT_DOMAIN").unwrap_or_default();
+    let v = v.trim().trim_start_matches("https://").trim_end_matches('/');
+    if v.is_empty() || v.parse::<std::net::IpAddr>().is_ok() { String::new() }
+    else { v.to_string() }
+}
+
+/// Normalise extra_json for a domain/front inbound: mode, front
+/// public port/host, proxy TLS, SS-WS bridge flag, and the xhttp
+/// mode for the front kind. CDN front (:443): packet-up when unset
+/// (ordinary POSTs + streaming GET; stream modes need a streaming
+/// request body Cloudflare buffers). Direct front (!=443): never
+/// force packet-up, and a packet-up left over from a previous CDN
+/// front is reset to auto so link and xray sidecar agree; manual
+/// stream-up/stream-one choices are kept.
+pub fn normalize_domain_extra(extra: &mut Value, protocol: &str,
+                              transport: &str, host: &str,
+                              front: &str, front_port: i64) {
+    if !extra.is_object() { *extra = json!({}); }
+    extra["mode"] = json!("domain");
+    extra["public_port"] = json!(front_port);
+    if extra.get("public_host").and_then(|v| v.as_str())
+        .unwrap_or("").is_empty() && !host.is_empty() {
+        extra["public_host"] = json!(host);
+    }
+    extra["tls_mode"] = json!("proxy");
+    if !front.is_empty() {
+        // Client-facing endpoint is the front domain; internal
+        // listen port/path stay as they are.
+        extra["public_host"] = json!(front);
+        extra["front"] = json!(if front_port == 443 { "cloudflare" } else { "direct" });
+    }
+    if transport == "xhttp" {
+        let cur = extra.get("xhttp_mode").and_then(|v| v.as_str()).unwrap_or("");
+        if cdn_front(front, front_port) && cur.is_empty() {
+            extra["xhttp_mode"] = json!("packet-up");
+        } else if front_port != 443 && cur == "packet-up" {
+            extra["xhttp_mode"] = json!("auto");
+        }
+    }
+    if protocol == "shadowsocks" && transport == "ws" {
+        extra["bridge"] = json!(true);
+        extra["bridge_kind"] = json!("v2ray-plugin");
+    }
+}
+
+pub async fn backfill_domain_inbounds(pool: &SqlitePool) {
+    for ib in list_inbounds(pool).await {
+        if !is_domain_inbound(&ib) { continue; }
+        let mut extra = ib.extra.clone();
+        if !extra.is_object() { extra = json!({}); }
+        let before = extra.clone();
+        let front = front_domain();
+        normalize_domain_extra(&mut extra, &ib.protocol, &ib.transport,
+                               &ib.host, &front, front_port());
+        if !front.is_empty() && (ib.host != front || ib.sni != front) {
+            // SNI/Host must be the front domain, not the panel one.
+            let _ = sqlx::query(
+                "UPDATE inbounds SET host=?, sni=? WHERE id=?")
+                .bind(&front).bind(&front).bind(ib.id)
+                .execute(pool).await;
+        }
+        if extra != before {
+            let _ = sqlx::query(
+                "UPDATE inbounds SET extra_json=?, updated_at=? WHERE id=?")
+                .bind(extra.to_string()).bind(crate::now()).bind(ib.id)
+                .execute(pool).await;
+        }
+    }
+}
+
 pub fn ss_ws_fallback(existing: &[Inbound], domain: &str) -> Option<Inbound> {
     if domain.is_empty() || domain.parse::<std::net::IpAddr>().is_ok() { return None; }
     let has_direct = existing.iter().any(|i| i.enabled
@@ -99,27 +254,50 @@ pub fn ss_ws_fallback(existing: &[Inbound], domain: &str) -> Option<Inbound> {
     let has_ws = existing.iter().any(|i|
         i.protocol == "shadowsocks" && i.transport == "ws");
     if !has_direct || has_ws { return None; }
+    // Neutral random path like every new domain inbound (no
+    // product/protocol string in the request line). Existing
+    // deployments keep their stored path; host tooling reads the
+    // path from the bridges output / VIREON_SS_WS_PATH.
+    let path = unique_domain_path(existing, "ws",
+        &uuid::Uuid::new_v4().simple().to_string()[..6]);
     Some(Inbound { id: 0, tag: "shadowsocks-ws".into(), name: "WS".into(),
         protocol: "shadowsocks".into(), transport: "ws".into(),
-        security: "tls".into(), port: 11005, path: "/vireon-ss".into(),
+        security: "tls".into(), port: 11005, path,
         host: domain.into(), sni: domain.into(), enabled: true,
-        extra: json!({"public_port": 443, "public_host": domain,
+        extra: json!({"mode": "domain", "public_port": front_port(),
+            "public_host": domain,
             "tls_mode": "proxy", "bridge": true,
             "bridge_kind": "v2ray-plugin"}) })
 }
 
-async fn ensure_ss_ws_fallback(pool: &SqlitePool) {
+/// Panel domain for auto domain inbounds: VIREON_PANEL_DOMAIN env,
+/// else host of an existing WS inbound, else the global host setting.
+/// Empty when only an IP / placeholder is known (honest error upstream).
+pub async fn panel_domain(pool: &SqlitePool) -> String {
+    let front = front_domain();
+    if !front.is_empty() { return front; }
+    let env = std::env::var("VIREON_PANEL_DOMAIN").unwrap_or_default();
+    let env = env.trim().to_string();
+    if !env.is_empty() && env.parse::<std::net::IpAddr>().is_err() { return env; }
+    let host = settings::get_all(pool).await
+        .get("host").cloned().unwrap_or_default();
+    if !host.is_empty() && host != "example.com"
+        && host.parse::<std::net::IpAddr>().is_err() { return host; }
     let existing = list_inbounds(pool).await;
-    // Domain = host/sni of an existing WS inbound (panel domain),
-    // else the global host setting when it is a hostname.
-    let mut domain = existing.iter()
+    if let Some(d) = existing.iter()
         .find(|i| i.transport == "ws" && !i.host.is_empty()
             && i.host.parse::<std::net::IpAddr>().is_err())
-        .map(|i| i.host.clone()).unwrap_or_default();
-    if domain.is_empty() {
-        domain = settings::get_all(pool).await
-            .get("host").cloned().unwrap_or_default();
-    }
+        .map(|i| i.host.clone()) { return d; }
+    // "example.com" placeholder is returned for legacy seeding
+    // (SS-WS fallback); domain-mode creation rejects it honestly.
+    if host.is_empty() || host.parse::<std::net::IpAddr>().is_ok() {
+        String::new()
+    } else { host }
+}
+
+async fn ensure_ss_ws_fallback(pool: &SqlitePool) {
+    let existing = list_inbounds(pool).await;
+    let domain = panel_domain(pool).await;
     if let Some(ib) = ss_ws_fallback(&existing, &domain) {
         let now = crate::now();
         let _ = sqlx::query(
@@ -135,7 +313,11 @@ async fn ensure_ss_ws_fallback(pool: &SqlitePool) {
 pub async fn seed_defaults(pool: &SqlitePool) {
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM inbounds")
         .fetch_one(pool).await.unwrap_or(0);
-    if count > 0 { ensure_ss_ws_fallback(pool).await; return; }
+    if count > 0 {
+        backfill_domain_inbounds(pool).await;
+        ensure_ss_ws_fallback(pool).await;
+        return;
+    }
     let map = settings::get_all(pool).await;
     let now = crate::now();
     for proto in INBOUND_PROTOCOLS {
@@ -187,8 +369,8 @@ fn validate(b: &InboundBody, cur: Option<&Inbound>) -> ApiResult<(String,String,
     if path.len() > 256 || path.contains(char::is_whitespace) {
         return Err(ApiError::bad("invalid path"));
     }
-    let host = pick(&b.host, cur.map(|c| c.host.as_str()).unwrap_or(""));
-    let sni = pick(&b.sni, cur.map(|c| c.sni.as_str()).unwrap_or(""));
+    let mut host = pick(&b.host, cur.map(|c| c.host.as_str()).unwrap_or(""));
+    let mut sni = pick(&b.sni, cur.map(|c| c.sni.as_str()).unwrap_or(""));
     for v in [&host, &sni] {
         if !v.is_empty() && !settings::valid_host(v) { return Err(ApiError::bad("invalid host/sni")); }
     }
@@ -198,6 +380,7 @@ fn validate(b: &InboundBody, cur: Option<&Inbound>) -> ApiResult<(String,String,
         if let (Some(dst), Some(src)) = (extra.as_object_mut(), e.as_object()) {
             for (k, v) in src {
                 if k == "reality_private_key" && v.as_str() == Some("***") { continue; }
+                if v.is_null() { dst.remove(k); continue; }
                 dst.insert(k.clone(), v.clone());
             }
         }
@@ -212,6 +395,33 @@ fn validate(b: &InboundBody, cur: Option<&Inbound>) -> ApiResult<(String,String,
             return Err(ApiError::bad("extra.tls_mode must be core or proxy"));
         }
     }
+    // Domain topology normalization (create AND edit, any client):
+    // an inbound behind the front domain (mode=domain, SS-WS
+    // bridge, tls_mode=proxy, public_port=443/front port, or a
+    // domain transport on an internal 11001..=11999 port with a
+    // domain host + path) always carries mode=domain +
+    // public_port=VIREON_FRONT_PORT. Previously inbounds
+    // created/edited without those keys (empty public_port from the
+    // form, manual API creates) leaked their internal listen port
+    // into subscription links and vanished from nginx routes.
+    {
+        let probe = Inbound { id: cur.map(|c| c.id).unwrap_or(0),
+            tag: String::new(), name: String::new(),
+            protocol: protocol.clone(), transport: transport.clone(),
+            security: security.clone(), port, path: path.clone(),
+            host: host.clone(), sni: sni.clone(), enabled,
+            extra: extra.clone() };
+        if is_domain_inbound(&probe) {
+            let front = front_domain();
+            normalize_domain_extra(&mut extra, &protocol, &transport,
+                                   &host, &front, front_port());
+            if !front.is_empty() {
+                // SNI/Host in links must be the front domain.
+                host = front.clone();
+                sni = front;
+            }
+        }
+    }
     if security == "reality" {
         let pk = extra.get("reality_public_key").and_then(|v| v.as_str()).unwrap_or("");
         if pk.is_empty() {
@@ -224,6 +434,10 @@ fn validate(b: &InboundBody, cur: Option<&Inbound>) -> ApiResult<(String,String,
 
 #[derive(Deserialize, Default)]
 pub struct InboundBody {
+    /// "domain" = auto front-domain inbound (internal port, unique
+    /// path, nginx route generated); "direct" = allocated/custom port
+    /// on the server IP. Absent = legacy behaviour (existing clients).
+    pub mode: Option<String>,
     pub tag: Option<String>, pub name: Option<String>, pub protocol: Option<String>,
     pub transport: Option<String>, pub security: Option<String>, pub port: Option<i64>,
     pub path: Option<String>, pub host: Option<String>, pub sni: Option<String>,
@@ -269,7 +483,9 @@ pub async fn set_user_inbounds(pool: &SqlitePool, user_id: i64,
 pub async fn list(State(state): State<crate::AppState>) -> ApiResult<Json<Value>> {
     let pool = state.pool().await;
     let items: Vec<Value> = list_inbounds(&pool).await.iter().map(|i| i.to_json()).collect();
-    Ok(Json(json!({"items": items,
+    Ok(Json(json!({"items": items, "domain": panel_domain(&pool).await,
+        "front_port": front_port(),
+        "domain_transports": DOMAIN_TRANSPORTS,
         "protocols": INBOUND_PROTOCOLS, "transports": TRANSPORTS, "securities": SECURITIES})))
 }
 
@@ -389,17 +605,367 @@ pub async fn ports(State(state): State<crate::AppState>) -> ApiResult<Json<Value
                            port_free_to_bind)))
 }
 
+// ---------- Auto domain inbounds (Arshia-Panel style) ----------
+// Creating an inbound in "domain" mode just works on the front
+// domain:VIREON_FRONT_PORT (default 443):
+// the panel auto-assigns a free internal port and a unique path,
+// defaults host/SNI to the panel domain, forces tls terminated by the
+// reverse proxy, and generates nginx location routes (applied by the
+// panel when VIREON_NGINX_ROUTES_FILE is set, or by
+// scripts/sync_nginx_routes.py from the host sync watcher). Many
+// domain inbounds share the front port via distinct paths; no
+// allocated port
+// per inbound. Direct mode keeps allocated/custom IP ports.
+
+pub const DOMAIN_TRANSPORTS: [&str; 4] = ["ws", "xhttp", "httpupgrade", "grpc"];
+
+pub fn is_domain_mode(ib: &Inbound) -> bool {
+    is_domain_inbound(ib)
+}
+
+/// First free internal port in 11001..=11999: not used by an enabled
+/// inbound and not currently listening on the host.
+pub fn auto_internal_port(existing: &[Inbound], listening: &BTreeSet<i64>) -> Option<i64> {
+    let used: BTreeSet<i64> = existing.iter().filter(|i| i.enabled)
+        .map(|i| i.port).collect();
+    (11001..=11999).find(|p| !used.contains(p) && !listening.contains(p))
+}
+
+/// Unique neutral path not used by any inbound. Iran/DPI: the old
+/// /vireon-<protocol>-<suffix> shape advertised the panel and the
+/// protocol in every request line; new inbounds get a path that
+/// looks like an ordinary API route. Existing inbounds keep their
+/// paths (renaming would break live configs/nginx routes).
+pub fn unique_domain_path(existing: &[Inbound], transport: &str, suffix: &str) -> String {
+    let taken: BTreeSet<&str> = existing.iter().map(|i| i.path.as_str()).collect();
+    // grpc: the path IS the serviceName (path minus leading '/').
+    // A slash-bearing serviceName (api/v1/<random>) makes some
+    // clients (ZedSecure/Xray, measured live 2026-12-22 on
+    // vmess-grpc) POST the bare service path without the /Tun
+    // method suffix, and the core 404s it. New grpc inbounds get a
+    // single-segment neutral path so serviceName has no slash and
+    // clients append /Tun normally. Existing grpc inbounds keep
+    // their path; nginx_routes_conf emits a bare-path shim for them.
+    let base = if transport == "grpc" {
+        format!("/api-{suffix}")
+    } else {
+        format!("/api/v1/{suffix}")
+    };
+    if !taken.contains(base.as_str()) { return base; }
+    for n in 2..1000 {
+        let cand = format!("{base}-{n}");
+        if !taken.contains(cand.as_str()) { return cand; }
+    }
+    format!("{base}-{}", crate::now())
+}
+
+pub fn valid_domain_path(path: &str) -> bool {
+    path.starts_with('/') && path.len() > 1 && path.len() <= 128
+        && !path.contains("..")
+        && path.chars().all(|c| c.is_ascii_alphanumeric()
+            || matches!(c, '/' | '-' | '_' | '.'))
+}
+
+/// nginx location blocks for ALL enabled domain inbounds (ws,
+/// xhttp, httpupgrade, grpc, SS-WS bridge), however they were
+/// created. Duplicate paths: first inbound wins (nginx would
+/// reject duplicate locations and take every route down).
+pub fn nginx_routes_conf(inbounds: &[Inbound]) -> String {
+    let mut out = String::from(
+        "# Generated by Vireon - do not edit. Include inside the front\n\
+         # domain HTTP server block: include <this-file>;\n\
+         # Only inbound paths are routed here - never add a panel/\n\
+         # admin location to the front server block; everything else\n\
+         # on the front hostname falls to the decoy/404 fallback\n\
+         # (installer/nginx-front.conf.example). Do not duplicate\n\
+         # these locations statically in the front server block:\n\
+         # nginx rejects duplicate locations, and a stale static\n\
+         # copy silently shadows the generated route.\n\
+         # BEGIN VIREON GENERATED ROUTES\n");
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for ib in inbounds.iter().filter(|i| i.enabled && is_domain_inbound(i)) {
+        let path = if ib.path.starts_with('/') { ib.path.clone() }
+            else { format!("/{}", ib.path) };
+        if !valid_domain_path(&path) || !seen.insert(path.clone()) { continue; }
+        // xhttp and grpc clients append sub-paths (xhttp session
+        // paths; grpc POSTs to /<serviceName>/Tun), so both need a
+        // prefix location: an exact `location =` never matches the
+        // real request and it falls through to the decoy/404
+        // (measured live 2026-12-22: new vmess/trojan grpc inbounds
+        // with exact locations got no ping while the older static
+        // prefix vless-grpc location worked). ws/httpupgrade/SS-WS
+        // request the path itself and match exactly.
+        let loc = if matches!(ib.transport.as_str(), "xhttp" | "grpc") {
+            format!("location {path} ")
+        } else {
+            format!("location = {path} ")
+        };
+        out.push_str(&format!("\n# {} {} {} -> 127.0.0.1:{}\n", ib.tag,
+            ib.protocol, ib.transport, ib.port));
+        if ib.transport == "grpc" {
+            // Bare-path shim: with a slash-bearing serviceName
+            // (legacy /api/v1/<random> paths) some clients POST the
+            // bare service path without /Tun and the core 404s
+            // (vmess-grpc, live 2026-12-22). The exact location
+            // wins over the prefix one for that request and
+            // grpc_pass with a URI rewrites it to <path>/Tun.
+            // Normal /<serviceName>/Tun requests hit the prefix
+            // location below unchanged.
+            out.push_str(&format!(
+                "location = {path} {{\n    grpc_pass grpc://127.0.0.1:{}{path}/Tun;\n    grpc_set_header Host $host;\n    grpc_read_timeout 86400s;\n}}\n",
+                ib.port));
+            out.push_str(&format!(
+                "{loc}{{\n    grpc_pass grpc://127.0.0.1:{};\n    grpc_set_header Host $host;\n    grpc_read_timeout 86400s;\n}}\n",
+                ib.port));
+        } else {
+            // httpupgrade only: Xray/ZedSecure clients send a
+            // WebSocket-style handshake (Sec-WebSocket-Key etc.) and
+            // sing-box's httpupgrade server 404s any request carrying
+            // Sec-WebSocket-Key (verified live 2026-12-21: blanking
+            // these four headers -> 101 + traffic). ws/xhttp/SS-WS
+            // must keep their Sec-WebSocket-* headers.
+            let ws_blank = if ib.transport == "httpupgrade" {
+                "    proxy_set_header Sec-WebSocket-Key \"\";\n    proxy_set_header Sec-WebSocket-Version \"\";\n    proxy_set_header Sec-WebSocket-Protocol \"\";\n    proxy_set_header Sec-WebSocket-Extensions \"\";\n"
+            } else { "" };
+            out.push_str(&format!(
+                "{loc}{{\n    proxy_pass http://127.0.0.1:{};\n    proxy_http_version 1.1;\n    proxy_set_header Upgrade $http_upgrade;\n    proxy_set_header Connection \"upgrade\";\n    proxy_set_header Host $host;\n{}    proxy_set_header X-Real-IP $remote_addr;\n    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n    proxy_set_header X-Forwarded-Proto $scheme;\n    proxy_buffering off;\n    proxy_request_buffering off;\n    proxy_read_timeout 86400s;\n    proxy_send_timeout 86400s;\n}}\n",
+                ib.port, ws_blank));
+        }
+    }
+    out.push_str("\n# END VIREON GENERATED ROUTES\n");
+    out
+}
+
+/// Extract `location ... { ... }` blocks (with an immediately
+/// preceding comment line) from an nginx conf fragment.
+/// Returns (location_path, block_text, generated_comment, exact).
+/// `exact` distinguishes `location = /x` from prefix `location /x`:
+/// both may legitimately coexist for one path (grpc bare-path shim
+/// next to its prefix route), so merge keys on (exact, path), not
+/// path alone — otherwise a manual exact location is dropped just
+/// because a generated prefix route shares its path.
+pub fn nginx_location_blocks(conf: &str) -> Vec<(String, String, bool, bool)> {
+    let mut out = vec![];
+    let lines: Vec<&str> = conf.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i].trim_start();
+        if !line.starts_with("location ") && !line.starts_with("location\t") {
+            i += 1; continue;
+        }
+        let rest = line["location".len()..].trim_start();
+        let exact = rest.starts_with('=');
+        let rest = rest.strip_prefix('=').map(|r| r.trim_start()).unwrap_or(rest);
+        let path = rest.split(|c: char| c.is_whitespace() || c == '{')
+            .next().unwrap_or("").to_string();
+        // Brace-match from the first '{' on/after this line.
+        let mut depth = 0i32; let mut started = false; let mut j = i;
+        while j < lines.len() {
+            for c in lines[j].chars() {
+                if c == '{' { depth += 1; started = true; }
+                else if c == '}' { depth -= 1; }
+            }
+            j += 1;
+            if started && depth <= 0 { break; }
+        }
+        let generated_comment = i > 0 && lines[i - 1].trim_start()
+            .starts_with('#') && lines[i - 1].contains(" -> 127.0.0.1:");
+        let start = if generated_comment { i - 1 } else { i };
+        out.push((path, lines[start..j].join("\n") + "\n", generated_comment, exact));
+        i = j;
+    }
+    out
+}
+
+/// Merge freshly generated routes with manual locations already in
+/// the routes file. Regeneration previously overwrote the whole
+/// file: when generation came back empty (domain inbounds not
+/// recognised), hand-written locations were lost and every such
+/// config died. Manual blocks (no generated comment, path not in
+/// the new generated set) are preserved verbatim; stale generated
+/// blocks are dropped so disabling an inbound removes its route.
+pub fn merge_nginx_routes(existing: &str, generated: &str) -> String {
+    let generated_keys: BTreeSet<(bool, String)> =
+        nginx_location_blocks(generated)
+            .into_iter().map(|(p, _, _, exact)| (exact, p)).collect();
+    let manual: Vec<String> = nginx_location_blocks(existing).into_iter()
+        .filter(|(path, _, gen, exact)|
+            !gen && !generated_keys.contains(&(*exact, path.clone())))
+        .map(|(_, block, _, _)| block).collect();
+    if manual.is_empty() { return generated.to_string(); }
+    format!("{generated}\n# Manual locations preserved by Vireon\n{}\n",
+        manual.join("\n"))
+}
+
+fn run_shell(cmd: &str) -> Result<(), String> {
+    if cmd.trim().is_empty() { return Ok(()); }
+    let out = std::process::Command::new("sh").arg("-c").arg(cmd)
+        .output().map_err(|e| e.to_string())?;
+    if out.status.success() { Ok(()) } else {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let err = err.trim();
+        Err(if err.is_empty() { format!("command failed: {cmd}") }
+            else { err.chars().take(500).collect() })
+    }
+}
+
+/// Write generated nginx routes + test + reload, with rollback to the
+/// previous file content on any failure. Only when the operator set
+/// VIREON_NGINX_ROUTES_FILE (panel can write it); otherwise the host
+/// sync script applies routes and we say so honestly.
+pub async fn apply_nginx_routes(pool: &SqlitePool) -> Value {
+    let file = std::env::var("VIREON_NGINX_ROUTES_FILE").unwrap_or_default();
+    if file.trim().is_empty() {
+        return json!({"status": "not_configured",
+            "hint": "set VIREON_NGINX_ROUTES_FILE on the panel or run scripts/sync_nginx_routes.py in the host sync watcher"});
+    }
+    let generated = nginx_routes_conf(&list_inbounds(pool).await);
+    let old = std::fs::read_to_string(&file).ok();
+    // Never clobber hand-written locations in the routes file.
+    let conf = merge_nginx_routes(old.as_deref().unwrap_or(""), &generated);
+    if old.as_deref() == Some(conf.as_str()) {
+        return json!({"status": "unchanged", "file": file});
+    }
+    let tmp = format!("{file}.tmp");
+    let write = std::fs::write(&tmp, &conf)
+        .and_then(|_| std::fs::rename(&tmp, &file));
+    if let Err(e) = write {
+        return json!({"status": "error", "file": file,
+            "error": format!("write routes file: {e}")});
+    }
+    let test_cmd = std::env::var("VIREON_NGINX_TEST_CMD").unwrap_or_default();
+    let reload_cmd = std::env::var("VIREON_NGINX_RELOAD_CMD").unwrap_or_default();
+    let result = run_shell(&test_cmd).and_then(|_| run_shell(&reload_cmd));
+    match result {
+        Ok(()) => json!({"status": "applied", "file": file}),
+        Err(e) => {
+            // Roll back file and best-effort reload of the old config.
+            match &old {
+                Some(c) => { let _ = std::fs::write(&file, c); }
+                None => { let _ = std::fs::remove_file(&file); }
+            }
+            let _ = run_shell(&reload_cmd);
+            json!({"status": "error", "file": file, "rolled_back": true,
+                "error": e})
+        }
+    }
+}
+
+/// GET /api/inbounds/nginx — generated routes for host sync tooling.
+pub async fn nginx_routes(State(state): State<crate::AppState>) -> ApiResult<Json<Value>> {
+    let pool = state.pool().await;
+    let all = list_inbounds(&pool).await;
+    let routes: Vec<Value> = all.iter()
+        .filter(|i| i.enabled && is_domain_inbound(i))
+        .map(|i| json!({"tag": i.tag, "protocol": i.protocol,
+            "transport": i.transport, "path": i.path, "port": i.port,
+            "public_host": public_host(i, ""), "public_port": public_port(i)}))
+        .collect();
+    Ok(Json(json!({"conf": nginx_routes_conf(&all), "routes": routes})))
+}
+
+/// Transform a create/update body in domain mode into concrete fields.
+/// `cur` is the existing inbound on update (keeps its port/path).
+async fn prepare_domain_body(pool: &SqlitePool, body: &mut InboundBody,
+                             cur: Option<&Inbound>) -> ApiResult<()> {
+    let domain = panel_domain(pool).await;
+    if domain.is_empty() || domain == "example.com" {
+        return Err(ApiError::bad(
+            "panel domain is not configured (set host setting or VIREON_PANEL_DOMAIN)"));
+    }
+    let protocol = body.protocol.clone()
+        .or_else(|| cur.map(|c| c.protocol.clone()))
+        .unwrap_or_else(|| "vless".into());
+    let transport = body.transport.clone()
+        .or_else(|| cur.map(|c| c.transport.clone()))
+        .unwrap_or_else(|| "ws".into());
+    if protocol == "shadowsocks" && transport != "ws" {
+        return Err(ApiError::bad(
+            "shadowsocks on domain uses ws (v2ray-plugin); direct SS needs an allocated port"));
+    }
+    if !DOMAIN_TRANSPORTS.contains(&transport.as_str()) {
+        return Err(ApiError::bad(
+            "domain mode transport must be ws/xhttp/httpupgrade/grpc (tcp/reality need a direct allocated port)"));
+    }
+    if body.security.as_deref() == Some("reality") {
+        return Err(ApiError::bad("reality needs direct mode with an allocated port"));
+    }
+    let existing = list_inbounds(pool).await;
+    if protocol == "shadowsocks"
+        && !existing.iter().any(|i| i.enabled && i.protocol == "shadowsocks"
+            && i.transport == "tcp" && Some(i.id) != cur.map(|c| c.id)) {
+        return Err(ApiError::bad(
+            "shadowsocks domain bridge needs an enabled direct shadowsocks inbound first"));
+    }
+    body.protocol = Some(protocol.clone());
+    body.transport = Some(transport.clone());
+    body.security = Some("tls".into());
+    if body.port.is_none() && cur.is_none() {
+        body.port = Some(auto_internal_port(&existing, &listening_ports())
+            .ok_or_else(|| ApiError::internal("no free internal port"))?);
+    }
+    let path = body.path.clone().filter(|p| !p.is_empty())
+        .or_else(|| cur.map(|c| c.path.clone()).filter(|p| !p.is_empty()));
+    let path = match path {
+        Some(p) => {
+            let p = if p.starts_with('/') { p } else { format!("/{p}") };
+            if !valid_domain_path(&p) {
+                return Err(ApiError::bad("invalid domain path"));
+            }
+            if existing.iter().any(|i| i.path == p
+                && Some(i.id) != cur.map(|c| c.id)) {
+                return Err(ApiError::bad(format!("path {p} is already used")));
+            }
+            p
+        }
+        None => unique_domain_path(&existing, &transport,
+            &uuid::Uuid::new_v4().simple().to_string()[..6]),
+    };
+    body.path = Some(path);
+    if !front_domain().is_empty() {
+        body.host = Some(domain.clone());
+        body.sni = Some(domain.clone());
+    } else {
+        if body.host.as_deref().unwrap_or("").is_empty() && cur.is_none() {
+            body.host = Some(domain.clone());
+        }
+        if body.sni.as_deref().unwrap_or("").is_empty() && cur.is_none() {
+            body.sni = Some(domain.clone());
+        }
+    }
+    let mut extra = body.extra.clone().unwrap_or(json!({}));
+    if !extra.is_object() { extra = json!({}); }
+    // panel_domain() already prefers VIREON_FRONT_DOMAIN, so
+    // `domain` is the front domain when one is configured; SNI/Host
+    // and public_host must all be that domain.
+    normalize_domain_extra(&mut extra, &protocol, &transport,
+                           &domain, &front_domain(), front_port());
+    extra["public_host"] = json!(domain);
+    body.extra = Some(extra);
+    Ok(())
+}
+
+
 pub async fn create(State(state): State<crate::AppState>,
-    Extension(ctx): Extension<AdminCtx>, Json(body): Json<InboundBody>) -> ApiResult<Json<Value>>
+    Extension(ctx): Extension<AdminCtx>, Json(mut body): Json<InboundBody>) -> ApiResult<Json<Value>>
 {
+    let pool = state.pool().await;
+    match body.mode.as_deref() {
+        Some("domain") => prepare_domain_body(&pool, &mut body, None).await?,
+        Some("direct") | None => {}
+        Some(_) => return Err(ApiError::bad("mode must be domain or direct")),
+    }
     let (protocol, transport, security, path, port, host, sni, name, enabled, extra) =
         validate(&body, None)?;
-    let tag = body.tag.clone().filter(|t| !t.trim().is_empty())
+    let mut tag = body.tag.clone().filter(|t| !t.trim().is_empty())
         .unwrap_or_else(|| format!("{protocol}-{transport}-{port}"));
     if tag.len() > 64 || tag.contains(char::is_whitespace) {
         return Err(ApiError::bad("invalid tag"));
     }
-    let pool = state.pool().await;
+    if body.mode.as_deref() == Some("domain")
+        && list_inbounds(&pool).await.iter().any(|i| i.tag == tag) {
+        tag = format!("{tag}-{}", &uuid::Uuid::new_v4().simple().to_string()[..6]);
+    }
     check_port_conflict(&pool, port, enabled, None).await?;
     let now = crate::now();
     let extra = encrypt_extra_secrets(&extra)?;
@@ -412,7 +978,10 @@ pub async fn create(State(state): State<crate::AppState>,
     audit::log(&pool, Some(ctx.admin_id), "inbound.create", &tag, "").await;
     let ib = list_inbounds(&pool).await.into_iter().find(|i| i.id == id)
         .ok_or_else(|| ApiError::internal("inbound vanished"))?;
-    Ok(Json(ib.to_json()))
+    let mut out = ib.to_json();
+    backfill_domain_inbounds(&pool).await;
+    out["nginx"] = apply_nginx_routes(&pool).await;
+    Ok(Json(out))
 }
 
 async fn fetch(pool: &SqlitePool, id: i64) -> ApiResult<Inbound> {
@@ -422,10 +991,26 @@ async fn fetch(pool: &SqlitePool, id: i64) -> ApiResult<Inbound> {
 
 pub async fn update(State(state): State<crate::AppState>,
     Extension(ctx): Extension<AdminCtx>, Path(id): Path<i64>,
-    Json(body): Json<InboundBody>) -> ApiResult<Json<Value>>
+    Json(mut body): Json<InboundBody>) -> ApiResult<Json<Value>>
 {
     let pool = state.pool().await;
     let cur = fetch(&pool, id).await?;
+    match body.mode.as_deref() {
+        Some("domain") => prepare_domain_body(&pool, &mut body, Some(&cur)).await?,
+        Some("direct") => {
+            // Switching to direct: drop domain routing keys.
+            let mut extra = body.extra.clone().unwrap_or(json!({}));
+            if let Some(o) = extra.as_object_mut() {
+                o.insert("mode".into(), Value::Null);
+                o.insert("public_port".into(), Value::Null);
+                o.insert("public_host".into(), Value::Null);
+                o.insert("tls_mode".into(), Value::Null);
+            }
+            body.extra = Some(extra);
+        }
+        None => {}
+        Some(_) => return Err(ApiError::bad("mode must be domain or direct")),
+    }
     let (protocol, transport, security, path, port, host, sni, name, enabled, extra) =
         validate(&body, Some(&cur))?;
     check_port_conflict(&pool, port, enabled, Some(id)).await?;
@@ -437,7 +1022,10 @@ pub async fn update(State(state): State<crate::AppState>,
         .bind(if enabled { 1 } else { 0 }).bind(extra.to_string())
         .bind(crate::now()).bind(id).execute(&pool).await?;
     audit::log(&pool, Some(ctx.admin_id), "inbound.update", &tag, "").await;
-    Ok(Json(fetch(&pool, id).await?.to_json()))
+    let mut out = fetch(&pool, id).await?.to_json();
+    backfill_domain_inbounds(&pool).await;
+    out["nginx"] = apply_nginx_routes(&pool).await;
+    Ok(Json(out))
 }
 
 pub async fn delete(State(state): State<crate::AppState>,
@@ -447,7 +1035,8 @@ pub async fn delete(State(state): State<crate::AppState>,
     let cur = fetch(&pool, id).await?;
     sqlx::query("DELETE FROM inbounds WHERE id=?").bind(id).execute(&pool).await?;
     audit::log(&pool, Some(ctx.admin_id), "inbound.delete", &cur.tag, "").await;
-    Ok(Json(json!({"ok": true})))
+    backfill_domain_inbounds(&pool).await;
+    Ok(Json(json!({"ok": true, "nginx": apply_nginx_routes(&pool).await})))
 }
 
 /// Client link for one user on one inbound.
@@ -455,21 +1044,30 @@ pub fn inbound_link(ib: &Inbound, credential: &str, extra: &Value,
     global_host: &str, geo: &geo::GeoInfo) -> Result<String, String>
 {
     // Client-facing endpoint may differ from the core listen socket:
-    // behind a reverse proxy (Altare domain :443 -> nginx -> local WS
-    // inbound :11001) the link must carry the public port, not the
-    // listen port, or every config except direct-UDP WireGuard gets
-    // no ping. extra.public_port / extra.public_host override.
-    let public_host = ib.extra_str("public_host");
-    let host = if !public_host.is_empty() { public_host }
-        else if ib.host.is_empty() { global_host } else { &ib.host };
-    let public_port = ib.extra.get("public_port").and_then(|v| v.as_i64())
-        .filter(|p| (1..=65535).contains(p)).unwrap_or(ib.port);
+    // behind a reverse proxy (front domain:VIREON_FRONT_PORT ->
+    // nginx -> local WS inbound :11001) the link must carry the
+    // public port, not the listen port, or every config except
+    // direct-UDP WireGuard gets no ping.
+    let front = front_domain();
+    let domain_ib = is_domain_inbound(ib);
+    // SNI/Host must be the front domain when one is configured,
+    // even if the stored row predates it (backfill also fixes it).
+    let host_owned;
+    let host = if domain_ib && !front.is_empty() {
+        host_owned = front.clone(); &host_owned
+    } else { public_host(ib, global_host) };
+    let sni_owned;
+    let sni = if domain_ib && !front.is_empty() {
+        sni_owned = front; &sni_owned
+    } else { &ib.sni };
+    // Domain inbounds: always the front port, never internal.
+    let public_port = public_port(ib);
     let base = geo::config_name(geo, &ib.protocol);
     let name = if ib.name.is_empty() || ib.name == ib.protocol { base }
         else { format!("{base} {}", ib.name) };
     let ctx = protocols::LinkCtx { host, port: public_port, name: &name,
         wg_server_public: "", transport: &ib.transport, security: &ib.security,
-        path: &ib.path, sni: &ib.sni, insecure: false, pinned_ca256: "",
+        path: &ib.path, sni, insecure: false, pinned_ca256: "",
         mtu: 1280, keepalive: 25, dns: "1.1.1.1", up_mbps: 0, down_mbps: 0,
         obfs_password: "", wg_ws: false,
         reality_public_key: ib.extra_str("reality_public_key"),
@@ -480,29 +1078,11 @@ pub fn inbound_link(ib: &Inbound, credential: &str, extra: &Value,
 async fn users_for(pool: &SqlitePool, protocol: &str, inbound_id: i64)
     -> ApiResult<Vec<protocols::ServerUser>>
 {
-    // Per-user inbound selection: no user_inbounds rows = all
-    // inbounds; rows = only those inbounds carry this user.
-    let rows = sqlx::query(
-        "SELECT u.username AS username, up.credential AS credential, up.extra_json AS extra_json \
-         FROM user_protocols up JOIN users u ON u.id=up.user_id \
-         WHERE up.protocol=? AND up.enabled=1 AND u.enabled=1 \
-           AND (NOT EXISTS (SELECT 1 FROM user_inbounds ui WHERE ui.user_id=u.id) \
-                OR EXISTS (SELECT 1 FROM user_inbounds ui \
-                           WHERE ui.user_id=u.id AND ui.inbound_id=?)) \
-         ORDER BY u.id")
-        .bind(protocol).bind(inbound_id).fetch_all(pool).await?;
-    // Decrypt only for core config generation; failure is a clear
-    // error, never ciphertext credentials in the config.
-    let mut users = Vec::new();
-    for r in &rows {
-        let credential = secrets::decrypt_secret(&r.get::<String, _>("credential"))
-            .map_err(|e| ApiError::internal(format!("credential for {protocol}: {e}")))?;
-        users.push(protocols::ServerUser {
-            username: r.get("username"), credential,
-            extra: serde_json::from_str(&r.get::<String, _>("extra_json")).unwrap_or(json!({})),
-        });
-    }
-    Ok(users)
+    // Truly-active users only (enabled + started + not expired +
+    // volume left), per-user inbound selection applied; corrupt
+    // extra_json / decrypt failure is a hard error. See
+    // protocols::active_server_users.
+    protocols::active_server_users(pool, protocol, Some(inbound_id)).await
 }
 
 fn singbox_inbound(ib: &Inbound, users: &[protocols::ServerUser]) -> Result<Value, String> {
@@ -549,7 +1129,14 @@ fn xray_inbound(ib: &Inbound, users: &[protocols::ServerUser]) -> Result<Value, 
         _ => json!({"password": u.credential, "email": u.username,
             "method": protocols::SS_METHOD}),
     }).collect();
-    let mut stream = json!({"network": ib.transport, "security": ib.security});
+    // Domain mode: nginx terminates TLS on the front domain and
+    // proxies plain HTTP to the xray sidecar on loopback. Keeping
+    // security=tls here pointed xray at cert files that do not
+    // exist on such hosts (same trap as sing-box tls_mode=proxy);
+    // the client link still says security=tls.
+    let proxy_tls = ib.extra_str("tls_mode") == "proxy";
+    let security = if proxy_tls { "none" } else { ib.security.as_str() };
+    let mut stream = json!({"network": ib.transport, "security": security});
     match ib.transport.as_str() {
         "ws" => stream["wsSettings"] = json!({"path": if ib.path.is_empty() { "/" } else { &ib.path },
             "headers": {"Host": ib.host}}),
@@ -558,14 +1145,17 @@ fn xray_inbound(ib: &Inbound, users: &[protocols::ServerUser]) -> Result<Value, 
             "path": if ib.path.is_empty() { "/" } else { &ib.path }, "host": ib.host}),
         "xhttp" => stream["xhttpSettings"] = json!({
             "path": if ib.path.is_empty() { "/" } else { &ib.path }, "host": ib.host,
-            "mode": ib.extra_str("xhttp_mode")}),
+            "mode": xhttp_mode(ib)}),
         _ => {}
     }
-    if ib.security == "tls" {
+    if security == "tls" {
+        let cert = ib.extra_str("cert_path");
+        let key = ib.extra_str("key_path");
         stream["tlsSettings"] = json!({"serverName": ib.sni,
-            "certificates": [{"certificateFile": "/etc/vireon/cert.pem",
-                "keyFile": "/etc/vireon/key.pem"}]});
-    } else if ib.security == "reality" {
+            "certificates": [{
+                "certificateFile": if cert.is_empty() { "/etc/vireon/cert.pem" } else { cert },
+                "keyFile": if key.is_empty() { "/etc/vireon/key.pem" } else { key }}]});
+    } else if security == "reality" {
         stream["realitySettings"] = json!({"show": false,
             "dest": format!("{}:443", ib.sni), "xver": 0,
             "serverNames": [ib.sni],
@@ -578,19 +1168,57 @@ fn xray_inbound(ib: &Inbound, users: &[protocols::ServerUser]) -> Result<Value, 
             "network": "tcp"}),
         _ => json!({"clients": clients}),
     };
-    Ok(json!({"tag": ib.tag, "listen": "0.0.0.0", "port": ib.port,
+    // Behind the reverse proxy the sidecar only needs loopback;
+    // direct inbounds listen on all interfaces (allocated port).
+    let listen = if proxy_tls { "127.0.0.1" } else { "0.0.0.0" };
+    Ok(json!({"tag": ib.tag, "listen": listen, "port": ib.port,
         "protocol": ib.protocol, "settings": settings, "streamSettings": stream}))
+}
+
+/// xhttp mode shared by server config and client link; empty/invalid
+/// extra falls back to "auto" (xray rejects an empty mode string in
+/// some clients, and link/server must agree). Front kind wins over a
+/// stale extra: a direct front (port != 443) never serves packet-up
+/// (left over from a CDN front), and a CDN front (:443) serves
+/// packet-up even before backfill writes it.
+pub fn xhttp_mode_with(ib: &Inbound, front: &str, front_port: i64) -> &'static str {
+    match ib.extra_str("xhttp_mode") {
+        "packet-up" if front_port != 443 => "auto",
+        "packet-up" => "packet-up",
+        "stream-up" => "stream-up",
+        "stream-one" => "stream-one",
+        _ if cdn_front(front, front_port) => "packet-up",
+        _ => "auto",
+    }
+}
+pub fn xhttp_mode(ib: &Inbound) -> &'static str {
+    xhttp_mode_with(ib, &front_domain(), front_port())
+}
+
+/// Inbounds served by the xray sidecar instead of sing-box.
+/// sing-box has no xhttp transport (verified 1.14.10), so xhttp
+/// inbounds must never enter the sing-box config — previously one
+/// enabled xhttp inbound made the whole singbox config endpoint
+/// fail and broke sync for every other protocol too.
+pub fn needs_xray(ib: &Inbound) -> bool {
+    ib.transport == "xhttp"
 }
 
 #[derive(Deserialize, Default)]
 pub struct ConfigQuery { pub engine: Option<String> }
 
 /// GET /api/inbounds/config?engine=singbox|xray — full core config for
-/// all enabled inbounds. Reality private keys are included (admin-only
-/// endpoint; this config is what the core runs).
+/// all enabled inbounds plus (sing-box) the WireGuard endpoint.
+/// Reality/WG private keys are included: owner/admin only, this
+/// config is exactly what the core runs.
 pub async fn core_config(State(state): State<crate::AppState>,
+    Extension(ctx): Extension<AdminCtx>,
     Query(q): Query<ConfigQuery>) -> ApiResult<Json<Value>>
 {
+    if !ctx.is_full() {
+        return Err(ApiError::forbidden(
+            "core config is owner/admin only (contains core secrets)"));
+    }
     let pool = state.pool().await;
     let engine = q.engine.as_deref().unwrap_or("singbox");
     if !["singbox", "xray"].contains(&engine) {
@@ -598,6 +1226,7 @@ pub async fn core_config(State(state): State<crate::AppState>,
     }
     let mut inbounds = vec![];
     let mut bridges = vec![];
+    let mut sidecar = vec![];
     let mut stat_users: Vec<String> = vec![];
     let mut stat_inbounds: Vec<String> = vec![];
     let all_inbounds = list_inbounds(&pool).await;
@@ -619,8 +1248,22 @@ pub async fn core_config(State(state): State<crate::AppState>,
                 "listen": format!("127.0.0.1:{}", ib.port),
                 "upstream": direct_ss_port.map(|p| format!("127.0.0.1:{p}")),
                 "server_plugin_opts": format!(
-                    "server;mode=websocket;host={};path={}", ib.host, ib.path),
-                "public_host": ib.host, "public_port": 443}));
+                    "server;mode=websocket;host={};path={};mux=0", ib.host, ib.path),
+                "public_host": public_host(ib, ""), "public_port": public_port(ib)}));
+            continue;
+        }
+        // Engine split: sing-box serves everything except xhttp;
+        // the xray sidecar serves ONLY xhttp inbounds. Emitting all
+        // inbounds for xray would collide with sing-box listen
+        // ports, and emitting xhttp for sing-box broke the whole
+        // config (one disabled-on-sandbox xhttp inbound froze sync).
+        if engine == "xray" && !needs_xray(ib) { continue; }
+        if engine == "singbox" && needs_xray(ib) {
+            sidecar.push(json!({"tag": ib.tag, "protocol": ib.protocol,
+                "transport": ib.transport, "path": ib.path,
+                "kind": "xray", "listen": format!("127.0.0.1:{}", ib.port),
+                "public_host": public_host(ib, ""),
+                "public_port": public_port(ib)}));
             continue;
         }
         let users = users_for(&pool, &ib.protocol, ib.id).await?;
@@ -644,12 +1287,35 @@ pub async fn core_config(State(state): State<crate::AppState>,
         // the clash_secret setting when configured (encrypted at
         // rest), matching the agent secret file.
         let map = settings::get_all(&pool).await;
+        // WireGuard is a sing-box endpoint, not an inbound, so it
+        // never came from the inbounds table: without this the host
+        // kept a hand-maintained endpoint whose peers went stale
+        // (disabled/expired users kept connecting). Peers are the
+        // truly-active users only. WG disabled => explicit empty
+        // endpoints[] so sync removes the host endpoint instead of
+        // preserving it.
+        let wg_ps = settings::protocol_settings(&map, "wireguard");
+        let endpoints = if wg_ps.enabled {
+            let wg_users = protocols::active_server_users(
+                &pool, "wireguard", None).await?;
+            for u in &wg_users {
+                if !stat_users.contains(&u.username) {
+                    stat_users.push(u.username.clone());
+                }
+            }
+            let wg_priv = settings::wg_server_private(&pool).await
+                .map_err(ApiError::internal)?;
+            vec![protocols::wireguard_endpoint(
+                wg_ps.port, &wg_users, &wg_priv, wg_ps.mtu)
+                .map_err(ApiError::bad)?]
+        } else { vec![] };
         let clash_secret = secrets::decrypt_secret(
             map.get("clash_secret").map(|s| s.as_str()).unwrap_or(""))
             .unwrap_or_default();
         let mut clash = json!({"external_controller": "127.0.0.1:9090"});
         if !clash_secret.is_empty() { clash["secret"] = json!(clash_secret); }
         json!({"log": {"level": "info"}, "inbounds": inbounds,
+            "endpoints": endpoints,
             "outbounds": [{"type": "direct", "tag": "direct"}],
             "route": {"final": "direct"},
             "experimental": {
@@ -668,7 +1334,10 @@ pub async fn core_config(State(state): State<crate::AppState>,
         return Err(ApiError::internal(
             "generated core config contains encrypted credentials; refusing"));
     }
-    Ok(Json(json!({"engine": engine, "config": cfg, "bridges": bridges})))
+    let xray_required = !sidecar.is_empty()
+        || (engine == "xray" && !inbounds.is_empty());
+    Ok(Json(json!({"engine": engine, "config": cfg, "bridges": bridges,
+        "sidecar": sidecar, "xray_required": xray_required})))
 }
 
 #[cfg(test)]
@@ -718,7 +1387,7 @@ mod tests {
         let plugin = link.split("plugin=").nth(1).unwrap()
             .split('#').next().unwrap().replace("%3B", ";").replace("%3D", "=");
         assert_eq!(plugin,
-            "v2ray-plugin;mode=websocket;host=cdn.example.com;path=%2Fvireon-ss;tls");
+            "v2ray-plugin;mode=websocket;host=cdn.example.com;path=%2Fvireon-ss;mux=0;tls");
         protocols::validate_link("shadowsocks", &link).unwrap();
         let cred = uuid::Uuid::new_v4().to_string();
         let link = inbound_link(&ib("vless", "tcp", "reality"), &cred, &json!({}),
@@ -762,7 +1431,9 @@ mod tests {
         direct.port = 25404; direct.host = "195.0.2.1".into();
         let fb = ss_ws_fallback(&[direct.clone()], "panel.example.com").unwrap();
         assert_eq!(fb.tag, "shadowsocks-ws");
-        assert_eq!(fb.path, "/vireon-ss");
+        // Neutral random path, no product/protocol string.
+        assert!(fb.path.starts_with("/api/v1/"), "{}", fb.path);
+        assert!(!fb.path.contains("vireon"), "{}", fb.path);
         // Host must terminate WS with real v2ray-plugin (mux
         // framing), never a plain WS pump into the SS inbound.
         assert_eq!(fb.extra["bridge_kind"], "v2ray-plugin");
@@ -776,6 +1447,357 @@ mod tests {
         assert!(ss_ws_fallback(&[direct.clone(), fb], "panel.example.com").is_none());
         assert!(ss_ws_fallback(&[direct], "195.0.2.1").is_none());
     }
+    #[test]
+    fn domain_mode_auto_port_path_and_nginx() {
+        let mut a = ib("vless", "ws", "tls");
+        a.id = 1; a.tag = "vless-ws-11001".into(); a.port = 11001;
+        a.path = "/vireon-vless-abc123".into();
+        a.extra = json!({"mode": "domain", "public_port": 443,
+            "public_host": "panel.example.com", "tls_mode": "proxy"});
+        let mut legacy = ib("vmess", "ws", "tls");
+        legacy.id = 2; legacy.tag = "vmess-in".into(); legacy.port = 11002;
+        legacy.path = "/vireon-vmess".into();
+        legacy.extra = json!({"public_port": 443, "tls_mode": "proxy"});
+        let mut xh = ib("vless", "xhttp", "tls");
+        xh.id = 3; xh.tag = "vless-xhttp".into(); xh.port = 11003;
+        xh.path = "/vireon-vless-xh1".into();
+        xh.extra = json!({"mode": "domain"});
+        let all = vec![a.clone(), legacy, xh];
+        // auto port skips used + listening
+        assert_eq!(auto_internal_port(&all, &BTreeSet::from([11004])), Some(11005));
+        // unique path avoids collision
+        let p = unique_domain_path(&all, "vless", "abc123");
+        assert_ne!(p, "/vireon-vless-abc123");
+        assert!(valid_domain_path(&p));
+        assert!(!valid_domain_path("/../etc"));
+        assert!(!valid_domain_path("/a b"));
+        // nginx conf: ALL domain inbounds, incl. legacy tls_mode=proxy
+        // rows without extra.mode (they used to vanish on regen).
+        let conf = nginx_routes_conf(&all);
+        assert!(conf.contains("location = /vireon-vless-abc123"), "{conf}");
+        assert!(conf.contains("proxy_pass http://127.0.0.1:11001"), "{conf}");
+        assert!(conf.contains("location /vireon-vless-xh1"), "{conf}");
+        assert!(conf.contains("location = /vireon-vmess"), "{conf}");
+        // subscription link is domain:443 with the unique path
+        let geo = geo::GeoInfo::default();
+        let cred = uuid::Uuid::new_v4().to_string();
+        let link = inbound_link(&a, &cred, &json!({}), "x", &geo).unwrap();
+        assert!(link.contains("@panel.example.com:443?"), "{link}");
+        assert!(link.contains("path=%2Fvireon-vless-abc123"), "{link}");
+        // disabled domain inbound drops out of nginx conf
+        let mut off = a.clone(); off.enabled = false;
+        assert!(nginx_location_blocks(&nginx_routes_conf(&[off])).is_empty());
+        // xhttp domain inbound -> xray sidecar: loopback, plain HTTP
+        // behind nginx (tls_mode=proxy), mode auto; link domain:443.
+        let mut xh = ib("vless", "xhttp", "tls");
+        xh.tag = "vless-xhttp".into(); xh.port = 11006;
+        xh.host = "panel.example.com".into(); xh.sni = "panel.example.com".into();
+        xh.path = "/vireon-vless-xh9".into();
+        xh.extra = json!({"mode": "domain", "public_port": 443,
+            "public_host": "panel.example.com", "tls_mode": "proxy"});
+        assert!(needs_xray(&xh));
+        let cred = uuid::Uuid::new_v4().to_string();
+        let users = vec![protocols::ServerUser { username: "a".into(),
+            credential: cred.clone(), extra: json!({}) }];
+        let x = xray_inbound(&xh, &users).unwrap();
+        assert_eq!(x["listen"], "127.0.0.1");
+        assert_eq!(x["port"], 11006);
+        assert_eq!(x["streamSettings"]["security"], "none");
+        assert_eq!(x["streamSettings"]["xhttpSettings"]["mode"], "auto");
+        assert_eq!(x["streamSettings"]["xhttpSettings"]["path"], "/vireon-vless-xh9");
+        assert_eq!(x["settings"]["clients"][0]["id"], cred);
+        let link = inbound_link(&xh, &cred, &json!({}), "x", &geo).unwrap();
+        assert!(link.contains("@panel.example.com:443?"), "{link}");
+        assert!(link.contains("type=xhttp") && link.contains("mode=auto")
+            && link.contains("security=tls"), "{link}");
+        protocols::validate_link("vless", &link).unwrap();
+    }
+
+    #[test]
+    fn domain_inbound_empty_public_port_regression() {
+        // 2026-12-21 outage: httpupgrade/grpc/SS-WS domain inbounds
+        // had empty public_port -> sub links carried internal ports
+        // (11011-11013, 11005) and nginx regen came back empty,
+        // wiping manual locations. All must resolve to domain:443
+        // and appear in generated routes.
+        let geo = geo::GeoInfo::default();
+        let cred = uuid::Uuid::new_v4().to_string();
+        let mut hu = ib("vless", "httpupgrade", "tls");
+        hu.tag = "vless-httpupgrade".into(); hu.port = 11012;
+        hu.host = "panel.example.com".into(); hu.sni = "panel.example.com".into();
+        hu.path = "/vireon-vless-httpupgrade".into(); hu.extra = json!({});
+        let mut gr = ib("vless", "grpc", "tls");
+        gr.tag = "vless-grpc".into(); gr.port = 11013;
+        gr.host = "panel.example.com".into(); gr.sni = "panel.example.com".into();
+        gr.path = "/vireon-vless-grpc".into(); gr.extra = json!({});
+        let mut ss = ib("shadowsocks", "ws", "tls");
+        ss.tag = "shadowsocks-ws".into(); ss.name = "WS".into(); ss.port = 11005;
+        ss.host = "panel.example.com".into(); ss.sni = "panel.example.com".into();
+        ss.path = "/vireon-ss".into();
+        ss.extra = json!({"bridge": true, "bridge_kind": "v2ray-plugin"});
+        let mut xh = ib("vless", "xhttp", "tls");
+        xh.tag = "vless-xhttp".into(); xh.port = 11011;
+        xh.host = "panel.example.com".into(); xh.sni = "panel.example.com".into();
+        xh.path = "/vireon-vless-xhttp".into(); xh.extra = json!({});
+        for (ibx, credx) in [(&hu, cred.as_str()), (&gr, cred.as_str()),
+                             (&ss, "pw"), (&xh, cred.as_str())] {
+            assert!(is_domain_inbound(ibx), "{}", ibx.tag);
+            assert_eq!(public_port(ibx), 443, "{}", ibx.tag);
+            let link = inbound_link(ibx, credx, &json!({}), "x", &geo).unwrap();
+            assert!(link.contains("@panel.example.com:443"), "{link}");
+            assert!(!link.contains(&format!(":{}", ibx.port)), "{link}");
+        }
+        let conf = nginx_routes_conf(&[hu, gr, ss, xh]);
+        for path in ["/vireon-vless-httpupgrade", "/vireon-vless-grpc",
+                     "/vireon-ss", "/vireon-vless-xhttp"] {
+            assert!(conf.contains(path), "{path} missing: {conf}");
+        }
+        assert!(conf.contains("grpc_pass grpc://127.0.0.1:11013"), "{conf}");
+        // grpc/xhttp must be PREFIX locations (clients append
+        // sub-paths: /<serviceName>/Tun, xhttp sessions); exact
+        // locations never match and the request hits the decoy
+        // (live 2026-12-22). ws/httpupgrade stay exact.
+        assert!(conf.contains("location /vireon-vless-grpc {"), "{conf}");
+        // Plus the bare-path shim: exact location rewriting the
+        // slash-bearing-serviceName bare POST to <path>/Tun
+        // (vmess-grpc 404, live 2026-12-22).
+        assert!(conf.contains("location = /vireon-vless-grpc {"), "{conf}");
+        assert!(conf.contains(
+            "grpc_pass grpc://127.0.0.1:11013/vireon-vless-grpc/Tun;"),
+            "{conf}");
+        assert!(conf.contains("location /vireon-vless-xhttp {"), "{conf}");
+        assert!(!conf.contains("location = /vireon-vless-xhttp"), "{conf}");
+        assert!(conf.contains("location = /vireon-vless-httpupgrade {"), "{conf}");
+        assert!(conf.contains("location = /vireon-ss {"), "{conf}");
+        assert!(conf.contains("proxy_pass http://127.0.0.1:11012"), "{conf}");
+        assert!(conf.contains("proxy_pass http://127.0.0.1:11005"), "{conf}");
+        assert!(conf.contains("proxy_pass http://127.0.0.1:11011"), "{conf}");
+        // Direct allocated-port SS ws is NOT domain topology.
+        let mut direct = ib("shadowsocks", "ws", "tls");
+        direct.port = 25235; direct.host = "cz.example.com".into();
+        direct.path = "/vireon-ss".into(); direct.extra = json!({});
+        assert!(!is_domain_inbound(&direct));
+        assert_eq!(public_port(&direct), 25235);
+        // Create/edit normalization forces mode/public_port=443.
+        let body = InboundBody { protocol: Some("vless".into()),
+            transport: Some("httpupgrade".into()), security: Some("tls".into()),
+            port: Some(11012), path: Some("/vireon-vless-httpupgrade".into()),
+            host: Some("panel.example.com".into()),
+            extra: Some(json!({})), ..Default::default() };
+        let v = validate(&body, None).unwrap();
+        assert_eq!(v.9["mode"], "domain");
+        assert_eq!(v.9["public_port"], 443);
+        assert_eq!(v.9["public_host"], "panel.example.com");
+        assert_eq!(v.9["tls_mode"], "proxy");
+    }
+
+    #[test]
+    fn httpupgrade_nginx_blanks_sec_websocket_headers() {
+        // 2026-12-21 sandbox: Xray/ZedSecure httpupgrade clients send
+        // Sec-WebSocket-Key; sing-box httpupgrade 404s on it. Only
+        // the httpupgrade block blanks Sec-WebSocket-*; ws keeps them.
+        let mut hu = ib("vless", "httpupgrade", "tls");
+        hu.tag = "vless-httpupgrade".into(); hu.port = 11012;
+        hu.host = "panel.example.com".into();
+        hu.path = "/api/v1/hu1234".into(); hu.extra = json!({});
+        let mut ws = ib("vless", "ws", "tls");
+        ws.tag = "vless-ws".into(); ws.port = 11001;
+        ws.host = "panel.example.com".into();
+        ws.path = "/api/v1/ws1234".into();
+        ws.extra = json!({"mode": "domain", "tls_mode": "proxy"});
+        let conf = nginx_routes_conf(&[hu, ws]);
+        let blocks = nginx_location_blocks(&conf);
+        let block = |path: &str| blocks.iter()
+            .find(|(p, _, _, _)| p == path)
+            .map(|(_, b, _, _)| b.clone())
+            .unwrap_or_else(|| panic!("{path} missing: {conf}"));
+        let hu_block = block("/api/v1/hu1234");
+        for h in ["Sec-WebSocket-Key", "Sec-WebSocket-Version",
+                  "Sec-WebSocket-Protocol", "Sec-WebSocket-Extensions"] {
+            assert!(hu_block.contains(
+                &format!("proxy_set_header {h} \"\";")),
+                "{h} not blanked: {hu_block}");
+        }
+        let ws_block = block("/api/v1/ws1234");
+        assert!(!ws_block.contains("Sec-WebSocket"),
+            "ws block must keep Sec-WebSocket-*: {ws_block}");
+    }
+
+    #[test]
+    fn front_port_direct_25235_xhttp_stays_auto() {
+        assert_eq!(parse_front_port(None), 443);
+        assert_eq!(parse_front_port(Some("")), 443);
+        assert_eq!(parse_front_port(Some("25235")), 25235);
+        assert_eq!(parse_front_port(Some(" 25235 ")), 25235);
+        assert_eq!(parse_front_port(Some("0")), 443);
+        assert_eq!(parse_front_port(Some("70000")), 443);
+        assert_eq!(parse_front_port(Some("abc")), 443);
+        assert!(cdn_front("front.example.com", 443));
+        assert!(!cdn_front("front.example.com", 25235));
+        assert!(!cdn_front("", 443));
+
+        // Domain xhttp row written under a CDN front (public_port
+        // 443, packet-up): under a direct front it dials 25235 and
+        // xhttp is auto on both link and server side.
+        let mut xh = ib("vless", "xhttp", "tls");
+        xh.port = 11011; xh.host = "front.example.com".into();
+        xh.sni = "front.example.com".into();
+        xh.path = "/api/v1/abc123".into();
+        xh.extra = json!({"mode": "domain", "public_port": 443,
+            "public_host": "front.example.com", "tls_mode": "proxy",
+            "xhttp_mode": "packet-up"});
+        assert!(is_domain_inbound_with(&xh, 25235));
+        assert_eq!(public_port_with(&xh, 25235), 25235);
+        assert_eq!(public_port_with(&xh, 443), 443);
+        assert_eq!(xhttp_mode_with(&xh, "front.example.com", 25235), "auto");
+        assert_eq!(xhttp_mode_with(&xh, "front.example.com", 443), "packet-up");
+        // Unset mode: CDN front forces packet-up, direct stays auto.
+        xh.extra = json!({"mode": "domain", "tls_mode": "proxy"});
+        assert_eq!(xhttp_mode_with(&xh, "front.example.com", 443), "packet-up");
+        assert_eq!(xhttp_mode_with(&xh, "front.example.com", 25235), "auto");
+        assert_eq!(xhttp_mode_with(&xh, "", 25235), "auto");
+        // Manual stream choice is not overridden by a direct front.
+        xh.extra = json!({"mode": "domain", "xhttp_mode": "stream-up"});
+        assert_eq!(xhttp_mode_with(&xh, "front.example.com", 25235), "stream-up");
+
+        // Normalization (backfill + create/edit share this):
+        // direct front rewrites public_port and resets packet-up.
+        let mut extra = json!({"xhttp_mode": "packet-up"});
+        normalize_domain_extra(&mut extra, "vless", "xhttp",
+            "panel.example.com", "front.example.com", 25235);
+        assert_eq!(extra["public_port"], 25235);
+        assert_eq!(extra["public_host"], "front.example.com");
+        assert_eq!(extra["front"], "direct");
+        assert_eq!(extra["xhttp_mode"], "auto");
+        // CDN front keeps packet-up.
+        let mut extra = json!({});
+        normalize_domain_extra(&mut extra, "vless", "xhttp",
+            "panel.example.com", "front.example.com", 443);
+        assert_eq!(extra["public_port"], 443);
+        assert_eq!(extra["front"], "cloudflare");
+        assert_eq!(extra["xhttp_mode"], "packet-up");
+        // Direct front without a front domain: still 25235 + auto.
+        let mut extra = json!({"xhttp_mode": "packet-up"});
+        normalize_domain_extra(&mut extra, "vless", "ws",
+            "panel.example.com", "", 25235);
+        assert_eq!(extra["public_port"], 25235);
+        assert_eq!(extra["public_host"], "panel.example.com");
+        // A direct allocated-port inbound is untouched by front port.
+        let mut direct = ib("shadowsocks", "ws", "tls");
+        direct.port = 25404; direct.host = "cz.example.com".into();
+        direct.path = "/api/v1/ss1234".into(); direct.extra = json!({});
+        assert!(!is_domain_inbound_with(&direct, 25235));
+        assert_eq!(public_port_with(&direct, 25235), 25404);
+    }
+
+    #[test]
+    fn neutral_paths_and_no_panel_in_front_routes() {
+        // New domain inbounds: neutral /api/v1/<random>, no
+        // product/protocol strings in the path.
+        let p = unique_domain_path(&[], "vless", "a1b2c3");
+        assert_eq!(p, "/api/v1/a1b2c3");
+        assert!(!p.contains("vireon") && !p.contains("vless"));
+        // Generated front routes contain ONLY inbound paths: no
+        // panel/admin/root location is ever exposed via the front.
+        let mut a = ib("vless", "ws", "tls");
+        a.tag = "vless-ws-11001".into(); a.port = 11001;
+        a.host = "front.example.com".into(); a.path = "/api/v1/a1b2c3".into();
+        a.extra = json!({"mode": "domain", "tls_mode": "proxy"});
+        let mut xh = ib("vless", "xhttp", "tls");
+        xh.tag = "vless-xhttp-11011".into(); xh.port = 11011;
+        xh.host = "front.example.com".into(); xh.path = "/api/v1/d4e5f6".into();
+        xh.extra = json!({"mode": "domain", "tls_mode": "proxy"});
+        let conf = nginx_routes_conf(&[a, xh]);
+        assert!(conf.contains("location = /api/v1/a1b2c3"), "{conf}");
+        assert!(conf.contains("location /api/v1/d4e5f6"), "{conf}");
+        for bad in ["location / ", "location = / ", "location /admin",
+                    "location /api/admin", "location /panel"] {
+            assert!(!conf.contains(bad), "{bad} in {conf}");
+        }
+        // Every generated location is an inbound path, nothing else.
+        let locs = nginx_location_blocks(&conf);
+        assert_eq!(locs.len(), 2, "{conf}");
+        assert!(locs.iter().all(|(path, _, _, _)| path.starts_with("/api/v1/")));
+    }
+
+    #[test]
+    fn nginx_merge_preserves_manual_locations() {
+        let existing = "# Generated by Vireon - do not edit.\n\
+            # old-tag vless ws -> 127.0.0.1:11001\n\
+            location = /old-generated { proxy_pass http://127.0.0.1:11001; }\n\
+            location = /manual-route {\n    proxy_pass http://127.0.0.1:11012;\n}\n\
+            location /custom/ { proxy_pass http://127.0.0.1:9999; }\n";
+        let mut hu = ib("vless", "httpupgrade", "tls");
+        hu.tag = "vless-httpupgrade".into(); hu.port = 11012;
+        hu.host = "panel.example.com".into();
+        hu.path = "/vireon-vless-httpupgrade".into(); hu.extra = json!({});
+        let generated = nginx_routes_conf(&[hu]);
+        let merged = merge_nginx_routes(existing, &generated);
+        assert!(merged.contains("/vireon-vless-httpupgrade"), "{merged}");
+        assert!(merged.contains("/manual-route"), "{merged}");
+        assert!(merged.contains("/custom/"), "{merged}");
+        // Stale generated route is dropped, not preserved.
+        assert!(!merged.contains("/old-generated"), "{merged}");
+        // Empty generation must not wipe manual locations.
+        let merged = merge_nginx_routes(existing, &nginx_routes_conf(&[]));
+        assert!(merged.contains("/manual-route"), "{merged}");
+        assert!(!merged.contains("/old-generated"), "{merged}");
+        // Idempotent: merging merged output again changes nothing
+        // material (manual blocks survive exactly once).
+        let again = merge_nginx_routes(&merged, &nginx_routes_conf(&[]));
+        assert_eq!(again.matches("/manual-route").count(), 1, "{again}");
+    }
+
+    #[test]
+    fn grpc_new_inbound_path_is_slash_free_service_name() {
+        // serviceName = path minus leading '/': a slash in it made
+        // clients POST the bare path without /Tun -> core 404
+        // (vmess-grpc, live 2026-12-22). New grpc inbounds get a
+        // single-segment path; other transports keep /api/v1/.
+        let p = unique_domain_path(&[], "grpc", "a1b2c3");
+        assert_eq!(p, "/api-a1b2c3");
+        assert!(!p[1..].contains('/'), "{p}");
+        assert_eq!(unique_domain_path(&[], "ws", "a1b2c3"), "/api/v1/a1b2c3");
+        assert_eq!(unique_domain_path(&[], "xhttp", "a1b2c3"),
+            "/api/v1/a1b2c3");
+    }
+
+    #[test]
+    fn nginx_merge_preserves_manual_exact_beside_generated_prefix() {
+        // Merge keys on (exact, path): a hand-written exact
+        // location must survive regeneration when the generated
+        // route for the same path is only a prefix (and vice
+        // versa), while a manual copy of a generated block (same
+        // modifier + path) is replaced, never duplicated.
+        let mut xh = ib("vless", "xhttp", "tls");
+        xh.tag = "vless-xhttp".into(); xh.port = 11011;
+        xh.host = "panel.example.com".into();
+        xh.path = "/api/v1/xh1234".into(); xh.extra = json!({});
+        let generated = nginx_routes_conf(&[xh]);
+        let existing = "location = /api/v1/xh1234 {\n\
+            proxy_pass http://127.0.0.1:9999;\n}\n";
+        let merged = merge_nginx_routes(existing, &generated);
+        assert!(merged.contains("location = /api/v1/xh1234"), "{merged}");
+        assert!(merged.contains("location /api/v1/xh1234 {"), "{merged}");
+        assert!(merged.contains("127.0.0.1:9999"), "{merged}");
+        // Manual exact shim for a grpc path the generator now
+        // shims itself: generated wins, exactly one exact block.
+        let mut gr = ib("vmess", "grpc", "tls");
+        gr.tag = "vmess-grpc".into(); gr.port = 11007;
+        gr.host = "panel.example.com".into();
+        gr.path = "/api/v1/gr1234".into(); gr.extra = json!({});
+        let generated = nginx_routes_conf(&[gr]);
+        let existing = "location = /api/v1/gr1234 {\n\
+            grpc_pass grpc://127.0.0.1:9999/api/v1/gr1234/Tun;\n}\n";
+        let merged = merge_nginx_routes(existing, &generated);
+        assert_eq!(merged.matches("location = /api/v1/gr1234").count(), 1,
+            "{merged}");
+        assert!(merged.contains(
+            "grpc_pass grpc://127.0.0.1:11007/api/v1/gr1234/Tun;"),
+            "{merged}");
+        assert!(!merged.contains("9999"), "{merged}");
+    }
+
     #[test]
     fn validation_combos() {
         let ok = InboundBody { protocol: Some("shadowsocks".into()),

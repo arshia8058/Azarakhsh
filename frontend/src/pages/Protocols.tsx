@@ -19,8 +19,12 @@ function ProtocolCard({ proto, health, onSaved }: { proto: any; health?: any; on
   const [pinnedCa256, setPinnedCa256] = useState(String(pick(s, 'pinned_ca256', 'pinnedCA256') ?? ''));
   const [obfsPassword, setObfsPassword] = useState(String(pick(s, 'obfs_password') ?? ''));
   const [wgWs, setWgWs] = useState<boolean>(Boolean(s.wg_ws));
+  const [awg, setAwg] = useState<boolean>(Boolean(s.awg_enabled));
+  const [awgPort, setAwgPort] = useState(String(s.awg_port ?? ''));
   const [adtag, setAdtag] = useState(String(pick(s, 'adtag') ?? ''));
   const [sponsorChannel, setSponsorChannel] = useState(String(pick(s, 'sponsor_channel') ?? ''));
+  const [httpmaskMode, setHttpmaskMode] = useState(String(pick(s, 'httpmask_mode') ?? 'legacy'));
+  const [sudokuVerified, setSudokuVerified] = useState<boolean>(Boolean(s.sudoku_verified));
   const [msg, setMsg] = useState(''); const [busy, setBusy] = useState(false);
   useEffect(() => { setEnabled(proto.enabled ?? s.enabled ?? false); }, [proto]); // eslint-disable-line
   const save = async () => {
@@ -32,8 +36,9 @@ function ProtocolCard({ proto, health, onSaved }: { proto: any; health?: any; on
     if (path) settings.path = path;
     if (host) settings.host = host;
     if (id === 'hysteria2') { settings.sni = sni; settings.insecure = insecure; settings.pinned_ca256 = pinnedCa256.trim(); settings.obfs_password = obfsPassword.trim(); }
-    if (id === 'wireguard') { settings.wg_ws = wgWs; }
+    if (id === 'wireguard') { settings.wg_ws = wgWs; settings.awg_enabled = awg; if (awgPort) settings.awg_port = Number(awgPort); }
     if (id === 'mtproto') { settings.sni = sni.trim(); settings.adtag = adtag.trim(); settings.sponsor_channel = sponsorChannel.trim(); }
+    if (id === 'sudoku') { settings.httpmask_mode = httpmaskMode; settings.sudoku_verified = sudokuVerified; }
     try { await api.put(`/protocols/${id}`, { enabled, settings, ...settings }); setMsg('✓ ' + t('saved')); onSaved(); }
     catch (e) { setMsg(errMsg(e)); } finally { setBusy(false); }
   };
@@ -54,10 +59,11 @@ function ProtocolCard({ proto, health, onSaved }: { proto: any; health?: any; on
     </label>
     <div className="grid grid-cols-2 gap-3">
       {field(t('port'), port, setPort, 'number')}
+      {id !== 'sudoku' && <>
       {field(t('transport'), transport, setTransport)}
       {field(t('security'), security, setSecurity)}
       {field(t('path'), path, setPath)}
-      <div className="col-span-2">{field(t('host'), host, setHost)}</div>
+      <div className="col-span-2">{field(t('host'), host, setHost)}</div></>}
       {id === 'hysteria2' && <>
         <div className="col-span-2">{field(t('sni'), sni, setSni)}</div>
         <div className="col-span-2">{field(t('pinnedCa256'), pinnedCa256, setPinnedCa256)}</div>
@@ -77,13 +83,38 @@ function ProtocolCard({ proto, health, onSaved }: { proto: any; health?: any; on
         <p className="col-span-2 text-xs text-muted">{t('sponsorHint')}
           {' '}{s.sponsor_active ? '✓ ' + t('sponsorActive') : t('sponsorInactive')}</p>
       </>}
-      {id === 'wireguard' && <label className="col-span-2 flex items-center justify-between bg-panel2 border border-line rounded-md px-3 py-2.5 cursor-pointer text-sm">
+      {id === 'sudoku' && <>
+        <div><label className={label}>{t('sudokuHttpmask')}</label>
+          <select className={input} value={httpmaskMode} onChange={e => setHttpmaskMode(e.target.value)} dir="ltr">
+            {['legacy','stream','poll','ws','auto','off'].map(m =>
+              <option key={m} value={m}>{m}</option>)}
+          </select></div>
+        <label className="flex items-center justify-between bg-panel2 border border-line rounded-md px-3 py-2.5 cursor-pointer text-sm">
+          {t('sudokuVerified')}
+          <button type="button" role="switch" aria-checked={sudokuVerified} onClick={() => setSudokuVerified(!sudokuVerified)}
+            className={`w-11 h-6 rounded-full transition relative ${sudokuVerified ? 'bg-primary' : 'bg-zinc-700'}`}>
+            <span className={`absolute top-0.5 w-5 h-5 rounded-full bg-white transition-all ${sudokuVerified ? 'start-[22px]' : 'start-0.5'}`} />
+          </button>
+        </label>
+        <p className="col-span-2 text-xs text-amber-300">{t('sudokuExperimental')}</p>
+        <p className="col-span-2 text-xs text-muted">{t('sudokuNotCounted')}</p>
+      </>}
+      {id === 'wireguard' && <>
+      <label className="col-span-2 flex items-center justify-between bg-panel2 border border-line rounded-md px-3 py-2.5 cursor-pointer text-sm">
+        {t('awg')}
+        <button type="button" role="switch" aria-checked={awg} onClick={() => setAwg(!awg)}
+          className={`w-11 h-6 rounded-full transition relative ${awg ? 'bg-primary' : 'bg-zinc-700'}`}>
+          <span className={`absolute top-0.5 w-5 h-5 rounded-full bg-white transition-all ${awg ? 'start-[22px]' : 'start-0.5'}`} />
+        </button>
+      </label>
+      {awg && field(t('awgPort'), awgPort, setAwgPort, 'number')}
+      <label className="col-span-2 flex items-center justify-between bg-panel2 border border-line rounded-md px-3 py-2.5 cursor-pointer text-sm">
         {t('wgWs')}
         <button type="button" role="switch" aria-checked={wgWs} onClick={() => setWgWs(!wgWs)}
           className={`w-11 h-6 rounded-full transition relative ${wgWs ? 'bg-primary' : 'bg-zinc-700'}`}>
           <span className={`absolute top-0.5 w-5 h-5 rounded-full bg-white transition-all ${wgWs ? 'start-[22px]' : 'start-0.5'}`} />
         </button>
-      </label>}
+      </label></>}
     </div>
     {health && <p className="text-xs text-muted mt-3 flex flex-wrap gap-x-3">
       <Badge value={String(health.status ?? 'unknown')} />
@@ -114,7 +145,7 @@ export default function Protocols() {
   };
   if (loading) return <Spinner />;
   if (error) return <ErrorBox error={error} onRetry={reload} />;
-  // Always show the 6 known protocols; merge API state over placeholders so
+  // Always show the 7 known protocols; merge API state over placeholders so
   // a protocol missing from the API is visible (disabled) rather than hidden.
   const byId = new Map((data ?? []).map((p: any) => [String(pick(p, 'id', 'protocol', 'name') ?? '').toLowerCase(), p]));
   const merged = PROTOCOLS.map(p => byId.get(p.id) ?? { id: p.id, enabled: false, status: 'disabled' });

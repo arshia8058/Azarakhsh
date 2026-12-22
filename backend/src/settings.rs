@@ -19,7 +19,7 @@ pub fn notify_enabled(map: &HashMap<String, String>, event: &str) -> bool {
 pub fn default_port(p: &str) -> i64 {
     match p {
         "vless" => 443, "vmess" => 8443, "trojan" => 8444, "shadowsocks" => 8388,
-        "hysteria2" => 8445, "wireguard" => 51820, "mtproto" => 8446,
+        "hysteria2" => 8445, "wireguard" => 51820, "mtproto" => 8446, "sudoku" => 8447,
         _ => 443,
     }
 }
@@ -72,6 +72,15 @@ pub struct ProtocolSettings {
     /// WG packets ride a WSS tunnel (wstunnel/udp2raw style) to the
     /// panel domain. Requires the matching server-side WS endpoint.
     pub wg_ws: bool,
+    /// AmneziaWG obfuscated WireGuard variant (Iran optimization):
+    /// same keys/peers as plain WireGuard, served by the amneziawg-go
+    /// sidecar on `awg_port` (UDP) with junk/padding/magic-header
+    /// obfuscation so carrier DPI cannot fingerprint the handshake.
+    /// Plain WireGuard stays enabled alongside it.
+    pub awg_enabled: bool,
+    /// AmneziaWG UDP listen port. On Altare reuse an allocated port
+    /// whose UDP side is free (e.g. the direct-Shadowsocks TCP port).
+    pub awg_port: i64,
     /// MTProto SHARED secret (32 hex). mtg serves exactly ONE secret;
     /// per-user secrets can never match the core (root cause of
     /// "Telegram proxy doesn't work" for every user). All tg:// links
@@ -82,6 +91,17 @@ pub struct ProtocolSettings {
     /// Sponsor channel display name/@username shown in panel only;
     /// Telegram shows the channel bound to the adtag by MTProxybot.
     pub sponsor_channel: String,
+    /// Sudoku (independent SUDOKU-ASCII sidecar, NOT sing-box/Xray):
+    /// httpmask mode legacy|stream|poll|ws|auto|off.
+    pub sudoku_httpmask_mode: String,
+    /// Sudoku verified gate: set by admin ONLY after a real phone
+    /// test. Subscription links are emitted only when the protocol
+    /// is enabled AND this is true (default off, experimental).
+    pub sudoku_verified: bool,
+    /// Sudoku master PUBLIC key (64 hex) shown in panel; the master
+    /// private key is encrypted in settings and never returned.
+    pub sudoku_master_public: String,
+    pub sudoku_configured: bool,
 }
 
 /// Normalize a cert SHA256 fingerprint to 64 lowercase hex chars.
@@ -97,7 +117,10 @@ pub fn normalize_pinned_ca256(v: &str) -> Option<String> {
 pub fn protocol_settings(map: &HashMap<String, String>, p: &str) -> ProtocolSettings {
     let get = |k: String| map.get(&k).cloned().unwrap_or_default();
     ProtocolSettings {
-        enabled: map.get(&format!("proto_{p}_enabled")).map(|v| v != "0").unwrap_or(true),
+        // Sudoku is experimental and defaults OFF; every other
+        // protocol keeps the historical default-on behaviour.
+        enabled: map.get(&format!("proto_{p}_enabled")).map(|v| v != "0")
+            .unwrap_or(p != "sudoku"),
         port: map.get(&format!("port_{p}")).and_then(|s| s.parse().ok())
             .unwrap_or_else(|| default_port(p)),
         transport: {
@@ -143,6 +166,10 @@ pub fn protocol_settings(map: &HashMap<String, String>, p: &str) -> ProtocolSett
         },
         wg_ws: matches!(map.get(&format!("proto_{p}_wg_ws")).map(|v| v.as_str()),
             Some("1") | Some("true")),
+        awg_enabled: matches!(map.get(&format!("proto_{p}_awg")).map(|v| v.as_str()),
+            Some("1") | Some("true")),
+        awg_port: map.get(&format!("proto_{p}_awg_port")).and_then(|s| s.parse().ok())
+            .filter(|v| (1..=65535).contains(v)).unwrap_or(51821),
         mtproto_secret: match crate::secrets::decrypt_secret(
             &get(format!("proto_{p}_secret"))) {
             Ok(v) if valid_mtproto_secret(&v) => v.to_ascii_lowercase(),
@@ -152,6 +179,22 @@ pub fn protocol_settings(map: &HashMap<String, String>, p: &str) -> ProtocolSett
         adtag: { let v = get(format!("proto_{p}_adtag"));
             if valid_adtag(&v) { v.to_ascii_lowercase() } else { String::new() } },
         sponsor_channel: get(format!("proto_{p}_sponsor_channel")),
+        sudoku_httpmask_mode: {
+            let v = get(format!("proto_{p}_httpmask_mode"));
+            if crate::protocols::valid_sudoku_httpmask_mode(&v) { v }
+            else { "legacy".to_string() }
+        },
+        sudoku_verified: matches!(
+            map.get(&format!("proto_{p}_verified")).map(|v| v.as_str()),
+            Some("1") | Some("true")),
+        sudoku_master_public: {
+            let v = get("proto_sudoku_master_public".to_string());
+            if v.len() == 64 && v.chars().all(|c| c.is_ascii_hexdigit()) {
+                v.to_ascii_lowercase()
+            } else { String::new() }
+        },
+        sudoku_configured: map.get("proto_sudoku_master_private")
+            .is_some_and(|v| !v.is_empty()),
     }
 }
 
@@ -173,7 +216,8 @@ pub fn protocol_json(map: &HashMap<String, String>, p: &str) -> serde_json::Valu
         "status": if s.enabled { "enabled" } else { "disabled" },
         "port": s.port,
         "service": service_for(p),
-        "engine": match p { "mtproto" => "mtproto", _ => "sing-box" },
+        "engine": match p { "mtproto" => "mtproto", "sudoku" => "sudoku-sidecar",
+                            _ => "sing-box" },
         "settings": {
             "port": s.port,
             "transport": s.transport,
@@ -190,10 +234,17 @@ pub fn protocol_json(map: &HashMap<String, String>, p: &str) -> serde_json::Valu
             "down_mbps": s.down_mbps,
             "obfs_password": s.obfs_password,
             "wg_ws": s.wg_ws,
+            "awg_enabled": s.awg_enabled,
+            "awg_port": s.awg_port,
             "adtag": s.adtag,
             "sponsor_channel": s.sponsor_channel,
             "sponsor_active": valid_adtag(&s.adtag),
             "mtproto_secret_configured": valid_mtproto_secret(&s.mtproto_secret),
+            "httpmask_mode": s.sudoku_httpmask_mode,
+            "sudoku_verified": s.sudoku_verified,
+            "sudoku_master_public": s.sudoku_master_public,
+            "sudoku_configured": s.sudoku_configured,
+            "experimental": p == "sudoku",
         },
     })
 }
@@ -218,6 +269,10 @@ pub async fn ensure_defaults(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         defaults.push((format!("notify_{e}"), "1".into()));
     }
     for p in PROTOCOLS { defaults.push((format!("port_{p}"), default_port(p).to_string())); }
+    // Sudoku defaults: disabled + unverified (experimental gate).
+    defaults.push(("proto_sudoku_enabled".into(), "0".into()));
+    defaults.push(("proto_sudoku_verified".into(), "0".into()));
+    defaults.push(("proto_sudoku_httpmask_mode".into(), "legacy".into()));
     for (k, v) in defaults {
         sqlx::query("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)")
             .bind(k).bind(v).execute(pool).await?;
@@ -269,6 +324,17 @@ pub async fn telegram_token(pool: &SqlitePool) -> String {
 pub async fn wg_server_private(pool: &SqlitePool) -> Result<String, String> {
     crate::secrets::decrypt_secret(&get(pool, "wg_server_private").await)
         .map_err(|e| format!("wg_server_private: {e}"))
+}
+
+/// WireGuard server public key (base64), derived from the private key.
+pub async fn wg_server_public(pool: &SqlitePool) -> Result<String, String> {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    let priv_b64 = wg_server_private(pool).await?;
+    let bytes = B64.decode(&priv_b64).unwrap_or_default();
+    if bytes.len() != 32 { return Ok(String::new()); }
+    let secret = x25519_dalek::StaticSecret::from(
+        <[u8; 32]>::try_from(bytes.as_slice()).unwrap());
+    Ok(B64.encode(x25519_dalek::PublicKey::from(&secret).as_bytes()))
 }
 
 pub async fn get_all(pool: &SqlitePool) -> HashMap<String, String> {
@@ -449,6 +515,15 @@ pub async fn update_settings(
         ("mtproto", body.mtproto_port),
     ] {
         if let Some(port) = port { port_updates.push((proto, port)); }
+    }
+    // AWG/WG UDP port collision via the generic ports map: same
+    // rejection as PUT /api/protocols/wireguard.
+    if let Some((_, wg_port)) = port_updates.iter().find(|(p, _)| *p == "wireguard") {
+        let cur = protocol_settings(&get_all(&pool).await, "wireguard");
+        if cur.awg_enabled && cur.awg_port == *wg_port {
+            return Err(ApiError::bad(format!(
+                "wireguard port {wg_port} collides with awg_port;                  set a distinct awg_port")));
+        }
     }
     for (proto, port) in port_updates {
         if !(1..=65535).contains(&port) { return Err(ApiError::bad("port out of range")); }

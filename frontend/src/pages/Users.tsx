@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { api, unwrap, listOf, pick, num, fmtBytes, fmtDate, GB } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 import { PROTOCOLS, protoName } from '../lib/protocols';
-import { Badge, btnDanger, btnGhost, btnPrimary, Card, Confirm, Empty, ErrorBox, input, label, Modal, Progress, Spinner, useFetch, errMsg } from '../lib/ui';
+import { Badge, btnDanger, btnGhost, btnPrimary, Card, Confirm, Empty, ErrorBox, input, label, Modal, Progress, Spinner, useFetch, errMsg, FreshnessBanner } from '../lib/ui';
 
 const PER_PAGE = 20;
 export const userStatus = (u: any): string => {
@@ -37,8 +37,11 @@ function UserForm({ initial, onClose, onSaved }: { initial?: any; onClose: () =>
   const [enabled, setEnabled] = useState(initial ? userStatus(initial) !== 'disabled' : true);
   const [protos, setProtos] = useState<string[]>(() => {
     const p = initial?.protocols;
-    if (Array.isArray(p)) return p.map((x: any) => String(typeof x === 'string' ? x : x.id ?? x.protocol).toLowerCase());
-    return PROTOCOLS.map(p => p.id);
+    if (Array.isArray(p)) return p
+      .filter((x: any) => typeof x === 'string' || x.enabled !== false)
+      .map((x: any) => String(typeof x === 'string' ? x : x.id ?? x.protocol).toLowerCase());
+    // Sudoku is experimental and opt-in: never pre-checked for a new user.
+    return PROTOCOLS.filter(p => p.id !== 'sudoku').map(p => p.id);
   });
   const [error, setError] = useState(''); const [busy, setBusy] = useState(false);
   const [inbounds, setInbounds] = useState<any[]>([]);
@@ -96,7 +99,8 @@ function UserForm({ initial, onClose, onSaved }: { initial?: any; onClose: () =>
           <label key={p.id} className={`flex items-center gap-1.5 border rounded-md px-2.5 py-1.5 text-xs cursor-pointer transition ${protos.includes(p.id) ? 'border-primary/60 text-primaryText bg-primary/10' : 'border-line text-muted'}`}>
             <input type="checkbox" className="!w-3.5 !h-3.5" checked={protos.includes(p.id)}
               onChange={e => setProtos(e.target.checked ? [...protos, p.id] : protos.filter(x => x !== p.id))} />
-            <span dir="ltr">{p.name}</span></label>)}</div></div>
+            <span dir="ltr">{p.name}{p.id === 'sudoku' ? ' (experimental)' : ''}</span></label>)}</div>
+        <p className="text-[11px] text-amber-300 mt-1">{t('sudokuExperimental')}</p></div>
       {inbounds.length > 0 && <div><label className={label}>{t('userInbounds')}</label>
         <div className="flex flex-wrap gap-2">{inbounds.map((ib: any) =>
           <label key={ib.id} className={`flex items-center gap-1.5 border rounded-md px-2.5 py-1.5 text-xs cursor-pointer transition ${ibChecked(ib.id) ? 'border-primary/60 text-primaryText bg-primary/10' : 'border-line text-muted'}`}>
@@ -125,7 +129,7 @@ function UserForm({ initial, onClose, onSaved }: { initial?: any; onClose: () =>
       <div><label className={label}>{t('expiryMessage')}</label>
         <input className={input} value={expiryMessage} onChange={e => setExpiryMessage(e.target.value)} maxLength={500} /></div>
       <div><label className={label}>{t('note')}</label>
-        <input className={input} value={note} onChange={e => setNote(e.target.value)} /></div>
+        <input className={input} value={note} maxLength={1000} onChange={e => setNote(e.target.value)} /></div>
       <label className="flex items-center gap-2 text-sm cursor-pointer">
         <input type="checkbox" checked={enabled} onChange={e => setEnabled(e.target.checked)} />{t('enabled')}</label>
       {error && <p className="text-sm text-red-300">{error}</p>}
@@ -187,6 +191,7 @@ export default function Users({ openUser, role = 'owner' }: { openUser: (id: str
   };
 
   return <div className="space-y-4">
+    <FreshnessBanner data={unwrap(data ?? {})} />
     <div className="flex flex-wrap gap-2 items-center">
       <input className={`${input} !w-auto flex-1 min-w-[180px]`} placeholder={t('search')} value={search}
         onChange={e => { setSearch(e.target.value); setPage(1); }} />
@@ -242,7 +247,9 @@ export default function Users({ openUser, role = 'owner' }: { openUser: (id: str
                   {Array.isArray(u.protocols) && <div className="text-[11px] text-muted" dir="ltr">
                     {u.protocols.map((p: any) => protoName(String(typeof p === 'string' ? p : p.id ?? p.protocol))).join(' · ')}</div>}
                 </td>
-                <td className="p-3"><div className="flex flex-wrap gap-1"><Badge value={st} /><Badge value={u.online ? 'online' : 'offline'} /></div></td>
+                <td className="p-3"><div className="flex flex-wrap gap-1"><Badge value={st} /><Badge value={u.online ? 'online' : 'offline'} />
+                  {u.disconnect_failed > 0 && <Badge value="failed" />}
+                  {u.disconnect_pending > 0 && <Badge value="pending" />}</div></td>
                 <td className="p-3 min-w-[170px]">
                   <div className="text-xs mb-1 tabular-nums" dir="ltr">{fmtBytes(used, locale)} / {lim ? fmtBytes(lim, locale) : t('unlimited')}</div>
                   {lim ? <Progress percent={used !== null ? (used / lim) * 100 : null} /> : null}

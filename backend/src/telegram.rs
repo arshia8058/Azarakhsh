@@ -12,17 +12,32 @@ pub fn send_message_payload(chat_id: &str, text: &str) -> Value {
     json!({"chat_id": chat_id, "text": text, "disable_web_page_preview": true})
 }
 
-/// Send one message via the Bot API. Errors are returned, never panicked.
+/// Sanitize an error string so the bot token can never leak through
+/// it. reqwest errors embed the request URL — which contains the
+/// token (`/bot<token>/sendMessage`) — so callers must pass errors
+/// through `without_url()` AND this redaction (defense in depth).
+pub fn sanitize_error(token: &str, message: &str) -> String {
+    let without_token = if token.is_empty() {
+        message.to_string()
+    } else {
+        message.replace(token, "[redacted]")
+    };
+    audit::redact_secrets(&without_token)
+}
+
+/// Send one message via the Bot API. Errors are returned, never
+/// panicked, and never contain the bot token.
 pub async fn send_message(token: &str, chat_id: &str, text: &str) -> Result<(), String> {
     if token.is_empty() || chat_id.is_empty() {
         return Err("telegram not configured".into());
     }
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
-        .build().map_err(|e| e.to_string())?;
+        .build().map_err(|e| sanitize_error(token, &e.without_url().to_string()))?;
     let resp = client.post(api_url(token, "sendMessage"))
         .json(&send_message_payload(chat_id, text))
-        .send().await.map_err(|e| e.to_string())?;
+        .send().await
+        .map_err(|e| sanitize_error(token, &e.without_url().to_string()))?;
     if resp.status().is_success() { Ok(()) }
     else { Err(format!("telegram API HTTP {}", resp.status())) }
 }
@@ -44,9 +59,16 @@ pub async fn notify_event(state: &AppState, event: &str, text: String) -> bool {
     let token = settings::telegram_token(&pool).await;
     let chat_id = settings::get(&pool, "telegram_chat_id").await;
     if token.is_empty() || chat_id.is_empty() { return true; }
+    let event = event.to_string();
     tokio::spawn(async move {
         if let Err(e) = send_message(&token, &chat_id, &text).await {
+            // e is already token-free (sanitize_error); redact again
+            // at the log boundary regardless.
+            let e = audit::redact_secrets(&e);
             tracing::warn!("telegram notify failed: {e}");
+            audit::log_event(&pool, "ERROR", "telegram", "", "", "",
+                "telegram_notify_failed",
+                &format!("telegram notify ({event}) failed: {e}"), "").await;
         }
     });
     true
@@ -66,7 +88,12 @@ pub async fn test_send(
         return Err(ApiError::bad("telegram token/chat_id not configured"));
     }
     let text = body.text.unwrap_or_else(|| "✅ پیام آزمایشی وایرون".into());
-    send_message(&token, &chat_id, &text).await.map_err(ApiError::bad)?;
+    if let Err(e) = send_message(&token, &chat_id, &text).await {
+        let e = sanitize_error(&token, &e);
+        audit::log_event(&pool, "ERROR", "telegram", "", "", &ctx.username,
+            "telegram_test_failed", &format!("telegram test failed: {e}"), "").await;
+        return Err(ApiError::bad(e));
+    }
     audit::log(&pool, Some(ctx.admin_id), "telegram.test", "", "").await;
     Ok(Json(json!({"ok": true})))
 }
@@ -91,5 +118,16 @@ mod tests {
     #[tokio::test]
     async fn unconfigured_send_errors_without_network() {
         assert!(send_message("", "", "x").await.is_err());
+    }
+    #[test]
+    fn error_sanitization_never_leaks_token() {
+        let token = "123456789:AAEabcdefghijklmnopqrstuvwxyz012345";
+        let raw = format!(
+            "error sending request for url (https://api.telegram.org/bot{token}/sendMessage): timed out");
+        let out = sanitize_error(token, &raw);
+        assert!(!out.contains(token), "{out}");
+        assert!(!out.contains("AAEabcdefghijklmnopqrstuvwxyz"), "{out}");
+        // Even a bare token in an unrelated message is redacted.
+        assert!(!sanitize_error(token, &format!("failed {token}")).contains("AAE"));
     }
 }

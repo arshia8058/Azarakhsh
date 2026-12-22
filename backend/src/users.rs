@@ -1,4 +1,4 @@
-use crate::{audit, auth::AdminCtx, inbounds, now, operators, protocols, secrets, subscriptions, telegram, telemetry, ApiError, ApiResult, AppState};
+use crate::{audit, auth::AdminCtx, begin_immediate, inbounds, now, operators, protocols, random_hex, secrets, sha256_hex, subscriptions, telegram, telemetry, ApiError, ApiResult, AppState};
 use axum::{extract::{Path, Query, State}, http::header, response::{IntoResponse, Response}, Extension, Json};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -69,32 +69,65 @@ pub fn row_to_json(r: &sqlx::sqlite::SqliteRow) -> Value {
     v
 }
 
-pub async fn fetch_user(pool: &SqlitePool, id: i64) -> ApiResult<Value> {
+pub async fn fetch_user_on<'c, E>(exec: E, id: i64) -> ApiResult<Value>
+where E: sqlx::Executor<'c, Database = sqlx::Sqlite> {
     let row = sqlx::query("SELECT * FROM users WHERE id=?").bind(id)
-        .fetch_optional(pool).await?
+        .fetch_optional(exec).await?
         .ok_or_else(|| ApiError::not_found("user not found"))?;
     Ok(row_to_json(&row))
 }
 
+pub async fn fetch_user(pool: &SqlitePool, id: i64) -> ApiResult<Value> {
+    fetch_user_on(pool, id).await
+}
+
 /// Ownership scoping: operators only ever see their own users; another
 /// operator's user is indistinguishable from a missing one (404).
-pub async fn fetch_user_scoped(pool: &SqlitePool, ctx: &AdminCtx, id: i64) -> ApiResult<Value> {
-    let user = fetch_user(pool, id).await?;
+pub async fn fetch_user_scoped_on<'c, E>(exec: E, ctx: &AdminCtx, id: i64) -> ApiResult<Value>
+where E: sqlx::Executor<'c, Database = sqlx::Sqlite> {
+    let user = fetch_user_on(exec, id).await?;
     if ctx.is_operator() && user["owner_admin_id"].as_i64() != Some(ctx.admin_id) {
         return Err(ApiError::not_found("user not found"));
     }
     Ok(user)
 }
 
+pub async fn fetch_user_scoped(pool: &SqlitePool, ctx: &AdminCtx, id: i64) -> ApiResult<Value> {
+    fetch_user_scoped_on(pool, ctx, id).await
+}
+
 /// Per-user change log (Stage 2). Username/actor are snapshots.
-pub async fn log_event(pool: &SqlitePool, user_id: Option<i64>, username: &str,
-                       ctx: Option<&AdminCtx>, action: &str, detail: &str) {
-    let _ = sqlx::query(
-        "INSERT INTO user_events(user_id,username,actor_admin_id,actor_username,action,detail,created_at)          VALUES(?,?,?,?,?,?,?)")
+/// Transaction variant: failure propagates so the mutation rolls back
+/// rather than committing without its event.
+pub async fn log_event_on<'c, E>(exec: E, user_id: Option<i64>, username: &str,
+                       ctx: Option<&AdminCtx>, action: &str, detail: &str)
+    -> ApiResult<()>
+where E: sqlx::Executor<'c, Database = sqlx::Sqlite> {
+    sqlx::query(
+        "INSERT INTO user_events(user_id,username,actor_admin_id,actor_username,action,detail,created_at) \
+         VALUES(?,?,?,?,?,?,?)")
         .bind(user_id).bind(username)
         .bind(ctx.map(|c| c.admin_id)).bind(ctx.map(|c| c.username.as_str()).unwrap_or(""))
-        .bind(action).bind(detail).bind(now())
-        .execute(pool).await;
+        .bind(action).bind(audit::redact_secrets(detail)).bind(now())
+        .execute(exec).await?;
+    Ok(())
+}
+
+/// Best-effort variant for non-transactional callers; failure is
+/// logged (stderr + structured log), never silent.
+pub async fn log_event(pool: &SqlitePool, user_id: Option<i64>, username: &str,
+                       ctx: Option<&AdminCtx>, action: &str, detail: &str) -> bool {
+    match log_event_on(pool, user_id, username, ctx, action, detail).await {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::error!(username, action, "user event insert failed: {}", e.1);
+            audit::log_event(pool, "ERROR", "users", "", username,
+                ctx.map(|c| c.username.as_str()).unwrap_or(""),
+                "user_event_insert_failed",
+                &format!("user event {action} for {username} failed: {}", e.1), "").await;
+            false
+        }
+    }
 }
 
 pub async fn user_events(pool: &SqlitePool, user_id: i64, limit: i64) -> Vec<Value> {
@@ -297,7 +330,12 @@ pub async fn list(State(state): State<AppState>, Extension(ctx): Extension<Admin
         // Viewers see online status, never IPs.
         for item in &mut items { item["last_ip"] = json!(null); }
     }
-    Ok(Json(json!({"items": items, "total": total, "page": page, "per_page": per_page})))
+    let fresh = telemetry::freshness_json(&pool).await;
+    Ok(Json(json!({"items": items, "total": total, "page": page, "per_page": per_page,
+                   "generated_at": fresh["generated_at"],
+                   "last_ingest_at": fresh["last_ingest_at"],
+                   "ingest_stale": fresh["ingest_stale"],
+                   "ingest_age_seconds": fresh["ingest_age_seconds"]})))
 }
 
 #[derive(Deserialize)]
@@ -315,7 +353,8 @@ pub struct CreateUser {
     /// Frontend alias for volume_limit_bytes.
     pub volume_bytes: Option<i64>,
     pub enabled: Option<bool>,
-    /// Enable only these protocols; absent = all, empty = none.
+    /// Enable only these protocols; absent = all except Sudoku
+    /// (experimental, independent opt-in), empty = none.
     pub protocols: Option<Vec<String>>,
     pub start_at: Option<FlexTime>,
     pub device_limit: Option<i64>,
@@ -384,12 +423,110 @@ fn validate_protocol_list(list: &[String]) -> ApiResult<()> {
     Ok(())
 }
 
+
+pub const MAX_NOTE_CHARS: usize = 1000;
+pub fn validate_note(note: Option<&str>) -> ApiResult<()> {
+    if note.is_some_and(|n| n.chars().count() > MAX_NOTE_CHARS) {
+        return Err(ApiError::bad("note too long (max 1000 characters)"));
+    }
+    Ok(())
+}
+
+/// Resolve a volume limit from client fields. A negative or
+/// non-finite volume is an error, never silently clamped to
+/// unlimited (0) — that turned typos into unlimited users.
+pub fn resolve_volume(limit_bytes: Option<i64>, volume_bytes: Option<i64>,
+                      volume_gb: Option<f64>) -> ApiResult<Option<i64>> {
+    for v in [limit_bytes, volume_bytes].into_iter().flatten() {
+        if v < 0 { return Err(ApiError::bad("volume must not be negative")); }
+    }
+    if let Some(gb) = volume_gb {
+        if !gb.is_finite() || gb < 0.0 || gb > 100_000.0 {
+            return Err(ApiError::bad("invalid volume_gb"));
+        }
+    }
+    Ok(limit_bytes.or(volume_bytes)
+        .or_else(|| volume_gb.map(gb_to_bytes)))
+}
+
+/// start_at must be before expires_at (when both are set and the
+/// expiry is a real timestamp; 0/null expiry means no expiry).
+pub fn validate_start_expiry(start_at: Option<i64>, expires_at: Option<i64>)
+    -> ApiResult<()>
+{
+    if start_at.is_some_and(|t| t < 0) || expires_at.is_some_and(|t| t < 0) {
+        return Err(ApiError::bad("invalid start_at/expires_at"));
+    }
+    if let (Some(start), Some(exp)) = (start_at, expires_at) {
+        if exp > 0 && start >= exp {
+            return Err(ApiError::bad("start_at must be before expires_at"));
+        }
+    }
+    Ok(())
+}
+
+/// Validate inbound ids inside the caller's transaction (the
+/// inbounds module's pool helpers cannot be used while a BEGIN
+/// IMMEDIATE transaction holds the write lock).
+pub async fn validate_inbound_ids_on(exec: &mut sqlx::sqlite::SqliteConnection,
+                                     ids: &[i64]) -> ApiResult<Vec<i64>> {
+    let mut out: Vec<i64> = vec![];
+    for id in ids {
+        if out.contains(id) { continue; }
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM inbounds WHERE id=?")
+            .bind(id).fetch_one(&mut *exec).await?;
+        if exists == 0 {
+            return Err(ApiError::bad(format!("inbound {id} does not exist")));
+        }
+        out.push(*id);
+    }
+    Ok(out)
+}
+
+/// Replace a user's inbound selection in-transaction. Validation of
+/// every id happens BEFORE the DELETE, so a bad id leaves the
+/// previous selection untouched (and the transaction rolls back).
+pub async fn set_user_inbounds_on(exec: &mut sqlx::sqlite::SqliteConnection,
+                                  user_id: i64,
+                                  ids: Option<&[i64]>) -> ApiResult<()> {
+    let validated = match ids {
+        Some(ids) => validate_inbound_ids_on(&mut *exec, ids).await?,
+        None => vec![],
+    };
+    sqlx::query("DELETE FROM user_inbounds WHERE user_id=?")
+        .bind(user_id).execute(&mut *exec).await?;
+    for id in validated {
+        sqlx::query("INSERT OR IGNORE INTO user_inbounds(user_id,inbound_id) VALUES(?,?)")
+            .bind(user_id).bind(id).execute(&mut *exec).await?;
+    }
+    Ok(())
+}
+
+/// Issue the initial subscription token in-transaction (same storage
+/// shape as subscriptions::issue_token).
+async fn issue_token_on<'c, E>(exec: E, user_id: i64) -> ApiResult<String>
+where E: sqlx::Executor<'c, Database = sqlx::Sqlite> {
+    let token = random_hex(24);
+    let stored = secrets::encrypt_secret(&token).map_err(ApiError::internal)?;
+    sqlx::query(
+        "INSERT INTO subscriptions(user_id,token_hash,token_encrypted,revoked,created_at,rotated_at) \
+         VALUES(?,?,?,0,?,?) \
+         ON CONFLICT(user_id) DO UPDATE SET token_hash=excluded.token_hash, \
+             token_encrypted=excluded.token_encrypted, revoked=0, \
+             rotated_at=excluded.rotated_at")
+        .bind(user_id).bind(sha256_hex(token.as_bytes())).bind(stored)
+        .bind(now()).bind(now())
+        .execute(exec).await?;
+    Ok(token)
+}
+
 pub async fn create(
     State(state): State<AppState>, Extension(ctx): Extension<AdminCtx>, Json(body): Json<CreateUser>,
 ) -> ApiResult<Json<Value>> {
     let username = body.username.as_deref().or(body.name.as_deref())
         .unwrap_or("").trim().to_string();
     validate_username(&username)?;
+    validate_note(body.note.as_deref())?;
     if let Some(list) = &body.protocols { validate_protocol_list(list)?; }
     let duration = body.duration_days.or(body.days);
     if let Some(d) = duration {
@@ -398,21 +535,27 @@ pub async fn create(
     // Precedence when both are sent: explicit expires_at, then duration.
     let expires_at = body.expires_at.map(|f| f.0)
         .or_else(|| duration.map(|d| body.start_at.map(|f| f.0).unwrap_or_else(now) + d * 86400));
-    let volume = body.volume_limit_bytes.or(body.volume_bytes)
-        .or_else(|| body.volume_gb.map(gb_to_bytes)).unwrap_or(0).max(0);
+    validate_start_expiry(body.start_at.map(|f| f.0), expires_at)?;
+    let volume = resolve_volume(body.volume_limit_bytes, body.volume_bytes,
+                                body.volume_gb)?.unwrap_or(0);
     validate_lifecycle(body.device_limit, body.expiry_message.as_deref())?;
     let speed_up = resolve_speed(body.speed_limit_up_kbps, body.speed_limit_up_mbps)?.unwrap_or(0);
     let speed_down = resolve_speed(body.speed_limit_down_kbps, body.speed_limit_down_mbps)?.unwrap_or(0);
     operators::enforce_credit(&ctx)?;
     let pool = state.pool().await;
-    // Ownership: operators own their users; owner/admin may assign.
+    // One BEGIN IMMEDIATE transaction for ownership, owner-credit,
+    // quota, inbound validation, the user row, protocol credentials,
+    // inbound selection, subscription token, audit and event: either
+    // the whole user exists or none of it does, and concurrent
+    // creates cannot both pass the same quota check.
+    let mut tx = begin_immediate(&pool).await?;
     let owner_admin_id = match body.owner_admin_id {
         Some(oid) if oid != ctx.admin_id => {
             if !ctx.is_full() {
                 return Err(ApiError::forbidden("operators can only create their own users"));
             }
             let role: Option<String> = sqlx::query_scalar("SELECT role FROM admins WHERE id=?")
-                .bind(oid).fetch_optional(&pool).await?;
+                .bind(oid).fetch_optional(&mut *tx).await?;
             match role.as_deref() {
                 None => return Err(ApiError::bad("owner_admin_id does not exist")),
                 Some("viewer") => return Err(ApiError::bad("a viewer cannot own users")),
@@ -421,9 +564,23 @@ pub async fn create(
         }
         _ => ctx.admin_id,
     };
-    operators::enforce_create_quota(&pool, owner_admin_id, volume).await?;
+    // The owning account's credit/quota bind whoever the actor is.
+    if let Err(e) = operators::enforce_owner_credit_on(&mut *tx, owner_admin_id).await {
+        drop(tx);
+        audit::log_event(&pool, "WARN", "users", "", &username, &ctx.username,
+            "user_create_credit_blocked",
+            &format!("create {username} blocked: {}", e.1), "").await;
+        return Err(e);
+    }
+    if let Err(e) = operators::enforce_create_quota_on(&mut *tx, owner_admin_id, volume).await {
+        drop(tx);
+        audit::log_event(&pool, "WARN", "operators", "", &username, &ctx.username,
+            "quota_exceeded",
+            &format!("create {username} blocked by quota: {}", e.1), "").await;
+        return Err(e);
+    }
     if let Some(ids) = &body.inbound_ids {
-        inbounds::validate_inbound_ids(&pool, ids).await?;
+        validate_inbound_ids_on(&mut *tx, ids).await?;
     }
     let id = sqlx::query(
         "INSERT INTO users(username,note,enabled,expires_at,volume_limit_bytes,created_at,updated_at,\
@@ -437,23 +594,31 @@ pub async fn create(
         .bind(body.device_limit.unwrap_or(0))
         .bind(body.expiry_message.clone().unwrap_or_default())
         .bind(speed_up).bind(speed_down)
-        .execute(&pool).await?.last_insert_rowid();
+        .execute(&mut *tx).await?.last_insert_rowid();
     for (proto, cred, extra) in protocols::generate_credentials(id) {
         let enabled = body.protocols.as_ref()
-            .map(|list| list.iter().any(|p| p == &proto)).unwrap_or(true);
+            .map(|list| list.iter().any(|p| p == &proto))
+            .unwrap_or(proto != "sudoku");
         // Encrypted at rest when a server key is configured.
         let cred = secrets::encrypt_secret(&cred).map_err(ApiError::internal)?;
         sqlx::query("INSERT INTO user_protocols(user_id,protocol,credential,extra_json,enabled) VALUES(?,?,?,?,?)")
             .bind(id).bind(proto).bind(cred).bind(extra.to_string())
             .bind(enabled as i64)
-            .execute(&pool).await?;
+            .execute(&mut *tx).await?;
     }
-    inbounds::set_user_inbounds(&pool, id, body.inbound_ids.as_deref()).await?;
+    set_user_inbounds_on(&mut *tx, id, body.inbound_ids.as_deref()).await?;
     // Issue initial subscription token (shown once, stored hashed)
-    let token = subscriptions::issue_token(&pool, id).await?;
-    audit::log(&pool, Some(ctx.admin_id), "user.create", &username, "").await;
-    log_event(&pool, Some(id), &username, Some(&ctx), "create",
-        &format!("speed up {speed_up} kbps down {speed_down} kbps")).await;
+    let token = issue_token_on(&mut *tx, id).await?;
+    audit::log_on(&mut *tx, Some(ctx.admin_id), "user.create", &username, "").await?;
+    log_event_on(&mut *tx, Some(id), &username, Some(&ctx), "create",
+        &format!("speed up {speed_up} kbps down {speed_down} kbps")).await?;
+    tx.commit().await?;
+    // Sudoku opt-in at create: derive the per-user split key now
+    // (creates the master keypair on first use).
+    protocols::ensure_sudoku_user_credential(&pool, id).await
+        .map_err(ApiError::internal)?;
+    audit::log_event(&pool, "INFO", "users", "", &username, &ctx.username,
+        "user_created", &format!("user {username} created"), "").await;
     telegram::notify_event(&state, "user_created", format!("👤 کاربر جدید ساخته شد: {username}")).await;
     let mut user = fetch_user(&pool, id).await?;
     user["protocols"] = json!(enabled_protocols(&pool, id).await);
@@ -552,25 +717,47 @@ pub async fn update(
     Path(id): Path<i64>, Json(body): Json<UpdateUser>,
 ) -> ApiResult<Json<Value>> {
     let pool = state.pool().await;
-    let before = fetch_user_scoped(&pool, &ctx, id).await?;
-    // Validate everything before mutating anything.
+    // Validate pure inputs before opening the transaction.
     if let Some(name) = body.username.as_deref().or(body.name.as_deref()) {
         validate_username(name.trim())?;
     }
+    validate_note(body.note.as_deref())?;
     if let Some(list) = &body.protocols { validate_protocol_list(list)?; }
-    if let Some(ids) = &body.inbound_ids {
-        inbounds::validate_inbound_ids(&pool, ids).await?;
-    }
     if let Some(d) = body.duration_days {
         if !(0..=36_500).contains(&d) { return Err(ApiError::bad("invalid duration_days")); }
     }
     validate_lifecycle(body.device_limit, body.expiry_message.as_deref())?;
     let speed_up = resolve_speed(body.speed_limit_up_kbps, body.speed_limit_up_mbps)?;
     let speed_down = resolve_speed(body.speed_limit_down_kbps, body.speed_limit_down_mbps)?;
-    let volume = body.volume_limit_bytes.or(body.volume_bytes)
-        .or_else(|| body.volume_gb.map(gb_to_bytes));
-    // Extending expiry through update is an extend: credit expiry
-    // applies (shortening or re-sending the same value does not).
+    let volume = resolve_volume(body.volume_limit_bytes, body.volume_bytes,
+                                body.volume_gb)?;
+
+    // Everything else — read-before, credit/quota checks, inbound
+    // validation, all field updates, protocol toggles, inbound
+    // replacement, disconnect enqueue/cancel, audit, events — runs in
+    // one BEGIN IMMEDIATE transaction.
+    let mut tx = begin_immediate(&pool).await?;
+    let before = fetch_user_scoped_on(&mut *tx, &ctx, id).await?;
+    if let Some(ids) = &body.inbound_ids {
+        // Validate BEFORE any mutation (and before the inbound
+        // selection is deleted) so a bad id changes nothing.
+        validate_inbound_ids_on(&mut *tx, ids).await?;
+    }
+    // Resulting start/expiry must satisfy start < expiry.
+    let new_start = match body.start_at {
+        Some(Some(f)) => Some(f.0),
+        Some(None) => None,
+        None => before["start_at"].as_i64(),
+    };
+    let new_expiry = match body.expires_at {
+        Some(Some(f)) => Some(f.0),
+        Some(None) => None,
+        None => body.duration_days.map(|d| now() + d * 86400)
+            .or_else(|| before["expires_at"].as_i64()),
+    };
+    validate_start_expiry(new_start, new_expiry)?;
+    // Extending expiry or increasing volume consumes credit: the
+    // acting account's and the owning account's credit both bind.
     let before_exp = before["expires_at"].as_i64().filter(|e| *e > 0);
     let extends = match body.expires_at {
         Some(Some(exp)) => before_exp.is_some_and(|b| exp.0 > b),
@@ -578,99 +765,164 @@ pub async fn update(
         None => body.duration_days
             .is_some_and(|d| before_exp.is_some_and(|b| now() + d * 86400 > b)),
     };
-    if extends { operators::enforce_credit(&ctx)?; }
+    let before_volume = before["volume_limit_bytes"].as_i64().unwrap_or(0);
+    let volume_increases = volume.is_some_and(|v|
+        before_volume > 0 && (v == 0 || v > before_volume));
+    if extends || volume_increases {
+        operators::enforce_credit(&ctx)?;
+        if let Some(owner_id) = before["owner_admin_id"].as_i64() {
+            if let Err(e) = operators::enforce_owner_credit_on(&mut *tx, owner_id).await {
+                drop(tx);
+                audit::log_event(&pool, "WARN", "users", "",
+                    before["username"].as_str().unwrap_or(""), &ctx.username,
+                    "user_update_credit_blocked",
+                    &format!("update blocked by owner credit: {}", e.1), "").await;
+                return Err(e);
+            }
+        }
+    }
     if let Some(v) = volume {
         if let Some(owner_id) = before["owner_admin_id"].as_i64() {
-            operators::enforce_volume_quota(&pool, owner_id, Some(id), v.max(0)).await?;
+            if let Err(e) = operators::enforce_volume_quota_on(
+                &mut *tx, owner_id, Some(id), v).await {
+                drop(tx);
+                audit::log_event(&pool, "WARN", "operators", "",
+                    before["username"].as_str().unwrap_or(""), &ctx.username,
+                    "quota_exceeded",
+                    &format!("volume update blocked by quota: {}", e.1), "").await;
+                return Err(e);
+            }
         }
     }
     if let Some(name) = body.username.as_deref().or(body.name.as_deref()) {
-        sqlx::query("UPDATE users SET username=? WHERE id=?").bind(name.trim()).bind(id).execute(&pool).await?;
+        let name = name.trim();
+        sqlx::query("UPDATE users SET username=? WHERE id=?").bind(name).bind(id)
+            .execute(&mut *tx).await?;
+        // Keep live-connection username snapshots in step with renames.
+        sqlx::query("UPDATE connections SET username=? WHERE user_id=?")
+            .bind(name).bind(id).execute(&mut *tx).await?;
     }
     if let Some(note) = &body.note {
-        sqlx::query("UPDATE users SET note=? WHERE id=?").bind(note).bind(id).execute(&pool).await?;
+        sqlx::query("UPDATE users SET note=? WHERE id=?").bind(note).bind(id)
+            .execute(&mut *tx).await?;
     }
     if let Some(en) = body.enabled {
-        sqlx::query("UPDATE users SET enabled=? WHERE id=?").bind(en as i64).bind(id).execute(&pool).await?;
+        sqlx::query("UPDATE users SET enabled=? WHERE id=?").bind(en as i64).bind(id)
+            .execute(&mut *tx).await?;
     }
     match body.expires_at {
         Some(Some(exp)) => {
-            sqlx::query("UPDATE users SET expires_at=? WHERE id=?").bind(exp.0).bind(id).execute(&pool).await?;
+            sqlx::query("UPDATE users SET expires_at=? WHERE id=?").bind(exp.0).bind(id)
+                .execute(&mut *tx).await?;
         }
         Some(None) => {
-            // Explicit null clears the expiry.
-            sqlx::query("UPDATE users SET expires_at=NULL WHERE id=?").bind(id).execute(&pool).await?;
+            sqlx::query("UPDATE users SET expires_at=NULL WHERE id=?").bind(id)
+                .execute(&mut *tx).await?;
         }
         None => {
             if let Some(d) = body.duration_days {
                 sqlx::query("UPDATE users SET expires_at=? WHERE id=?")
-                    .bind(now() + d * 86400).bind(id).execute(&pool).await?;
+                    .bind(now() + d * 86400).bind(id).execute(&mut *tx).await?;
             }
         }
     }
     match body.start_at {
         Some(Some(start)) => {
-            sqlx::query("UPDATE users SET start_at=? WHERE id=?").bind(start.0).bind(id).execute(&pool).await?;
+            sqlx::query("UPDATE users SET start_at=? WHERE id=?").bind(start.0).bind(id)
+                .execute(&mut *tx).await?;
         }
         Some(None) => {
-            sqlx::query("UPDATE users SET start_at=NULL WHERE id=?").bind(id).execute(&pool).await?;
+            sqlx::query("UPDATE users SET start_at=NULL WHERE id=?").bind(id)
+                .execute(&mut *tx).await?;
         }
         None => {}
     }
     if let Some(d) = body.device_limit {
-        sqlx::query("UPDATE users SET device_limit=? WHERE id=?").bind(d).bind(id).execute(&pool).await?;
+        sqlx::query("UPDATE users SET device_limit=? WHERE id=?").bind(d).bind(id)
+            .execute(&mut *tx).await?;
     }
     if let Some(m) = &body.expiry_message {
-        sqlx::query("UPDATE users SET expiry_message=? WHERE id=?").bind(m).bind(id).execute(&pool).await?;
+        sqlx::query("UPDATE users SET expiry_message=? WHERE id=?").bind(m).bind(id)
+            .execute(&mut *tx).await?;
     }
     if let Some(v) = volume {
-        sqlx::query("UPDATE users SET volume_limit_bytes=? WHERE id=?").bind(v.max(0)).bind(id).execute(&pool).await?;
+        sqlx::query("UPDATE users SET volume_limit_bytes=? WHERE id=?").bind(v).bind(id)
+            .execute(&mut *tx).await?;
     }
     if let Some(k) = speed_up {
-        sqlx::query("UPDATE users SET speed_limit_up_kbps=? WHERE id=?").bind(k).bind(id).execute(&pool).await?;
+        sqlx::query("UPDATE users SET speed_limit_up_kbps=? WHERE id=?").bind(k).bind(id)
+            .execute(&mut *tx).await?;
     }
     if let Some(k) = speed_down {
-        sqlx::query("UPDATE users SET speed_limit_down_kbps=? WHERE id=?").bind(k).bind(id).execute(&pool).await?;
+        sqlx::query("UPDATE users SET speed_limit_down_kbps=? WHERE id=?").bind(k).bind(id)
+            .execute(&mut *tx).await?;
     }
     if let Some(list) = &body.protocols {
-        // Backfill credentials for protocols added after this user was
-        // created before toggling enabled flags.
         for (proto, cred, extra) in protocols::generate_credentials(id) {
             let cred = secrets::encrypt_secret(&cred).map_err(ApiError::internal)?;
             sqlx::query("INSERT OR IGNORE INTO user_protocols(user_id,protocol,credential,extra_json,enabled) VALUES(?,?,?,?,0)")
                 .bind(id).bind(proto).bind(cred).bind(extra.to_string())
-                .execute(&pool).await?;
+                .execute(&mut *tx).await?;
         }
         for proto in protocols::PROTOCOLS {
             let en = list.iter().any(|p| p == proto);
             sqlx::query("UPDATE user_protocols SET enabled=? WHERE user_id=? AND protocol=?")
-                .bind(en as i64).bind(id).bind(proto).execute(&pool).await?;
+                .bind(en as i64).bind(id).bind(proto).execute(&mut *tx).await?;
         }
     }
     if body.inbound_ids.is_some() {
-        inbounds::set_user_inbounds(&pool, id, body.inbound_ids.as_deref()).await?;
+        set_user_inbounds_on(&mut *tx, id, body.inbound_ids.as_deref()).await?;
     }
-    sqlx::query("UPDATE users SET updated_at=? WHERE id=?").bind(now()).bind(id).execute(&pool).await?;
-    audit::log(&pool, Some(ctx.admin_id), "user.update", &id.to_string(), "").await;
-    let mut user = fetch_user(&pool, id).await?;
-    let uname = user["username"].as_str().unwrap_or("").to_string();
-    log_event(&pool, Some(id), &uname, Some(&ctx), "update", "").await;
+    sqlx::query("UPDATE users SET updated_at=? WHERE id=?").bind(now()).bind(id)
+        .execute(&mut *tx).await?;
+    // Block/disable semantics: if the edit leaves the user disabled,
+    // not started, expired or over volume, enqueue disconnects for
+    // live connections; if the user is active again, cancel pending
+    // block/disable disconnects the agent has not acked.
+    let after = fetch_user_on(&mut *tx, id).await?;
+    let status = after["status"].as_str().unwrap_or("active").to_string();
+    let mut disconnect_enqueued = 0u64;
+    if status == "active" {
+        telemetry::cancel_block_disconnects_on(&mut *tx, id).await?;
+    } else {
+        disconnect_enqueued =
+            telemetry::enqueue_disconnect_on(&mut *tx, id, &status, now()).await?;
+    }
+    audit::log_on(&mut *tx, Some(ctx.admin_id), "user.update", &id.to_string(), "").await?;
+    let uname = after["username"].as_str().unwrap_or("").to_string();
+    log_event_on(&mut *tx, Some(id), &uname, Some(&ctx), "update", "").await?;
     let (old_up, old_down) = (before["speed_limit_up_kbps"].as_i64().unwrap_or(0),
                               before["speed_limit_down_kbps"].as_i64().unwrap_or(0));
     if speed_up.is_some_and(|k| k != old_up) || speed_down.is_some_and(|k| k != old_down) {
         let detail = format!("up {} -> {} kbps, down {} -> {} kbps",
             old_up, speed_up.unwrap_or(old_up), old_down, speed_down.unwrap_or(old_down));
-        audit::log(&pool, Some(ctx.admin_id), "user.speed_limit", &uname, &detail).await;
-        log_event(&pool, Some(id), &uname, Some(&ctx), "speed_limit", &detail).await;
+        audit::log_on(&mut *tx, Some(ctx.admin_id), "user.speed_limit", &uname, &detail).await?;
+        log_event_on(&mut *tx, Some(id), &uname, Some(&ctx), "speed_limit", &detail).await?;
     }
     if let Some(en) = body.enabled {
         if before["enabled"].as_bool() != Some(en) {
-            log_event(&pool, Some(id), &uname, Some(&ctx),
-                if en { "enable" } else { "disable" }, "").await;
+            log_event_on(&mut *tx, Some(id), &uname, Some(&ctx),
+                if en { "enable" } else { "disable" }, "").await?;
         }
+    }
+    tx.commit().await?;
+    protocols::ensure_sudoku_user_credential(&pool, id).await
+        .map_err(ApiError::internal)?;
+    if disconnect_enqueued > 0 {
+        audit::log_event(&pool, "WARN", "users", "", &uname, &ctx.username,
+            "disconnect_enqueued",
+            &format!("{disconnect_enqueued} live connection(s) of {uname} enqueued for disconnect ({status})"),
+            "").await;
+    }
+    let mut user = fetch_user(&pool, id).await?;
+    {
+        let mut one = vec![user.clone()];
+        telemetry::annotate_users(&pool, &mut one).await;
+        user = one.into_iter().next().unwrap();
     }
     user["protocols"] = json!(enabled_protocols(&pool, id).await);
     user["inbound_ids"] = json!(inbounds::user_inbound_ids(&pool, id).await);
+    user["disconnect_enqueued"] = json!(disconnect_enqueued);
     Ok(Json(user))
 }
 
@@ -678,25 +930,79 @@ pub async fn delete(
     State(state): State<AppState>, Extension(ctx): Extension<AdminCtx>, Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
     let pool = state.pool().await;
-    let user = fetch_user_scoped(&pool, &ctx, id).await?;
+    let mut tx = begin_immediate(&pool).await?;
+    let user = fetch_user_scoped_on(&mut *tx, &ctx, id).await?;
     let uname = user["username"].as_str().unwrap_or("").to_string();
+    let live: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM connections WHERE user_id=? AND ended_at IS NULL")
+        .bind(id).fetch_one(&mut *tx).await?;
     // Event first: FK ON DELETE SET NULL keeps the snapshot history.
-    log_event(&pool, Some(id), &uname, Some(&ctx), "delete", "").await;
-    sqlx::query("DELETE FROM users WHERE id=?").bind(id).execute(&pool).await?;
-    audit::log(&pool, Some(ctx.admin_id), "user.delete", &uname, "").await;
-    Ok(Json(json!({"ok": true})))
+    log_event_on(&mut *tx, Some(id), &uname, Some(&ctx), "delete", "").await?;
+    // Tombstone + pending user_deleted disconnects for live
+    // connections, retained until the agent acks.
+    telemetry::create_tombstone_on(&mut *tx, &uname, id,
+        user["owner_admin_id"].as_i64(), now()).await?;
+    sqlx::query("DELETE FROM users WHERE id=?").bind(id).execute(&mut *tx).await?;
+    audit::log_on(&mut *tx, Some(ctx.admin_id), "user.delete", &uname, "").await?;
+    tx.commit().await?;
+    audit::log_event(&pool, "WARN", "users", "", &uname, &ctx.username,
+        "user_deleted",
+        &format!("user {uname} deleted; {live} live connection(s) tombstoned pending disconnect ack"),
+        "").await;
+    Ok(Json(json!({"ok": true, "tombstone": true,
+                   "disconnect_pending": live,
+                   "disconnect_status": if live > 0 { "pending" } else { "none" }})))
 }
 
-async fn set_enabled(state: &AppState, ctx: &AdminCtx, id: i64, enabled: bool) -> ApiResult<Json<Value>> {
+/// Enable/disable semantics: disabling enqueues a `disabled`
+/// disconnect for every live connection (pending until the agent
+/// acks); enabling cancels pending block/disable disconnects that
+/// have not been acked. Admin-requested single-connection
+/// disconnects are not cancelled by enabling.
+async fn set_enabled(state: &AppState, ctx: &AdminCtx, id: i64, enabled: bool)
+    -> ApiResult<Json<Value>>
+{
     let pool = state.pool().await;
-    let user = fetch_user_scoped(&pool, ctx, id).await?;
+    let mut tx = begin_immediate(&pool).await?;
+    let user = fetch_user_scoped_on(&mut *tx, ctx, id).await?;
+    let uname = user["username"].as_str().unwrap_or("").to_string();
     sqlx::query("UPDATE users SET enabled=?,updated_at=? WHERE id=?")
-        .bind(enabled as i64).bind(now()).bind(id).execute(&pool).await?;
-    audit::log(&pool, Some(ctx.admin_id), if enabled { "user.enable" } else { "user.disable" },
-        &id.to_string(), "").await;
-    log_event(&pool, Some(id), user["username"].as_str().unwrap_or(""), Some(ctx),
-        if enabled { "enable" } else { "disable" }, "").await;
-    Ok(Json(fetch_user(&pool, id).await?))
+        .bind(enabled as i64).bind(now()).bind(id).execute(&mut *tx).await?;
+    let mut disconnect_enqueued = 0u64;
+    if enabled {
+        let after = fetch_user_on(&mut *tx, id).await?;
+        if after["status"].as_str() == Some("active") {
+            telemetry::cancel_block_disconnects_on(&mut *tx, id).await?;
+        } else {
+            // Enabled but still blocked (expired/volume/not started):
+            // the block disconnect stands with its own reason.
+            let status = after["status"].as_str().unwrap_or("disabled").to_string();
+            disconnect_enqueued =
+                telemetry::enqueue_disconnect_on(&mut *tx, id, &status, now()).await?;
+        }
+    } else {
+        disconnect_enqueued =
+            telemetry::enqueue_disconnect_on(&mut *tx, id, "disabled", now()).await?;
+    }
+    audit::log_on(&mut *tx, Some(ctx.admin_id),
+        if enabled { "user.enable" } else { "user.disable" },
+        &id.to_string(), "").await?;
+    log_event_on(&mut *tx, Some(id), &uname, Some(ctx),
+        if enabled { "enable" } else { "disable" }, "").await?;
+    tx.commit().await?;
+    audit::log_event(&pool, if enabled { "INFO" } else { "WARN" }, "users", "",
+        &uname, &ctx.username,
+        if enabled { "user_enabled" } else { "user_disabled" },
+        &format!("user {uname} {}; {disconnect_enqueued} disconnect(s) enqueued",
+                 if enabled { "enabled" } else { "disabled" }), "").await;
+    let mut user = fetch_user(&pool, id).await?;
+    {
+        let mut one = vec![user.clone()];
+        telemetry::annotate_users(&pool, &mut one).await;
+        user = one.into_iter().next().unwrap();
+    }
+    user["disconnect_enqueued"] = json!(disconnect_enqueued);
+    Ok(Json(user))
 }
 pub async fn enable(State(s): State<AppState>, Extension(c): Extension<AdminCtx>, Path(id): Path<i64>)
     -> ApiResult<Json<Value>> { set_enabled(&s, &c, id, true).await }
@@ -712,22 +1018,40 @@ pub async fn extend(
     if body.days == 0 || body.days.abs() > 3650 { return Err(ApiError::bad("invalid days")); }
     if body.days > 0 { operators::enforce_credit(&ctx)?; }
     let pool = state.pool().await;
-    let user = fetch_user_scoped(&pool, &ctx, id).await?;
-    let base = user["expires_at"].as_i64().filter(|e| *e > now()).unwrap_or_else(now);
-    let new_exp = base + body.days * 86400;
-    sqlx::query("UPDATE users SET expires_at=?,updated_at=? WHERE id=?")
-        .bind(new_exp).bind(now()).bind(id).execute(&pool).await?;
-    audit::log(&pool, Some(ctx.admin_id), "user.extend", &id.to_string(),
-        &format!("{} days", body.days)).await;
-    log_event(&pool, Some(id), user["username"].as_str().unwrap_or(""), Some(&ctx),
-        "extend", &format!("{} days", body.days)).await;
+    let mut tx = begin_immediate(&pool).await?;
+    let user = fetch_user_scoped_on(&mut *tx, &ctx, id).await?;
+    let uname = user["username"].as_str().unwrap_or("").to_string();
+    if body.days > 0 {
+        if let Some(owner_id) = user["owner_admin_id"].as_i64() {
+            operators::enforce_owner_credit_on(&mut *tx, owner_id).await?;
+        }
+    }
+    // Atomic extend: one UPDATE computing from the stored expiry, so
+    // concurrent extends stack instead of overwriting each other.
+    let at = now();
+    sqlx::query(
+        "UPDATE users SET expires_at=(CASE WHEN expires_at IS NOT NULL AND expires_at>? \
+             THEN expires_at ELSE ? END)+?, updated_at=? WHERE id=?")
+        .bind(at).bind(at).bind(body.days * 86400).bind(at).bind(id)
+        .execute(&mut *tx).await?;
+    let after = fetch_user_on(&mut *tx, id).await?;
+    // Resulting window must still satisfy start < expiry.
+    validate_start_expiry(after["start_at"].as_i64(), after["expires_at"].as_i64())?;
+    if after["status"].as_str() == Some("active") {
+        telemetry::cancel_block_disconnects_on(&mut *tx, id).await?;
+    }
+    audit::log_on(&mut *tx, Some(ctx.admin_id), "user.extend", &id.to_string(),
+        &format!("{} days", body.days)).await?;
+    log_event_on(&mut *tx, Some(id), &uname, Some(&ctx),
+        "extend", &format!("{} days", body.days)).await?;
+    tx.commit().await?;
     Ok(Json(fetch_user(&pool, id).await?))
 }
 
 #[derive(Deserialize, Default)]
 pub struct AddVolumeBody {
     pub gb: Option<f64>,
-    /// Frontend shape: raw bytes to add.
+    /// Frontend shape: raw bytes to add (negative shrinks the limit).
     pub volume_bytes: Option<i64>,
 }
 impl AddVolumeBody {
@@ -739,7 +1063,8 @@ impl AddVolumeBody {
             return Ok(b);
         }
         match self.gb {
-            Some(gb) if gb != 0.0 && gb.abs() <= 100_000.0 => Ok(gb_to_bytes(gb)),
+            Some(gb) if gb.is_finite() && gb != 0.0 && gb.abs() <= 100_000.0 =>
+                Ok(gb_to_bytes(gb)),
             _ => Err(ApiError::bad("provide gb or volume_bytes")),
         }
     }
@@ -751,19 +1076,48 @@ pub async fn add_volume(
     let delta = body.delta_bytes()?;
     if delta > 0 { operators::enforce_credit(&ctx)?; }
     let pool = state.pool().await;
-    let user = fetch_user_scoped(&pool, &ctx, id).await?;
+    let mut tx = begin_immediate(&pool).await?;
+    let user = fetch_user_scoped_on(&mut *tx, &ctx, id).await?;
+    let uname = user["username"].as_str().unwrap_or("").to_string();
     let current = user["volume_limit_bytes"].as_i64().unwrap_or(0);
     // Unlimited (0) stays unlimited unless a finite limit is set via update.
     let new_limit = if current == 0 { 0 } else { (current + delta).max(0) };
-    if let Some(owner_id) = user["owner_admin_id"].as_i64() {
-        operators::enforce_volume_quota(&pool, owner_id, Some(id), new_limit).await?;
+    if delta > 0 {
+        if let Some(owner_id) = user["owner_admin_id"].as_i64() {
+            operators::enforce_owner_credit_on(&mut *tx, owner_id).await?;
+        }
     }
-    sqlx::query("UPDATE users SET volume_limit_bytes=?,updated_at=? WHERE id=?")
-        .bind(new_limit).bind(now()).bind(id).execute(&pool).await?;
-    audit::log(&pool, Some(ctx.admin_id), "user.add_volume", &id.to_string(),
-        &format!("{delta} bytes")).await;
-    log_event(&pool, Some(id), user["username"].as_str().unwrap_or(""), Some(&ctx),
-        "add_volume", &format!("{delta} bytes")).await;
+    if let Some(owner_id) = user["owner_admin_id"].as_i64() {
+        if let Err(e) = operators::enforce_volume_quota_on(
+            &mut *tx, owner_id, Some(id), new_limit).await {
+            drop(tx);
+            audit::log_event(&pool, "WARN", "operators", "", &uname, &ctx.username,
+                "quota_exceeded",
+                &format!("add-volume blocked by quota: {}", e.1), "").await;
+            return Err(e);
+        }
+    }
+    // Atomic add: concurrent add-volume calls stack on the stored
+    // limit instead of racing on a read-modify-write.
+    sqlx::query(
+        "UPDATE users SET volume_limit_bytes=(CASE WHEN volume_limit_bytes=0 THEN 0 \
+             ELSE MAX(volume_limit_bytes+?,0) END), updated_at=? WHERE id=?")
+        .bind(delta).bind(now()).bind(id).execute(&mut *tx).await?;
+    let after = fetch_user_on(&mut *tx, id).await?;
+    if after["status"].as_str() == Some("active") {
+        telemetry::cancel_block_disconnects_on(&mut *tx, id).await?;
+    } else if delta < 0 {
+        // Shrinking below current usage blocks the user immediately.
+        let status = after["status"].as_str().unwrap_or("").to_string();
+        if !status.is_empty() && status != "active" {
+            telemetry::enqueue_disconnect_on(&mut *tx, id, &status, now()).await?;
+        }
+    }
+    audit::log_on(&mut *tx, Some(ctx.admin_id), "user.add_volume", &id.to_string(),
+        &format!("{delta} bytes")).await?;
+    log_event_on(&mut *tx, Some(id), &uname, Some(&ctx),
+        "add_volume", &format!("{delta} bytes")).await?;
+    tx.commit().await?;
     Ok(Json(fetch_user(&pool, id).await?))
 }
 
@@ -771,12 +1125,18 @@ pub async fn reset_usage(
     State(state): State<AppState>, Extension(ctx): Extension<AdminCtx>, Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
     let pool = state.pool().await;
-    let user = fetch_user_scoped(&pool, &ctx, id).await?;
+    let mut tx = begin_immediate(&pool).await?;
+    let user = fetch_user_scoped_on(&mut *tx, &ctx, id).await?;
     sqlx::query("UPDATE users SET upload_bytes=0,download_bytes=0,updated_at=? WHERE id=?")
-        .bind(now()).bind(id).execute(&pool).await?;
-    audit::log(&pool, Some(ctx.admin_id), "user.reset_usage", &id.to_string(), "").await;
-    log_event(&pool, Some(id), user["username"].as_str().unwrap_or(""), Some(&ctx),
-        "reset_usage", "").await;
+        .bind(now()).bind(id).execute(&mut *tx).await?;
+    let after = fetch_user_on(&mut *tx, id).await?;
+    if after["status"].as_str() == Some("active") {
+        telemetry::cancel_block_disconnects_on(&mut *tx, id).await?;
+    }
+    audit::log_on(&mut *tx, Some(ctx.admin_id), "user.reset_usage", &id.to_string(), "").await?;
+    log_event_on(&mut *tx, Some(id), user["username"].as_str().unwrap_or(""), Some(&ctx),
+        "reset_usage", "").await?;
+    tx.commit().await?;
     Ok(Json(fetch_user(&pool, id).await?))
 }
 
@@ -788,6 +1148,13 @@ pub struct BulkBody {
     pub gb: Option<f64>,
     pub volume_bytes: Option<i64>,
 }
+
+/// Bulk actions are all-or-nothing: ownership, owner credit, quota
+/// and start/expiry are validated for every target inside one
+/// BEGIN IMMEDIATE transaction before/with the writes, so a bulk
+/// touching another operator's user (or busting quota) changes
+/// nothing at all. Disable/delete enqueue disconnects (delete also
+/// tombstones); enable cancels pending block disconnects.
 pub async fn bulk(
     State(state): State<AppState>, Extension(ctx): Extension<AdminCtx>, Json(body): Json<BulkBody>,
 ) -> ApiResult<Json<Value>> {
@@ -812,15 +1179,38 @@ pub async fn bulk(
         operators::enforce_credit(&ctx)?;
     }
     let pool = state.pool().await;
-    // Dedupe, then pre-validate ownership of every id: a bulk touching
-    // another operator's user changes nothing at all.
+    let mut tx = begin_immediate(&pool).await?;
+    // Dedupe, then validate ownership of every id inside the tx.
     let mut ids: Vec<i64> = vec![];
     for id in &body.ids { if !ids.contains(id) { ids.push(*id); } }
     let mut targets: Vec<Value> = vec![];
     for id in &ids {
-        targets.push(fetch_user_scoped(&pool, &ctx, *id).await?);
+        targets.push(fetch_user_scoped_on(&mut *tx, &ctx, *id).await?);
     }
-    // Quota pre-check for add_volume, grouped by owning account.
+    // Owning-account credit for credit-consuming bulk actions.
+    if (action == "extend" && body.days.unwrap_or(0) > 0)
+        || (action == "add_volume" && delta.unwrap_or(0) > 0) {
+        let mut owners: Vec<i64> = vec![];
+        for u in &targets {
+            if let Some(oid) = u["owner_admin_id"].as_i64() {
+                if !owners.contains(&oid) { owners.push(oid); }
+            }
+        }
+        for oid in owners {
+            operators::enforce_owner_credit_on(&mut *tx, oid).await?;
+        }
+    }
+    // Extend must keep start < expiry for every target.
+    if action == "extend" {
+        let at = now();
+        for u in &targets {
+            let base = u["expires_at"].as_i64().filter(|e| *e > at).unwrap_or(at);
+            validate_start_expiry(u["start_at"].as_i64(),
+                                  Some(base + body.days.unwrap_or(0) * 86400))?;
+        }
+    }
+    // Quota check for add_volume, grouped by owning account, inside
+    // the same transaction as the writes.
     if action == "add_volume" {
         let d = delta.unwrap_or(0);
         let mut by_owner: HashMap<i64, Vec<&Value>> = HashMap::new();
@@ -830,75 +1220,106 @@ pub async fn bulk(
             }
         }
         for (oid, group) in by_owner {
-            // Resulting allocation if every finite user grows by d
-            // (unlimited users stay unlimited -> quota check refuses
-            // them under a finite quota via enforce on a 0 limit).
-            let (allocated, _cnt, _unlim) = operators::allocation(&pool, oid, None).await?;
+            let (allocated, _cnt, _unlim) =
+                operators::allocation_on(&mut *tx, oid, None).await?;
             let mut new_allocated = allocated;
             for u in &group {
                 let cur = u["volume_limit_bytes"].as_i64().unwrap_or(0);
                 if cur == 0 {
-                    operators::enforce_volume_quota(&pool, oid, u["id"].as_i64(), 0).await?;
+                    operators::enforce_volume_quota_on(
+                        &mut *tx, oid, u["id"].as_i64(), 0).await?;
                 } else {
                     new_allocated += (cur + d).max(0) - cur;
                 }
             }
-            // Reuse the pure check against the account quota by asking
-            // enforce with a synthetic single-user view: allocated of
-            // others = new_allocated - first user's new limit.
-            if let Some(first) = group.iter().find(|u| u["volume_limit_bytes"].as_i64().unwrap_or(0) > 0) {
+            if let Some(first) = group.iter()
+                .find(|u| u["volume_limit_bytes"].as_i64().unwrap_or(0) > 0) {
                 let first_new = (first["volume_limit_bytes"].as_i64().unwrap_or(0) + d).max(0);
-                // Temporarily verify total fits: check via quota row.
-                let quota: i64 = sqlx::query_scalar(
-                    "SELECT quota_volume_bytes FROM admins WHERE id=?")
-                    .bind(oid).fetch_optional(&pool).await?.unwrap_or(0);
-                let role: String = sqlx::query_scalar("SELECT role FROM admins WHERE id=?")
-                    .bind(oid).fetch_optional(&pool).await?.unwrap_or_default();
-                if role != "owner" {
-                    operators::check_volume_quota(quota, new_allocated - first_new, first_new)
-                        .map_err(ApiError::forbidden)?;
+                let acc = operators::account_quota_on(&mut *tx, oid).await?;
+                if acc.role != "owner" {
+                    if let Err(msg) = operators::check_volume_quota(
+                        acc.quota_volume_bytes, new_allocated - first_new, first_new) {
+                        drop(tx);
+                        audit::log_event(&pool, "WARN", "operators", "", "",
+                            &ctx.username, "quota_exceeded",
+                            &format!("bulk add-volume blocked by quota: {msg}"), "").await;
+                        return Err(ApiError::forbidden(msg));
+                    }
                 }
             }
         }
     }
+    let at = now();
     let mut affected = 0u64;
+    let mut disconnect_enqueued = 0u64;
     for (id, target) in ids.iter().zip(targets.iter()) {
         let uname = target["username"].as_str().unwrap_or("").to_string();
         if action == "delete" {
-            log_event(&pool, Some(*id), &uname, Some(&ctx), "bulk_delete", "").await;
+            log_event_on(&mut *tx, Some(*id), &uname, Some(&ctx), "bulk_delete", "").await?;
+            telemetry::create_tombstone_on(&mut *tx, &uname, *id,
+                target["owner_admin_id"].as_i64(), at).await?;
         }
         let res = match action {
             "enable" => sqlx::query("UPDATE users SET enabled=1,updated_at=? WHERE id=?")
-                .bind(now()).bind(id).execute(&pool).await?,
+                .bind(at).bind(id).execute(&mut *tx).await?,
             "disable" => sqlx::query("UPDATE users SET enabled=0,updated_at=? WHERE id=?")
-                .bind(now()).bind(id).execute(&pool).await?,
-            "delete" => sqlx::query("DELETE FROM users WHERE id=?").bind(id).execute(&pool).await?,
+                .bind(at).bind(id).execute(&mut *tx).await?,
+            "delete" => sqlx::query("DELETE FROM users WHERE id=?").bind(id)
+                .execute(&mut *tx).await?,
             "extend" => sqlx::query(
                 "UPDATE users SET expires_at=(CASE WHEN expires_at IS NOT NULL AND expires_at>? \
                      THEN expires_at ELSE ? END)+?, updated_at=? WHERE id=?")
-                .bind(now()).bind(now()).bind(body.days.unwrap_or(0) * 86400)
-                .bind(now()).bind(id).execute(&pool).await?,
+                .bind(at).bind(at).bind(body.days.unwrap_or(0) * 86400)
+                .bind(at).bind(id).execute(&mut *tx).await?,
             "add_volume" => sqlx::query(
                 "UPDATE users SET volume_limit_bytes=(CASE WHEN volume_limit_bytes=0 THEN 0 \
                      ELSE MAX(volume_limit_bytes+?,0) END), updated_at=? WHERE id=?")
-                .bind(delta.unwrap_or(0)).bind(now()).bind(id).execute(&pool).await?,
+                .bind(delta.unwrap_or(0)).bind(at).bind(id).execute(&mut *tx).await?,
             _ => sqlx::query("UPDATE users SET upload_bytes=0,download_bytes=0,updated_at=? WHERE id=?")
-                .bind(now()).bind(id).execute(&pool).await?,
+                .bind(at).bind(id).execute(&mut *tx).await?,
         };
         affected += res.rows_affected();
+        if res.rows_affected() > 0 {
+            match action {
+                "disable" => {
+                    disconnect_enqueued += telemetry::enqueue_disconnect_on(
+                        &mut *tx, *id, "disabled", at).await?;
+                }
+                "enable" | "extend" | "add_volume" | "reset_usage" | "reset-usage" => {
+                    let after = fetch_user_on(&mut *tx, *id).await?;
+                    if after["status"].as_str() == Some("active") {
+                        telemetry::cancel_block_disconnects_on(&mut *tx, *id).await?;
+                    } else if action == "add_volume" && delta.unwrap_or(0) < 0 {
+                        let status = after["status"].as_str().unwrap_or("").to_string();
+                        if !status.is_empty() {
+                            disconnect_enqueued += telemetry::enqueue_disconnect_on(
+                                &mut *tx, *id, &status, at).await?;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         if action != "delete" && res.rows_affected() > 0 {
             let detail = match action {
                 "extend" => format!("{} days", body.days.unwrap_or(0)),
                 "add_volume" => format!("{} bytes", delta.unwrap_or(0)),
                 _ => String::new(),
             };
-            log_event(&pool, Some(*id), &uname, Some(&ctx),
-                &format!("bulk_{}", action.replace('-', "_")), &detail).await;
+            log_event_on(&mut *tx, Some(*id), &uname, Some(&ctx),
+                &format!("bulk_{}", action.replace('-', "_")), &detail).await?;
         }
     }
-    audit::log(&pool, Some(ctx.admin_id), "user.bulk", action,
-        &format!("{} users", ids.len())).await;
-    Ok(Json(json!({"ok": true, "affected": affected})))
+    audit::log_on(&mut *tx, Some(ctx.admin_id), "user.bulk", action,
+        &format!("{} users", ids.len())).await?;
+    tx.commit().await?;
+    audit::log_event(&pool,
+        if matches!(action, "disable" | "delete") { "WARN" } else { "INFO" },
+        "users", "", "", &ctx.username, "user_bulk",
+        &format!("bulk {action} on {} user(s); {disconnect_enqueued} disconnect(s) enqueued",
+                 ids.len()), "").await;
+    Ok(Json(json!({"ok": true, "affected": affected,
+                   "disconnect_enqueued": disconnect_enqueued})))
 }
 
 /// CSV field escaping (pure).
@@ -954,16 +1375,18 @@ pub async fn export_csv(State(state): State<AppState>, Extension(ctx): Extension
     Ok(resp)
 }
 
-/// POST /api/users/maintenance — owner/admin: disable expired and
-/// volume-exceeded users (not not_started/disabled), with events.
-pub async fn maintenance(State(state): State<AppState>, Extension(ctx): Extension<AdminCtx>)
-    -> ApiResult<Json<Value>>
+/// Disable every enabled, already-started user who is expired or
+/// over volume, with a maintenance_disable event per user. Shared by
+/// the manual endpoint below and the hourly maintenance pass — the
+/// hourly run is what actually cuts expired/volume users off the
+/// cores (their peers/users drop out of the next core-config sync)
+/// without an admin remembering to press the button.
+/// `actor` is None for the hourly job. Idempotent.
+pub async fn auto_disable_expired_volume(pool: &SqlitePool,
+    actor: Option<&AdminCtx>, at: i64) -> ApiResult<Value>
 {
-    if !ctx.is_full() { return Err(ApiError::forbidden("owner/admin only")); }
-    let pool = state.pool().await;
     let rows = sqlx::query("SELECT * FROM users WHERE enabled=1 ORDER BY id")
-        .fetch_all(&pool).await?;
-    let at = now();
+        .fetch_all(pool).await?;
     let mut disabled_ids: Vec<i64> = vec![];
     let (mut expired, mut volume_exceeded) = (0i64, 0i64);
     for r in &rows {
@@ -974,18 +1397,65 @@ pub async fn maintenance(State(state): State<AppState>, Extension(ctx): Extensio
             u["volume_limit_bytes"].as_i64().unwrap_or(0), used, at) {
             let id = u["id"].as_i64().unwrap_or(0);
             sqlx::query("UPDATE users SET enabled=0,updated_at=? WHERE id=?")
-                .bind(at).bind(id).execute(&pool).await?;
-            log_event(&pool, Some(id), u["username"].as_str().unwrap_or(""), Some(&ctx),
-                "maintenance_disable", reason).await;
+                .bind(at).bind(id).execute(pool).await?;
+            log_event(pool, Some(id), u["username"].as_str().unwrap_or(""),
+                actor, "maintenance_disable", reason).await;
             match reason { "expired" => expired += 1, _ => volume_exceeded += 1 }
             disabled_ids.push(id);
         }
     }
-    audit::log(&pool, Some(ctx.admin_id), "user.maintenance", "",
+    Ok(json!({"disabled": disabled_ids.len(), "expired": expired,
+              "volume_exceeded": volume_exceeded, "user_ids": disabled_ids}))
+}
+
+/// POST /api/users/maintenance — owner/admin: disable expired and
+/// volume-exceeded users (not not_started/disabled), enqueue
+/// disconnects for their live connections, with events. One
+/// transaction for the whole sweep.
+pub async fn maintenance(State(state): State<AppState>, Extension(ctx): Extension<AdminCtx>)
+    -> ApiResult<Json<Value>>
+{
+    if !ctx.is_full() { return Err(ApiError::forbidden("owner/admin only")); }
+    let pool = state.pool().await;
+    let mut tx = begin_immediate(&pool).await?;
+    let rows = sqlx::query("SELECT * FROM users WHERE enabled=1 ORDER BY id")
+        .fetch_all(&mut *tx).await?;
+    let at = now();
+    let mut disabled_ids: Vec<i64> = vec![];
+    let (mut expired, mut volume_exceeded) = (0i64, 0i64);
+    let mut disconnect_enqueued = 0u64;
+    for r in &rows {
+        let u = row_to_json(r);
+        let used = u["used_bytes"].as_i64().unwrap_or(0);
+        if let Some(reason) = maintenance_reason(
+            true, u["start_at"].as_i64(), u["expires_at"].as_i64(),
+            u["volume_limit_bytes"].as_i64().unwrap_or(0), used, at) {
+            let id = u["id"].as_i64().unwrap_or(0);
+            sqlx::query("UPDATE users SET enabled=0,updated_at=? WHERE id=?")
+                .bind(at).bind(id).execute(&mut *tx).await?;
+            disconnect_enqueued +=
+                telemetry::enqueue_disconnect_on(&mut *tx, id, reason, at).await?;
+            log_event_on(&mut *tx, Some(id), u["username"].as_str().unwrap_or(""),
+                Some(&ctx), "maintenance_disable", reason).await?;
+            match reason { "expired" => expired += 1, _ => volume_exceeded += 1 }
+            disabled_ids.push(id);
+        }
+    }
+    audit::log_on(&mut *tx, Some(ctx.admin_id), "user.maintenance", "",
         &format!("disabled {} (expired {expired}, volume_exceeded {volume_exceeded})",
-                 disabled_ids.len())).await;
+                 disabled_ids.len())).await?;
+    tx.commit().await?;
+    if !disabled_ids.is_empty() {
+        audit::log_event(&pool, "WARN", "users", "", "", &ctx.username,
+            "maintenance_disable",
+            &format!("maintenance disabled {} user(s) (expired {expired}, \
+                      volume_exceeded {volume_exceeded}); \
+                      {disconnect_enqueued} disconnect(s) enqueued",
+                     disabled_ids.len()), "").await;
+    }
     Ok(Json(json!({"ok": true, "disabled": disabled_ids.len(),
                    "expired": expired, "volume_exceeded": volume_exceeded,
+                   "disconnect_enqueued": disconnect_enqueued,
                    "user_ids": disabled_ids})))
 }
 
@@ -1045,6 +1515,24 @@ mod tests {
         assert_eq!(resolve_speed(Some(250), Some(9.0)).unwrap(), Some(250));
         assert_eq!(resolve_speed(None, None).unwrap(), None);
         assert!(resolve_speed(Some(-5), None).is_err());
+    }
+    #[test]
+    fn volume_and_window_validation() {
+        // Negative volume is an error, never clamped to unlimited.
+        assert!(resolve_volume(Some(-1), None, None).is_err());
+        assert!(resolve_volume(None, Some(-5), None).is_err());
+        assert!(resolve_volume(None, None, Some(-1.0)).is_err());
+        assert!(resolve_volume(None, None, Some(f64::NAN)).is_err());
+        assert_eq!(resolve_volume(Some(0), None, None).unwrap(), Some(0));
+        assert_eq!(resolve_volume(None, None, Some(1.0)).unwrap(),
+                   Some(1024 * 1024 * 1024));
+        assert!(validate_start_expiry(Some(2000), Some(1000)).is_err());
+        assert!(validate_start_expiry(Some(1000), Some(1000)).is_err());
+        assert!(validate_start_expiry(Some(1000), Some(2000)).is_ok());
+        assert!(validate_start_expiry(Some(1000), None).is_ok());
+        assert!(validate_start_expiry(None, Some(0)).is_ok());
+        assert!(validate_note(Some(&"x".repeat(1001))).is_err());
+        assert!(validate_note(Some(&"x".repeat(1000))).is_ok());
     }
     #[test]
     fn csv_escaping() {

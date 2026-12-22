@@ -166,23 +166,35 @@ async fn secrets_encrypted_at_rest_migration_and_errors() {
     let pool = state.pool().await;
     assert_eq!(snapshot(&pool).await, before, "migration not idempotent");
 
-    // Core config (xray) decrypts reality key + user passwords.
+    // Core config (sing-box; xray sidecar is xhttp-only) decrypts
+    // reality key + user passwords.
+    let owner = axum::Extension(vireon::auth::AdminCtx {
+        admin_id: 1, username: "admin".into(), role: "owner".into(),
+        quota_volume_bytes: 0, quota_users: 0, credit_expires_at: None });
     let cfg = vireon::inbounds::core_config(
-        State(state.clone()),
-        Query(vireon::inbounds::ConfigQuery { engine: Some("xray".into()) }),
+        State(state.clone()), owner.clone(),
+        Query(vireon::inbounds::ConfigQuery { engine: Some("singbox".into()) }),
     ).await.unwrap().0;
     let cfg_text = cfg.to_string();
     assert!(cfg_text.contains(reality_priv), "reality key missing from core config");
     assert!(cfg_text.contains(trojan_pw), "trojan pw missing from core config");
     assert!(!cfg_text.contains("enc:v1:"), "ciphertext in core config");
-    // Per-protocol server config decrypts too (WG server key masked).
+    // Per-protocol server config decrypts too; owner/admin gets the
+    // REAL WG server key (sync scripts install it), operator denied.
     let trojan_cfg = vireon::protocols::get_server_config(
-        State(state.clone()), Path("trojan".to_string())).await.unwrap().0;
+        State(state.clone()), owner.clone(),
+        Path("trojan".to_string())).await.unwrap().0;
     assert!(trojan_cfg.to_string().contains(trojan_pw));
     let wg_cfg = vireon::protocols::get_server_config(
-        State(state.clone()), Path("wireguard".to_string())).await.unwrap().0;
-    assert_eq!(wg_cfg["config"]["private_key"], "***");
-    assert!(!wg_cfg.to_string().contains(&wg_server_priv));
+        State(state.clone()), owner.clone(),
+        Path("wireguard".to_string())).await.unwrap().0;
+    assert_eq!(wg_cfg["config"]["private_key"], wg_server_priv);
+    let operator = axum::Extension(vireon::auth::AdminCtx {
+        admin_id: 2, username: "op".into(), role: "operator".into(),
+        quota_volume_bytes: 0, quota_users: 0, credit_expires_at: None });
+    assert!(vireon::protocols::get_server_config(
+        State(state.clone()), operator,
+        Path("wireguard".to_string())).await.is_err());
 
     // New writes are encrypted: API-created user + reality inbound.
     let app = vireon::build_app(state.clone());
@@ -197,8 +209,12 @@ async fn secrets_encrypted_at_rest_migration_and_errors() {
     let bob_creds: Vec<String> = sqlx::query_scalar(
         "SELECT credential FROM user_protocols WHERE user_id=?")
         .bind(bob_id).fetch_all(&pool).await.unwrap();
-    assert_eq!(bob_creds.len(), 6);
-    assert!(bob_creds.iter().all(|c| c.starts_with("enc:v1:")),
+    // 7 protocol rows; Sudoku is opt-in, so its credential is the
+    // empty placeholder (no key derived) and the rest are encrypted.
+    assert_eq!(bob_creds.len(), 7);
+    assert_eq!(bob_creds.iter().filter(|c| c.is_empty()).count(), 1);
+    assert!(bob_creds.iter().filter(|c| !c.is_empty())
+                .all(|c| c.starts_with("enc:v1:")),
             "new user credentials not encrypted: {bob_creds:?}");
     let (status, body, _) = call(&app, "POST", "/api/inbounds",
         Some(json!({"tag": "vless-reality-2", "protocol": "vless",
