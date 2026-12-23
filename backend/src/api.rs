@@ -1,5 +1,5 @@
 use crate::{audit, auth, backup, dashboard, geo, inbounds, maintenance, now, operators,
-            protocols, servers, settings, speedtest, subscriptions, sudoku_users, telegram, telemetry, updater, users, AppState};
+            protocols, servers, settings, speedtest, sponsor, subscriptions, sudoku_users, telegram, telemetry, updater, users, AppState};
 use axum::{extract::{Request, State}, http::{header, StatusCode},
            middleware::{self, Next}, response::{IntoResponse, Response},
            routing::{delete, get, post, put}, Json, Router};
@@ -111,6 +111,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/sudoku-users", get(sudoku_users::list).post(sudoku_users::create))
         .route("/api/sudoku-users/{id}", put(sudoku_users::update).patch(sudoku_users::update).delete(sudoku_users::delete))
         .route("/api/sudoku-users/{id}/rotate-token", post(sudoku_users::rotate_token))
+        .route("/api/sponsor-channels", get(sponsor::list).post(sponsor::create))
+        .route("/api/sponsor-channels/system", put(sponsor::set_system))
+        .route("/api/sponsor-channels/{id}", put(sponsor::update).patch(sponsor::update).delete(sponsor::delete))
+        .route("/api/sponsor-channels/{id}/rotate-secret", post(sponsor::rotate_secret))
+        .route("/api/sponsor-channels/{id}/assignments", put(sponsor::set_assignments))
         .route("/api/protocols", get(protocols::list_protocols))
         .route("/api/protocols/validate", post(protocols::validate))
         .route("/api/protocols/diagnostics", get(protocols::diagnostics))

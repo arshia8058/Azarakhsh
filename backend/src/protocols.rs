@@ -487,15 +487,33 @@ pub fn mtproto_full_secret(secret: &str, sni: &str) -> String {
     }
 }
 
-/// Ready-to-use mtg v2 config.toml. Sponsor channel appears only via
-/// adtag (bound to the channel in @MTProxybot); without adtag no
-/// sponsor line is emitted — never claim a sponsor that is not set.
+/// Legacy helper kept for callers/tests: telemt config for a single
+/// shared secret + optional sponsor adtag. mtg v2 removed adtag
+/// support, so the MTProto core is telemt (middle-proxy mode); the
+/// full multi-channel config is built in sponsor::server_config.
 pub fn mtg_config_toml(port: i64, full_secret: &str, adtag: &str) -> String {
-    let mut out = format!("secret = \"{full_secret}\"\nbind-to = \"0.0.0.0:{port}\"\n");
-    if settings::valid_adtag(adtag) {
-        out.push_str(&format!("adtag = \"{}\"\n", adtag.to_ascii_lowercase()));
+    // full_secret may be ee<32hex><hex(sni)>; telemt users carry the
+    // bare 32-hex secret and the SNI separately in [censorship].
+    let (secret, sni) = parse_mtproto_full_secret(full_secret);
+    let channels = if settings::valid_adtag(adtag) {
+        vec![crate::sponsor::Channel { id: 0, name: String::new(),
+            username: String::new(), secret: secret.clone(),
+            adtag: adtag.to_string(), enabled: true, apply_to_all: true }]
+    } else { Vec::new() };
+    crate::sponsor::telemt_config_toml(port, &secret, &sni, "", &channels, true)
+}
+
+/// Split ee<32hex><hex(sni)> (or bare 32hex) into (secret, sni).
+pub fn parse_mtproto_full_secret(full: &str) -> (String, String) {
+    let f = full.trim().to_ascii_lowercase();
+    if let Some(rest) = f.strip_prefix("ee") {
+        if rest.len() >= 32 && rest[..32].chars().all(|c| c.is_ascii_hexdigit()) {
+            let sni = hex::decode(&rest[32..]).ok()
+                .and_then(|b| String::from_utf8(b).ok()).unwrap_or_default();
+            return (rest[..32].to_string(), sni);
+        }
     }
-    out
+    (f, String::new())
 }
 
 
@@ -786,8 +804,9 @@ pub fn server_config_with_settings(protocol: &str, port: i64, users: &[ServerUse
         "wireguard" => wireguard_endpoint(port, users, wg_server_private,
             ps.map(|p| p.mtu).unwrap_or(1280))?,
         "mtproto" => {
-            // mtg serves ONE shared secret (+ optional sponsor adtag);
-            // a per-user users[] list is a shape no MTProto core reads.
+            // telemt serves secret GROUPS (default + sponsor channels);
+            // the full multi-channel config comes from sponsor.rs in
+            // get_server_config. This arm is the legacy single-group shape.
             let (secret, adtag, sponsor) = match ps {
                 Some(ps) => (ps.mtproto_secret.clone(), ps.adtag.clone(), ps.sponsor_channel.clone()),
                 None => (String::new(), String::new(), String::new()),
@@ -795,9 +814,10 @@ pub fn server_config_with_settings(protocol: &str, port: i64, users: &[ServerUse
             let sni = ps.map(|p| p.sni.clone()).unwrap_or_default();
             let full = mtproto_full_secret(&secret, &sni);
             json!({"type": "mtproto", "tag": "mtproto-in", "listen": "::", "listen_port": port,
-                "engine": "mtg", "secret": full, "sni": sni,
+                "engine": "telemt", "secret": full, "sni": sni,
                 "adtag": adtag, "sponsor_channel": sponsor,
                 "sponsor_active": settings::valid_adtag(&adtag),
+                "telemt_config_toml": mtg_config_toml(port, &full, &adtag),
                 "mtg_config_toml": mtg_config_toml(port, &full, &adtag) })
         }
         "sudoku" => {
@@ -985,13 +1005,16 @@ pub fn validate_server_config(protocol: &str, cfg: &Value) -> Result<(), String>
     let port = cfg.get("listen_port").and_then(|v| v.as_i64()).ok_or("missing listen_port")?;
     if !(1..=65535).contains(&port) { return Err("port out of range".into()); }
     if protocol == "mtproto" {
-        // mtg: one shared secret + ready TOML; never per-user secrets.
-        if cfg.get("engine").and_then(|v| v.as_str()) != Some("mtg") {
-            return Err("mtproto engine must be mtg".into());
+        // telemt: middle-proxy mode is required for sponsored
+        // channels; users are secret groups in [access.users].
+        if cfg.get("engine").and_then(|v| v.as_str()) != Some("telemt") {
+            return Err("mtproto engine must be telemt".into());
         }
-        let toml = cfg.get("mtg_config_toml").and_then(|v| v.as_str()).unwrap_or("");
-        if !toml.contains("secret = \"") || !toml.contains("bind-to = \"0.0.0.0:") {
-            return Err("mtproto mtg_config_toml missing secret/bind-to".into());
+        let toml = cfg.get("telemt_config_toml").and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !toml.contains("use_middle_proxy = true")
+            || !toml.contains("[access.users]") {
+            return Err("mtproto telemt_config_toml missing middle-proxy/users".into());
         }
         if cfg.get("users").is_some() {
             return Err("mtproto config must not carry per-user entries".into());
@@ -1427,6 +1450,10 @@ pub async fn get_server_config(
         settings::wg_server_private(&pool).await.map_err(ApiError::internal)?
     } else { String::new() };
     let mut cfg = server_config_with_settings(&protocol, port, &users, &wg_priv, Some(&ps)).map_err(ApiError::bad)?;
+    if protocol == "mtproto" {
+        // Full sponsor-channel config (all secret groups + ad tags).
+        cfg = crate::sponsor::server_config(&pool).await?;
+    }
     if protocol == "sudoku" {
         // Controller secret only in this admin-only response (the
         // sync script writes it into the sidecar config, mode 600).
@@ -1443,7 +1470,9 @@ pub async fn get_server_config(
             .unwrap_or_default());
     }
     if protocol == "mtproto" {
+        body["telemt_config_toml"] = body["config"]["telemt_config_toml"].clone();
         body["mtg_config_toml"] = body["config"]["mtg_config_toml"].clone();
+        body["mtproto_enabled"] = json!(ps.enabled);
     }
     if protocol == "wireguard" && ps.enabled && ps.awg_enabled {
         // amneziawg-go server conf for scripts/sync_awg.py. Carries the
@@ -1493,13 +1522,13 @@ pub async fn diagnostics(State(state): State<crate::AppState>) -> ApiResult<Json
             warnings.push("wireguard wg_ws on: requires server-side WebSocket tunnel endpoint (wstunnel) forwarding to the WG UDP port; plain UDP endpoint alone will not connect".into());
         }
         if *p == "mtproto" && ps.mtproto_secret.is_empty() {
-            warnings.push("mtproto shared secret not configured: tg:// links cannot match the mtg core".into());
+            warnings.push("mtproto shared secret not configured: tg:// links cannot match the telemt core".into());
         }
         if *p == "mtproto" && !ps.sponsor_channel.is_empty() && ps.adtag.is_empty() {
             warnings.push("sponsor channel set but no adtag: Telegram will not show it until the @MTProxybot adtag is saved".into());
         }
         if *p == "mtproto" && ps.sni.is_empty() {
-            warnings.push("mtproto has no SNI: plain secret form; set sni for mtg FakeTLS cores".into());
+            warnings.push("mtproto has no SNI: plain secret form; set sni for telemt FakeTLS".into());
         }
         if *p == "sudoku" && ps.enabled && !ps.sudoku_verified {
             warnings.push("sudoku experimental: enabled but not verified; subscription links are withheld until an admin confirms a real phone test (sudoku_verified)".into());
@@ -1911,9 +1940,14 @@ mod tests {
         let full = mtproto_full_secret("0123456789abcdef0123456789abcdef", "dl.google.com");
         assert!(full.starts_with("ee0123456789abcdef0123456789abcdef"));
         let no = mtg_config_toml(25167, &full, "");
-        assert!(no.contains("bind-to = \"0.0.0.0:25167\"") && !no.contains("adtag"));
+        assert!(no.contains("port = 25167") && no.contains("[access.users]")
+            && !no.contains("ad_tag"), "{no}");
         let yes = mtg_config_toml(25167, &full, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
-        assert!(yes.contains("adtag = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""));
+        assert!(yes.contains("ad_tag = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")
+            && yes.contains("use_middle_proxy = true"), "{yes}");
+        let (secret, sni) = parse_mtproto_full_secret(&full);
+        assert_eq!(secret, "0123456789abcdef0123456789abcdef");
+        assert_eq!(sni, "dl.google.com");
     }
     fn audit_mtproto_faketls_hy2_bw_ws_server_config() {
         let base = LinkCtx { host: "203.0.113.10", port: 25167, name: "x",

@@ -241,15 +241,17 @@ pub async fn build_links(pool: &SqlitePool, user: &Value) -> ApiResult<Vec<(Stri
                 keepalive: ps.keepalive, dns: &ps.dns,
                 up_mbps: ps.up_mbps, down_mbps: ps.down_mbps,
                 obfs_password: &ps.obfs_password, wg_ws: ps.wg_ws, reality_public_key: "", reality_short_id: "" };
-            // MTProto: mtg has ONE shared secret — the per-user
-            // credential can never match the core, so every tg://
-            // link uses the shared secret from protocol settings.
+            // MTProto: secret GROUPS in telemt — the default shared
+            // secret, or the user's assigned sponsor-channel group
+            // secret when that channel is active (valid adtag).
             let cred = if proto == "mtproto" {
                 if ps.mtproto_secret.is_empty() {
                     tracing::warn!("mtproto link skipped: shared secret not configured");
                     continue;
                 }
-                ps.mtproto_secret.clone()
+                crate::sponsor::effective_secret(
+                    pool, user["id"].as_i64().unwrap_or(0),
+                    &ps.mtproto_secret).await?
             } else { credentials[proto].clone() };
             let link_result = if proto == "sudoku" {
                 protocols::sudoku_link(&cred, &proto_host, ps.port, &name,

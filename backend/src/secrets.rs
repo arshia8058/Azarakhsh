@@ -182,6 +182,19 @@ async fn stored_secrets(pool: &sqlx::SqlitePool)
             }
         }
     }
+    if has("sponsor_channels").await {
+        let rows = sqlx::query(
+            "SELECT id,secret_encrypted,adtag_encrypted FROM sponsor_channels")
+            .fetch_all(pool).await.map_err(|e| e.to_string())?;
+        for r in rows {
+            out.push((format!("sponsor_channels id={} secret",
+                        r.get::<i64, _>("id")),
+                      r.get::<String, _>("secret_encrypted")));
+            out.push((format!("sponsor_channels id={} adtag",
+                        r.get::<i64, _>("id")),
+                      r.get::<String, _>("adtag_encrypted")));
+        }
+    }
     if has("inbounds").await {
         let rows = sqlx::query("SELECT id,extra_json FROM inbounds")
             .fetch_all(pool).await.map_err(|e| e.to_string())?;
@@ -280,6 +293,28 @@ pub async fn encrypt_existing_secrets(pool: &sqlx::SqlitePool)
                 .bind(extra.to_string()).bind(r.get::<i64, _>("id"))
                 .execute(&mut *tx).await.map_err(|e| e.to_string())?;
             changed += 1;
+        }
+    }
+    let has_sponsor: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' \
+         AND name='sponsor_channels'")
+        .fetch_one(&mut *tx).await.map_err(|e| e.to_string())?;
+    if has_sponsor > 0 {
+        let rows = sqlx::query(
+            "SELECT id,secret_encrypted,adtag_encrypted FROM sponsor_channels")
+            .fetch_all(&mut *tx).await.map_err(|e| e.to_string())?;
+        for r in rows {
+            let id: i64 = r.get("id");
+            for col in ["secret_encrypted", "adtag_encrypted"] {
+                let v: String = r.get(col);
+                if !v.is_empty() && !v.starts_with(ENC_PREFIX) {
+                    sqlx::query(&format!(
+                        "UPDATE sponsor_channels SET {col}=? WHERE id=?"))
+                        .bind(enc(&v)?).bind(id)
+                        .execute(&mut *tx).await.map_err(|e| e.to_string())?;
+                    changed += 1;
+                }
+            }
         }
     }
     tx.commit().await.map_err(|e| e.to_string())?;

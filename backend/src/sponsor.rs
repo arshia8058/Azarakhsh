@@ -1,0 +1,505 @@
+//! Telegram Sponsored Channel for the MTProto proxy.
+//!
+//! Reality of the protocol (verified against @MTProxybot flow and the
+//! telemt/mtg docs): the channel is NOT encoded in the proxy secret.
+//! The operator registers host:port + the bare 32-hex secret in
+//! @MTProxybot, receives a 32-hex adtag, sets the promoted public
+//! channel in the bot, and the CORE presents the adtag to Telegram's
+//! middle proxies on every connection. mtg v2 removed adtag support,
+//! so the core is telemt (middle-proxy mode, per-user ad tags).
+//!
+//! Model: each sponsor channel is a secret GROUP. The channel owns one
+//! proxy secret (registered in @MTProxybot -> its adtag); panel users
+//! assigned to the channel get tg:// links with that group's secret,
+//! everyone else keeps the default shared secret. One telemt instance
+//! serves all groups on the single MTProto port:
+//!   [access.users]       default + sponsor_<id> secrets
+//!   [access.user_ad_tags] sponsor_<id> = adtag
+//! Changing a channel secret invalidates its old links AND its
+//! @MTProxybot registration (new secret must be re-registered for a
+//! new adtag) — the API clears the adtag on rotation so the panel
+//! never claims a sponsor that cannot show.
+
+use crate::{now, protocols, random_hex, secrets, settings, ApiError, ApiResult, AppState};
+use axum::{extract::{Path, State}, Json};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sqlx::{Row, SqlitePool};
+
+pub const SYSTEM_KEY: &str = "proto_sponsor_system_enabled";
+
+#[derive(Debug, Clone)]
+pub struct Channel {
+    pub id: i64,
+    pub name: String,
+    pub username: String,
+    pub secret: String,
+    pub adtag: String,
+    pub enabled: bool,
+    pub apply_to_all: bool,
+}
+
+impl Channel {
+    /// Honest status: "active" only when the system is on, the channel
+    /// is enabled and a valid adtag is stored. Anything else cannot
+    /// show a sponsored channel in Telegram.
+    pub fn status(&self, system_enabled: bool) -> &'static str {
+        if !system_enabled || !self.enabled { "disabled" }
+        else if settings::valid_adtag(&self.adtag) { "active" }
+        else { "incomplete" }
+    }
+    pub fn telemt_user(&self) -> String { format!("sponsor_{}", self.id) }
+}
+
+/// Normalize a channel reference: "@name", "name", "https://t.me/name"
+/// -> "name". Telegram public usernames: 5-32 chars [a-z0-9_], must
+/// start with a letter. Returns None for anything else (private
+/// invite links are rejected: sponsored channels must be public).
+pub fn normalize_username(raw: &str) -> Option<String> {
+    let mut s = raw.trim().to_string();
+    for prefix in ["https://t.me/", "http://t.me/", "t.me/", "@"] {
+        if let Some(rest) = s.to_ascii_lowercase().strip_prefix(prefix) {
+            s = s[s.len() - rest.len()..].to_string();
+            break;
+        }
+    }
+    let s = s.trim().trim_end_matches('/').to_ascii_lowercase();
+    if s.len() < 5 || s.len() > 32 { return None; }
+    if !s.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) { return None; }
+    if !s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') { return None; }
+    Some(s)
+}
+
+pub fn system_enabled(map: &std::collections::HashMap<String, String>) -> bool {
+    map.get(SYSTEM_KEY).map(|v| v != "0").unwrap_or(true)
+}
+
+async fn load_channels(pool: &SqlitePool) -> ApiResult<Vec<Channel>> {
+    let rows = sqlx::query(
+        "SELECT id,name,username,secret_encrypted,adtag_encrypted,enabled,apply_to_all \
+         FROM sponsor_channels ORDER BY id").fetch_all(pool).await?;
+    let mut out = Vec::new();
+    for r in &rows {
+        out.push(Channel {
+            id: r.get("id"), name: r.get("name"), username: r.get("username"),
+            secret: secrets::decrypt_secret(&r.get::<String, _>("secret_encrypted"))
+                .map_err(|e| ApiError::internal(format!("sponsor secret: {e}")))?,
+            adtag: secrets::decrypt_secret(&r.get::<String, _>("adtag_encrypted"))
+                .map_err(|e| ApiError::internal(format!("sponsor adtag: {e}")))?,
+            enabled: r.get::<i64, _>("enabled") != 0,
+            apply_to_all: r.get::<i64, _>("apply_to_all") != 0,
+        });
+    }
+    Ok(out)
+}
+
+/// One-time import of the legacy single sponsor settings
+/// (proto_mtproto_sponsor_channel / proto_mtproto_adtag from the
+/// Protocols card) into a channel row that reuses the shared secret,
+/// so an existing @MTProxybot registration keeps working unchanged.
+pub async fn ensure_legacy_import(pool: &SqlitePool) -> ApiResult<()> {
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sponsor_channels")
+        .fetch_one(pool).await?;
+    if count > 0 { return Ok(()); }
+    let map = settings::get_all(pool).await;
+    let ps = settings::protocol_settings(&map, "mtproto");
+    if ps.sponsor_channel.trim().is_empty() && ps.adtag.is_empty() { return Ok(()); }
+    if !settings::valid_mtproto_secret(&ps.mtproto_secret) { return Ok(()); }
+    let username = normalize_username(&ps.sponsor_channel).unwrap_or_default();
+    let name = if username.is_empty() { ps.sponsor_channel.trim().to_string() }
+        else { format!("@{username}") };
+    let at = now();
+    sqlx::query(
+        "INSERT INTO sponsor_channels(name,username,secret_encrypted,adtag_encrypted,\
+         enabled,apply_to_all,created_at,updated_at) VALUES(?,?,?,?,1,1,?,?)")
+        .bind(name).bind(username)
+        .bind(secrets::encrypt_secret(&ps.mtproto_secret).map_err(ApiError::internal)?)
+        .bind(secrets::encrypt_secret(&ps.adtag).map_err(ApiError::internal)?)
+        .bind(at).bind(at).execute(pool).await?;
+    Ok(())
+}
+
+/// Effective sponsor channel for a panel user: explicit assignment
+/// wins, else an apply-to-all channel, else none. Only channels that
+/// are enabled with a valid adtag (system on) affect links; an
+/// incomplete channel never silently changes a user's secret.
+pub async fn effective_channel(pool: &SqlitePool, user_id: i64)
+    -> ApiResult<Option<Channel>>
+{
+    ensure_legacy_import(pool).await?;
+    let map = settings::get_all(pool).await;
+    if !system_enabled(&map) { return Ok(None); }
+    let channels = load_channels(pool).await?;
+    let usable = |c: &Channel| c.enabled && settings::valid_adtag(&c.adtag)
+        && settings::valid_mtproto_secret(&c.secret);
+    let assigned: Option<i64> = sqlx::query_scalar(
+        "SELECT channel_id FROM sponsor_assignments WHERE user_id=?")
+        .bind(user_id).fetch_optional(pool).await?;
+    if let Some(cid) = assigned {
+        if let Some(c) = channels.iter().find(|c| c.id == cid && usable(c)) {
+            return Ok(Some(c.clone()));
+        }
+        // Assigned channel disabled/incomplete: fall back to default
+        // secret (no sponsor), never to another channel silently.
+        return Ok(None);
+    }
+    Ok(channels.into_iter().find(|c| c.apply_to_all && usable(c)))
+}
+
+/// Secret a user's tg:// link must carry.
+pub async fn effective_secret(pool: &SqlitePool, user_id: i64, shared: &str)
+    -> ApiResult<String>
+{
+    match effective_channel(pool, user_id).await? {
+        Some(c) => Ok(c.secret),
+        None => Ok(shared.to_string()),
+    }
+}
+
+/// telemt config.toml for the whole MTProto service: default shared
+/// secret + one user per sponsor channel group, ad tags per group.
+/// Bind is loopback-agnostic (0.0.0.0:port); the sync script / nginx
+/// front decides exposure, exactly like the old mtg TOML.
+pub fn telemt_config_toml(port: i64, shared_secret: &str, sni: &str,
+                          host: &str, channels: &[Channel],
+                          system_on: bool) -> String {
+    let mut out = String::from(
+        "# Azarakhsh MTProto (telemt) — generated by the panel, do not edit.\n\
+         [general]\nuse_middle_proxy = true\nmiddle_proxy_nat_probe = true\n\
+         log_level = \"normal\"\n\n[general.modes]\nclassic = false\nsecure = false\ntls = true\n");
+    if !host.is_empty() {
+        out.push_str(&format!(
+            "\n[general.links]\nshow = \"*\"\npublic_host = \"{host}\"\npublic_port = {port}\n"));
+    }
+    out.push_str(&format!(
+        "\n[server]\nport = {port}\nproxy_protocol = false\n\n\
+         [server.api]\nenabled = true\nlisten = \"127.0.0.1:9091\"\n\
+         whitelist = [\"127.0.0.1/32\", \"::1/128\"]\n\n\
+         [server.conntrack_control]\ninline_conntrack_control = false\n\n\
+         [censorship]\ntls_domain = \"{}\"\nmask = true\ntls_emulation = true\n",
+        if sni.is_empty() { "dl.google.com" } else { sni }));
+    out.push_str("\n[access.users]\n");
+    let mut seen: Vec<String> = Vec::new();
+    if settings::valid_mtproto_secret(shared_secret) {
+        out.push_str(&format!("default = \"{}\"\n", shared_secret.to_ascii_lowercase()));
+        seen.push(shared_secret.to_ascii_lowercase());
+    }
+    let mut tags = String::new();
+    for c in channels {
+        if !settings::valid_mtproto_secret(&c.secret) { continue; }
+        let secret = c.secret.to_ascii_lowercase();
+        // A group secret equal to the shared secret (legacy import)
+        // is the same telemt user; its adtag becomes the global tag.
+        if seen.contains(&secret) {
+            if system_on && c.enabled && settings::valid_adtag(&c.adtag) {
+                out = out.replacen("[general]\n",
+                    &format!("[general]\nad_tag = \"{}\"\n",
+                             c.adtag.to_ascii_lowercase()), 1);
+            }
+            continue;
+        }
+        seen.push(secret.clone());
+        out.push_str(&format!("{} = \"{secret}\"\n", c.telemt_user()));
+        if system_on && c.enabled && settings::valid_adtag(&c.adtag) {
+            tags.push_str(&format!("{} = \"{}\"\n", c.telemt_user(),
+                                   c.adtag.to_ascii_lowercase()));
+        }
+    }
+    if !tags.is_empty() {
+        out.push_str(&format!("\n[access.user_ad_tags]\n{tags}"));
+    }
+    out
+}
+
+pub async fn server_config(pool: &SqlitePool) -> ApiResult<Value> {
+    ensure_legacy_import(pool).await?;
+    let map = settings::get_all(pool).await;
+    let ps = settings::protocol_settings(&map, "mtproto");
+    let host = if !ps.host.is_empty() { ps.host.clone() }
+        else { map.get("host").cloned().unwrap_or_default() };
+    let channels = load_channels(pool).await?;
+    let system_on = system_enabled(&map);
+    let toml = telemt_config_toml(ps.port, &ps.mtproto_secret, &ps.sni,
+                                  &host, &channels, system_on);
+    let active = system_on && channels.iter()
+        .any(|c| c.enabled && settings::valid_adtag(&c.adtag));
+    Ok(json!({
+        "type": "mtproto", "tag": "mtproto-in", "listen": "::",
+        "listen_port": ps.port, "engine": "telemt",
+        "secret": protocols::mtproto_full_secret(&ps.mtproto_secret, &ps.sni),
+        "sni": ps.sni, "host": host,
+        "sponsor_system_enabled": system_on,
+        "sponsor_active": active,
+        "sponsor_channels": channels.iter().map(|c| json!({
+            "id": c.id, "username": c.username,
+            "status": c.status(system_on),
+            "apply_to_all": c.apply_to_all,
+        })).collect::<Vec<_>>(),
+        "telemt_config_toml": toml,
+        // Legacy field name kept for older sync scripts; content is
+        // now the telemt config (mtg v2 cannot do sponsored channels).
+        "mtg_config_toml": toml,
+    }))
+}
+
+// ---------- API ----------
+
+#[derive(Deserialize, Default)]
+pub struct ChannelInput {
+    pub name: Option<String>,
+    pub username: Option<String>,
+    /// "" clears; omit keeps (update) / empty (create).
+    pub adtag: Option<String>,
+    pub enabled: Option<bool>,
+    pub apply_to_all: Option<bool>,
+}
+
+fn validate_input(name: &str, username_raw: &str, adtag: &str)
+    -> ApiResult<(String, String)>
+{
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 64 {
+        return Err(ApiError::bad("channel name required (max 64 chars)"));
+    }
+    let username = if username_raw.trim().is_empty() { String::new() }
+        else { normalize_username(username_raw).ok_or_else(||
+            ApiError::bad("channel username must be a public @username or t.me link"))? };
+    let adtag = adtag.trim().to_ascii_lowercase();
+    if !adtag.is_empty() && !settings::valid_adtag(&adtag) {
+        return Err(ApiError::bad("adtag must be 32 hex chars from @MTProxybot"));
+    }
+    Ok((username, adtag))
+}
+
+async fn channel_json(pool: &SqlitePool, c: &Channel, system_on: bool,
+                      sni: &str, host: &str, port: i64) -> ApiResult<Value> {
+    let assigned = sqlx::query(
+        "SELECT u.id,u.username FROM sponsor_assignments a \
+         JOIN users u ON u.id=a.user_id WHERE a.channel_id=? ORDER BY u.id")
+        .bind(c.id).fetch_all(pool).await?;
+    Ok(json!({
+        "id": c.id, "name": c.name, "username": c.username,
+        "link": if c.username.is_empty() { Value::Null }
+                else { json!(format!("https://t.me/{}", c.username)) },
+        "enabled": c.enabled, "apply_to_all": c.apply_to_all,
+        "status": c.status(system_on),
+        "adtag_configured": settings::valid_adtag(&c.adtag),
+        "secret": c.secret,
+        "full_secret": protocols::mtproto_full_secret(&c.secret, sni),
+        "proxy_link": if host.is_empty() { Value::Null } else { json!(format!(
+            "tg://proxy?server={host}&port={port}&secret={}",
+            protocols::mtproto_full_secret(&c.secret, sni))) },
+        "assigned_users": assigned.iter().map(|r| json!({
+            "id": r.get::<i64, _>("id"), "username": r.get::<String, _>("username"),
+        })).collect::<Vec<_>>(),
+    }))
+}
+
+pub async fn list(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    let pool = state.pool().await;
+    ensure_legacy_import(&pool).await?;
+    let map = settings::get_all(&pool).await;
+    let ps = settings::protocol_settings(&map, "mtproto");
+    let host = if !ps.host.is_empty() { ps.host.clone() }
+        else { map.get("host").cloned().unwrap_or_default() };
+    let system_on = system_enabled(&map);
+    let channels = load_channels(&pool).await?;
+    let mut out = Vec::new();
+    for c in &channels {
+        out.push(channel_json(&pool, c, system_on, &ps.sni, &host, ps.port).await?);
+    }
+    let users = sqlx::query(
+        "SELECT u.id,u.username,u.enabled,a.channel_id FROM users u \
+         LEFT JOIN sponsor_assignments a ON a.user_id=u.id ORDER BY u.id")
+        .fetch_all(&pool).await?;
+    Ok(Json(json!({
+        "system_enabled": system_on,
+        "mtproto": { "enabled": ps.enabled, "host": host, "port": ps.port,
+                     "sni": ps.sni,
+                     "default_secret_configured":
+                         settings::valid_mtproto_secret(&ps.mtproto_secret) },
+        "channels": out,
+        "users": users.iter().map(|r| json!({
+            "id": r.get::<i64, _>("id"), "username": r.get::<String, _>("username"),
+            "enabled": r.get::<i64, _>("enabled") != 0,
+            "channel_id": r.get::<Option<i64>, _>("channel_id"),
+        })).collect::<Vec<_>>(),
+    })))
+}
+
+pub async fn create(State(state): State<AppState>,
+                    Json(input): Json<ChannelInput>) -> ApiResult<Json<Value>>
+{
+    let pool = state.pool().await;
+    let name = input.name.unwrap_or_default();
+    let (username, adtag) = validate_input(
+        &name, &input.username.unwrap_or_default(),
+        &input.adtag.unwrap_or_default())?;
+    let secret = random_hex(16);
+    let at = now();
+    let id = sqlx::query(
+        "INSERT INTO sponsor_channels(name,username,secret_encrypted,adtag_encrypted,\
+         enabled,apply_to_all,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)")
+        .bind(name.trim()).bind(&username)
+        .bind(secrets::encrypt_secret(&secret).map_err(ApiError::internal)?)
+        .bind(secrets::encrypt_secret(&adtag).map_err(ApiError::internal)?)
+        .bind(if input.enabled.unwrap_or(true) { 1 } else { 0 })
+        .bind(if input.apply_to_all.unwrap_or(false) { 1 } else { 0 })
+        .bind(at).bind(at).execute(&pool).await?.last_insert_rowid();
+    crate::audit::log(&pool, None, "sponsor.channel_created", &format!("channel {id}"), "").await;
+    Ok(Json(json!({ "id": id, "secret": secret })))
+}
+
+pub async fn update(State(state): State<AppState>, Path(id): Path<i64>,
+                    Json(input): Json<ChannelInput>) -> ApiResult<Json<Value>>
+{
+    let pool = state.pool().await;
+    ensure_legacy_import(&pool).await?;
+    let channels = load_channels(&pool).await?;
+    let cur = channels.iter().find(|c| c.id == id)
+        .ok_or_else(|| ApiError::not_found("sponsor channel not found"))?;
+    let name = input.name.unwrap_or_else(|| cur.name.clone());
+    let username_raw = input.username.unwrap_or_else(|| cur.username.clone());
+    let adtag_raw = input.adtag.unwrap_or_else(|| cur.adtag.clone());
+    let (username, adtag) = validate_input(&name, &username_raw, &adtag_raw)?;
+    sqlx::query(
+        "UPDATE sponsor_channels SET name=?,username=?,adtag_encrypted=?,enabled=?,\
+         apply_to_all=?,updated_at=? WHERE id=?")
+        .bind(name.trim()).bind(&username)
+        .bind(secrets::encrypt_secret(&adtag).map_err(ApiError::internal)?)
+        .bind(if input.enabled.unwrap_or(cur.enabled) { 1 } else { 0 })
+        .bind(if input.apply_to_all.unwrap_or(cur.apply_to_all) { 1 } else { 0 })
+        .bind(now()).bind(id).execute(&pool).await?;
+    crate::audit::log(&pool, None, "sponsor.channel_updated", &format!("channel {id}"), "").await;
+    Ok(Json(json!({ "updated": true })))
+}
+
+pub async fn delete(State(state): State<AppState>, Path(id): Path<i64>)
+    -> ApiResult<Json<Value>>
+{
+    let pool = state.pool().await;
+    // Assignments cascade-delete: those users fall back to the default
+    // secret on their next subscription refresh.
+    let done = sqlx::query("DELETE FROM sponsor_channels WHERE id=?")
+        .bind(id).execute(&pool).await?;
+    if done.rows_affected() == 0 {
+        return Err(ApiError::not_found("sponsor channel not found"));
+    }
+    crate::audit::log(&pool, None, "sponsor.channel_deleted", &format!("channel {id}"), "").await;
+    Ok(Json(json!({ "deleted": true })))
+}
+
+/// Rotate a channel secret. The old tg:// links stop working and the
+/// @MTProxybot registration (bound to the old secret) no longer
+/// matches, so the adtag is cleared: admin re-registers the new
+/// secret in @MTProxybot and saves the new adtag.
+pub async fn rotate_secret(State(state): State<AppState>, Path(id): Path<i64>)
+    -> ApiResult<Json<Value>>
+{
+    let pool = state.pool().await;
+    let secret = random_hex(16);
+    let done = sqlx::query(
+        "UPDATE sponsor_channels SET secret_encrypted=?,adtag_encrypted='',\
+         updated_at=? WHERE id=?")
+        .bind(secrets::encrypt_secret(&secret).map_err(ApiError::internal)?)
+        .bind(now()).bind(id).execute(&pool).await?;
+    if done.rows_affected() == 0 {
+        return Err(ApiError::not_found("sponsor channel not found"));
+    }
+    crate::audit::log(&pool, None, "sponsor.secret_rotated", &format!("channel {id}"), "").await;
+    Ok(Json(json!({ "secret": secret, "adtag_cleared": true })))
+}
+
+#[derive(Deserialize, Default)]
+pub struct AssignInput { pub user_ids: Vec<i64> }
+
+/// Replace the explicit user assignment of one channel. Users listed
+/// here move to this channel; users removed fall back to apply-to-all
+/// or the default secret.
+pub async fn set_assignments(State(state): State<AppState>, Path(id): Path<i64>,
+                             Json(input): Json<AssignInput>) -> ApiResult<Json<Value>>
+{
+    let pool = state.pool().await;
+    let exists: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sponsor_channels WHERE id=?")
+        .bind(id).fetch_one(&pool).await?;
+    if exists == 0 { return Err(ApiError::not_found("sponsor channel not found")); }
+    let mut tx = crate::begin_immediate(&pool).await?;
+    sqlx::query("DELETE FROM sponsor_assignments WHERE channel_id=?")
+        .bind(id).execute(&mut *tx).await?;
+    let at = now();
+    for uid in &input.user_ids {
+        let user_exists: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM users WHERE id=?")
+            .bind(uid).fetch_one(&mut *tx).await?;
+        if user_exists == 0 {
+            return Err(ApiError::bad(format!("user {uid} not found")));
+        }
+        sqlx::query(
+            "INSERT INTO sponsor_assignments(user_id,channel_id,created_at) \
+             VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET channel_id=excluded.channel_id")
+            .bind(uid).bind(id).bind(at).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    crate::audit::log(&pool, None, "sponsor.assignments_updated",
+                      &format!("channel {id}"), &format!("{} users", input.user_ids.len())).await;
+    Ok(Json(json!({ "assigned": input.user_ids.len() })))
+}
+
+#[derive(Deserialize, Default)]
+pub struct SystemInput { pub enabled: bool }
+
+pub async fn set_system(State(state): State<AppState>,
+                        Json(input): Json<SystemInput>) -> ApiResult<Json<Value>>
+{
+    let pool = state.pool().await;
+    sqlx::query("INSERT INTO settings(key,value) VALUES(?,?) \
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+        .bind(SYSTEM_KEY).bind(if input.enabled { "1" } else { "0" })
+        .execute(&pool).await?;
+    crate::audit::log(&pool, None, "sponsor.system_toggled", "",
+                      if input.enabled { "on" } else { "off" }).await;
+    Ok(Json(json!({ "system_enabled": input.enabled })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn username_normalization() {
+        assert_eq!(normalize_username("@MyChannel").as_deref(), Some("mychannel"));
+        assert_eq!(normalize_username("https://t.me/My_Channel1").as_deref(),
+                   Some("my_channel1"));
+        assert_eq!(normalize_username("t.me/abcde/").as_deref(), Some("abcde"));
+        assert_eq!(normalize_username("@ab"), None);
+        assert_eq!(normalize_username("https://t.me/+invitehash"), None);
+        assert_eq!(normalize_username("bad-name!"), None);
+        assert_eq!(normalize_username("1channel"), None);
+    }
+
+    #[test]
+    fn telemt_toml_groups_and_tags() {
+        let shared = "00".repeat(16);
+        let ch = Channel { id: 3, name: "x".into(), username: "mychannel".into(),
+            secret: "11".repeat(16), adtag: "ab".repeat(16),
+            enabled: true, apply_to_all: false };
+        let incomplete = Channel { id: 4, adtag: String::new(), ..ch.clone() };
+        let toml = telemt_config_toml(25235, &shared, "dl.google.com",
+                                      "front.example.com",
+                                      &[ch, incomplete], true);
+        assert!(toml.contains("use_middle_proxy = true"));
+        assert!(toml.contains(&format!("default = \"{shared}\"")));
+        assert!(toml.contains(&format!("sponsor_3 = \"{}\"", "11".repeat(16))));
+        assert!(toml.contains("[access.user_ad_tags]"));
+        assert!(toml.contains(&format!("sponsor_3 = \"{}\"", "ab".repeat(16))));
+        // Incomplete channel: secret served, no tag line for it.
+        assert!(!toml.contains("sponsor_4 = \"ab"));
+        // System off: no tags at all.
+        let off = telemt_config_toml(25235, &shared, "dl.google.com", "",
+            &[Channel { id: 3, name: "x".into(), username: String::new(),
+                        secret: "11".repeat(16), adtag: "ab".repeat(16),
+                        enabled: true, apply_to_all: true }], false);
+        assert!(!off.contains("user_ad_tags"));
+    }
+}

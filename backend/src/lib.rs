@@ -13,6 +13,7 @@ pub mod secrets;
 pub mod servers;
 pub mod settings;
 pub mod speedtest;
+pub mod sponsor;
 pub mod subformats;
 pub mod subscriptions;
 pub mod sudoku_users;

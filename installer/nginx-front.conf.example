@@ -14,7 +14,7 @@
 #     primary allocated port on Altare does NOT pass raw TCP, so
 #     MTProto on its own port was unreachable. In mode B the stream
 #     template installer/nginx-front-stream.conf.example owns the
-#     public front port and splits by SNI (MTProto FakeTLS SNI -> mtg
+#     public front port and splits by SNI (MTProto FakeTLS SNI -> telemt
 #     on loopback, default -> here), and BOTH server blocks below
 #     listen loopback-only instead (example 127.0.0.1:25236 - change
 #     both listen lines, keep default_server on the reject block).

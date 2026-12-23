@@ -240,43 +240,81 @@ responses from clients and caps sessions
 VMess links carry `aid=0` + `scy=aes-128-gcm` (AEAD); the sing-box
 inbound user field is spelled `alterId` (`alter_id` is rejected).
 
-## MTProto shared secret + sponsor channel
+## MTProto secret groups + Telegram Sponsored Channel
 
-mtg serves exactly ONE secret: per-user MTProto secrets can never
-match the core (this was the "Telegram proxy doesn't work" root
-cause). The panel keeps one shared secret (`proto_mtproto_secret`,
-encrypted at rest, auto-generated, rotatable via
-`PUT /api/protocols/mtproto` `settings.mtproto_secret`); every
-user's `tg://proxy` link uses it, FakeTLS form `ee<secret><hex(sni)>`
-when `settings.sni` is set. `GET /api/protocols/mtproto/server-config`
-returns the mtg shape plus ready `mtg_config_toml`.
+The MTProto core is **telemt** (https://github.com/telemt/telemt,
+TELEMT Public License 3; separate executable, attribution kept in
+`scripts/install_telemt.sh`). mtg v2 removed adtag support, so it
+cannot show a sponsored channel at all — the old panel fields that
+emitted `adtag =` into an mtg TOML never worked on that core.
 
-Sponsor channel: set `settings.sponsor_channel` (@channel, panel
-display) and `settings.adtag` (32 hex from @MTProxybot, which binds
-the channel to the proxy). The adtag is emitted into the mtg TOML;
-without it `sponsor_active=false` and Telegram shows no channel —
-the panel never claims a sponsor that is not configured. Deploy:
-write the TOML to the mtg config path, restart mtg, keep nginx
-stream SNI routing for the FakeTLS domain to mtg's port.
+How the sponsored channel really works: the channel is **not**
+encoded in the proxy secret. The operator registers host:port + the
+bare 32-hex secret in @MTProxybot, receives a 32-hex adtag, sets the
+promoted **public** channel in the bot (`/myproxies` -> Set
+promotion), and the core presents the adtag to Telegram's middle
+proxies on every connection (`use_middle_proxy = true`). Telegram
+then pins the channel atop the user's chat list; it is not shown to
+accounts already subscribed, and changes can take ~1 hour.
+
+Model in the panel (hamburger menu «کانال اسپانسری تلگرام»): each
+sponsor channel is a secret **group** with its own secret + adtag
+(both encrypted at rest). Users assigned to a channel (explicitly,
+or via apply-to-all) get `tg://proxy` links with that group's
+secret; everyone else keeps the default shared secret
+(`proto_mtproto_secret`). One telemt instance serves all groups on
+the single MTProto port:
+
+- `[access.users]` — `default` + `sponsor_<id>` bare 32-hex secrets
+- `[access.user_ad_tags]` — `sponsor_<id>` -> adtag (only for
+  enabled channels with a valid adtag, system on)
+- FakeTLS form in links: `ee<secret><hex(sni)>`, SNI in
+  `[censorship] tls_domain`
+
+Honest status: a channel is `active` only when enabled with a valid
+adtag; without an adtag it is `incomplete` and links do not change.
+Rotating a channel secret clears its adtag (the @MTProxybot
+registration is bound to the old secret) until re-registered.
+Legacy single sponsor settings (`proto_mtproto_sponsor_channel` /
+`proto_mtproto_adtag`) import once into an apply-to-all channel
+reusing the shared secret, so an existing registration keeps
+working. `GET /api/protocols/mtproto/server-config` returns the
+telemt shape plus ready `telemt_config_toml` (legacy field name
+`mtg_config_toml` carries the same text for older tooling).
+
+Deploy: `scripts/install_telemt.sh [dest]` installs pinned telemt
+3.5.17 (musl, release .sha256 verified). `scripts/sync_mtproto.py`
+fetches the server-config (owner/admin only), rejects `enc:`
+ciphertext, validates middle-proxy mode + 32-hex secrets/tags,
+writes atomically mode 600 (`VIREON_MTPROTO_CONFIG`), restarts via
+`VIREON_MTPROTO_RESTART_CMD` only on change and rolls back on
+failure; MTProto disabled removes the config and stops the core.
+telemt needs writable state dirs (proxy-secret cache, tlsfront) and
+outbound access to core.telegram.org, STUN and Telegram middle
+proxies. **NAT caveat:** middle-proxy key derivation mixes in the
+proxy's public source IP:port; behind a port-rewriting NAT (shared-IP
+sandboxes like Altare) the ME handshake may fail and telemt falls
+back to direct-DC — proxy works, sponsored channel silently does
+not show. This must be verified live per host; it is not proven by
+config generation.
 
 MTProto-shared front (2026-12-22): measured live on Altare, the
-primary allocated port does not pass raw TCP from outside, so mtg on
-its own allocated port was unreachable. MTProto now shares the
-single-port direct front: an nginx stream server owns the front port
-with `ssl_preread`, maps the FakeTLS SNI (`proto_mtproto_sni`) to mtg
-on loopback and defaults everything else to the HTTPS front blocks on
-a loopback-only port (example `127.0.0.1:25236`); no PROXY protocol
-(mtg rejects it). Templates: `installer/nginx-front-stream.conf.example`
-(stream context) + mode B in `installer/nginx-front.conf.example`.
-Panel settings must match the front so `tg://proxy` links point at
-it: `proto_mtproto_host` = front domain (empty falls back to the
-global `host`), `port_mtproto` = front port; the shared secret is
-unchanged. Caution: the generated `mtg_config_toml` binds
-`0.0.0.0:<port_mtproto>`, which in shared mode is the public front
-port — override `bind-to` to the loopback mtg port. Status at
-2026-12-22: front configs verified through the split and the mtg
-branch via its TLS-fronting certificate; the authenticated FakeTLS
-handshake from a real Telegram client was **not yet phone-verified**.
+primary allocated port does not pass raw TCP from outside, so the
+MTProto core on its own allocated port was unreachable. MTProto now
+shares the single-port direct front: an nginx stream server owns the
+front port with `ssl_preread`, maps the FakeTLS SNI
+(`proto_mtproto_sni`) to the core on loopback and defaults everything
+else to the HTTPS front blocks on a loopback-only port (example
+`127.0.0.1:25236`); no PROXY protocol. Templates:
+`installer/nginx-front-stream.conf.example` (stream context) + mode
+B in `installer/nginx-front.conf.example`. Panel settings must match
+the front so `tg://proxy` links point at it: `proto_mtproto_host` =
+front domain (empty falls back to the global `host`),
+`port_mtproto` = front port. Caution: the generated telemt TOML
+listens on `port_mtproto`, which in shared mode is the public front
+port — set `[server] port` to the loopback core port on the host
+(the sync script writes the panel text verbatim, so adapt the
+restart wrapper or panel port split per host layout).
 
 ## Shadowsocks WS fallback (Iran)
 Direct SS TCP to IP:port can be blocked/no-response on Iranian ISPs

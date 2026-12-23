@@ -2386,20 +2386,137 @@ async fn mtproto_shared_secret_and_sponsor_channel() {
         secrets.push(link.split("secret=").nth(1).unwrap().to_string());
     }
     assert_eq!(secrets[0], secrets[1], "mtproto secret must be shared");
-    // Server config = mtg shape with sponsor adtag in TOML.
+    // Server config = telemt shape (mtg v2 has no adtag support);
+    // legacy sponsor settings import into a channel group.
     let r = call(&t.app, "GET", "/api/protocols/mtproto/server-config", None, c, None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     let cfg = &r.body["config"];
-    assert_eq!(cfg["engine"], "mtg");
+    assert_eq!(cfg["engine"], "telemt");
     assert_eq!(cfg["sponsor_active"], true);
-    assert!(cfg["mtg_config_toml"].as_str().unwrap()
-        .contains(&format!("adtag = \"{}\"", "ab".repeat(16))), "{cfg}");
+    assert!(cfg["telemt_config_toml"].as_str().unwrap()
+        .contains(&format!("ad_tag = \"{}\"", "ab".repeat(16))), "{cfg}");
+    assert!(cfg["telemt_config_toml"].as_str().unwrap()
+        .contains("use_middle_proxy = true"), "{cfg}");
     assert!(cfg["secret"].as_str().unwrap().starts_with("ee"));
     assert!(cfg["secret"].as_str().unwrap().contains(&secrets[0][2..34]));
     // No per-user shape/secrets; TOML also at top level for deploy tooling.
     assert!(cfg.get("users").is_none(), "mtproto per-user entries: {cfg}");
     assert_eq!(r.body["mtg_config_toml"], cfg["mtg_config_toml"]);
-    assert!(r.body["mtg_config_toml"].as_str().unwrap().contains("secret = \""));
+    assert!(r.body["telemt_config_toml"].as_str().unwrap()
+        .contains("[access.users]"));
+    // Legacy import: one channel, apply-to-all, active.
+    let r = call(&t.app, "GET", "/api/sponsor-channels", None, c, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["channels"].as_array().unwrap().len(), 1);
+    assert_eq!(r.body["channels"][0]["status"], "active");
+    assert_eq!(r.body["channels"][0]["apply_to_all"], true);
+}
+
+#[tokio::test]
+async fn sponsor_channels_multi_assign_rotate_delete() {
+    let t = test_app().await;
+    let (cookie, csrf) = setup_admin(&t.app).await;
+    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
+    let r = call(&t.app, "PUT", "/api/protocols/mtproto",
+        Some(json!({"settings": {"sni": "dl.google.com"}})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    // Two users; default links share the default secret.
+    let mut ids = vec![];
+    for name in ["spuser1", "spuser2"] {
+        let r = call(&t.app, "POST", "/api/users",
+            Some(json!({"username": name})), c, s).await;
+        ids.push(r.body["id"].as_i64().unwrap());
+    }
+    let link_secret = |body: &serde_json::Value| body["links"]["mtproto"]
+        .as_str().unwrap().split("secret=").nth(1).unwrap().to_string();
+    let r = call(&t.app, "GET", &format!("/api/users/{}/links", ids[0]),
+        None, c, None).await;
+    let default_secret = link_secret(&r.body);
+    // Bad username / bad adtag rejected.
+    let r = call(&t.app, "POST", "/api/sponsor-channels",
+        Some(json!({"name": "x", "username": "@ab"})), c, s).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    let r = call(&t.app, "POST", "/api/sponsor-channels",
+        Some(json!({"name": "x", "username": "@mychannel",
+                    "adtag": "nope"})), c, s).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    // Channel without adtag: incomplete, links unchanged.
+    let r = call(&t.app, "POST", "/api/sponsor-channels",
+        Some(json!({"name": "Main", "username": "https://t.me/MyChannel"})),
+        c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let ch = r.body["id"].as_i64().unwrap();
+    let ch_secret = r.body["secret"].as_str().unwrap().to_string();
+    assert_eq!(ch_secret.len(), 32);
+    let r = call(&t.app, "PUT",
+        &format!("/api/sponsor-channels/{ch}/assignments"),
+        Some(json!({"user_ids": [ids[0]]})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = call(&t.app, "GET", &format!("/api/users/{}/links", ids[0]),
+        None, c, None).await;
+    assert_eq!(link_secret(&r.body), default_secret,
+        "incomplete channel must not change links");
+    // Save adtag: assigned user gets the channel group secret,
+    // the other user keeps the default.
+    let r = call(&t.app, "PUT", &format!("/api/sponsor-channels/{ch}"),
+        Some(json!({"adtag": "cd".repeat(16)})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = call(&t.app, "GET", &format!("/api/users/{}/links", ids[0]),
+        None, c, None).await;
+    assert!(link_secret(&r.body).contains(&ch_secret), "{}", r.text);
+    let r = call(&t.app, "GET", &format!("/api/users/{}/links", ids[1]),
+        None, c, None).await;
+    assert_eq!(link_secret(&r.body), default_secret);
+    // Server config carries both groups + per-group tag.
+    let r = call(&t.app, "GET", "/api/protocols/mtproto/server-config",
+        None, c, None).await;
+    let toml = r.body["telemt_config_toml"].as_str().unwrap().to_string();
+    assert!(toml.contains(&format!("sponsor_{ch} = \"{ch_secret}\"")), "{toml}");
+    assert!(toml.contains("[access.user_ad_tags]"), "{toml}");
+    assert!(toml.contains(&"cd".repeat(16)), "{toml}");
+    // Second channel apply-to-all does not override explicit assignment.
+    let r = call(&t.app, "POST", "/api/sponsor-channels",
+        Some(json!({"name": "All", "username": "@allchannel",
+                    "adtag": "ef".repeat(16), "apply_to_all": true})), c, s).await;
+    let ch2 = r.body["id"].as_i64().unwrap();
+    let ch2_secret = r.body["secret"].as_str().unwrap().to_string();
+    let r = call(&t.app, "GET", &format!("/api/users/{}/links", ids[1]),
+        None, c, None).await;
+    assert!(link_secret(&r.body).contains(&ch2_secret), "{}", r.text);
+    let r = call(&t.app, "GET", &format!("/api/users/{}/links", ids[0]),
+        None, c, None).await;
+    assert!(link_secret(&r.body).contains(&ch_secret), "{}", r.text);
+    // System off: everyone back to default secret.
+    let r = call(&t.app, "PUT", "/api/sponsor-channels/system",
+        Some(json!({"enabled": false})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = call(&t.app, "GET", &format!("/api/users/{}/links", ids[0]),
+        None, c, None).await;
+    assert_eq!(link_secret(&r.body), default_secret);
+    let r = call(&t.app, "PUT", "/api/sponsor-channels/system",
+        Some(json!({"enabled": true})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    // Rotate secret: adtag cleared, status incomplete, links default.
+    let r = call(&t.app, "POST",
+        &format!("/api/sponsor-channels/{ch}/rotate-secret"), None, c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["adtag_cleared"], true);
+    assert_ne!(r.body["secret"].as_str().unwrap(), ch_secret);
+    let r = call(&t.app, "GET", "/api/sponsor-channels", None, c, None).await;
+    let row = r.body["channels"].as_array().unwrap().iter()
+        .find(|x| x["id"] == ch).unwrap().clone();
+    assert_eq!(row["status"], "incomplete");
+    assert_eq!(row["adtag_configured"], false);
+    // Delete: assignments cascade, no error, channel gone.
+    let r = call(&t.app, "DELETE", &format!("/api/sponsor-channels/{ch}"),
+        None, c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = call(&t.app, "DELETE", &format!("/api/sponsor-channels/{ch2}"),
+        None, c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = call(&t.app, "GET", &format!("/api/users/{}/links", ids[0]),
+        None, c, None).await;
+    assert_eq!(link_secret(&r.body), default_secret);
 }
 
 #[tokio::test]

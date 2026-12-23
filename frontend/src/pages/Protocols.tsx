@@ -28,8 +28,6 @@ function ProtocolCard({ proto, health, onSaved }: { proto: any; health?: any; on
   const [wgWs, setWgWs] = useState<boolean>(Boolean(s.wg_ws));
   const [awg, setAwg] = useState<boolean>(Boolean(s.awg_enabled));
   const [awgPort, setAwgPort] = useState(String(s.awg_port ?? ''));
-  const [adtag, setAdtag] = useState(String(pick(s, 'adtag') ?? ''));
-  const [sponsorChannel, setSponsorChannel] = useState(String(pick(s, 'sponsor_channel') ?? ''));
   const [httpmaskMode, setHttpmaskMode] = useState(String(pick(s, 'httpmask_mode') ?? 'legacy'));
   const [sudokuVerified, setSudokuVerified] = useState<boolean>(Boolean(s.sudoku_verified));
   const [sudokuPacked, setSudokuPacked] = useState<boolean>(s.sudoku_packed_downlink !== false);
@@ -45,7 +43,7 @@ function ProtocolCard({ proto, health, onSaved }: { proto: any; health?: any; on
     if (host) settings.host = host;
     if (id === 'hysteria2') { settings.sni = sni; settings.insecure = insecure; settings.pinned_ca256 = pinnedCa256.trim(); settings.obfs_password = obfsPassword.trim(); }
     if (id === 'wireguard') { settings.wg_ws = wgWs; settings.awg_enabled = awg; if (awgPort) settings.awg_port = Number(awgPort); }
-    if (id === 'mtproto') { settings.sni = sni.trim(); settings.adtag = adtag.trim(); settings.sponsor_channel = sponsorChannel.trim(); }
+    if (id === 'mtproto') { settings.sni = sni.trim(); }
     if (id === 'sudoku') { settings.httpmask_mode = httpmaskMode; settings.sudoku_verified = sudokuVerified; settings.sudoku_packed_downlink = sudokuPacked; }
     try { await api.put(`/protocols/${id}`, { enabled, settings, ...settings }); setMsg('✓ ' + t('saved')); onSaved(); }
     catch (e) { setMsg(errMsg(e)); } finally { setBusy(false); }
@@ -88,10 +86,7 @@ function ProtocolCard({ proto, health, onSaved }: { proto: any; health?: any; on
       </>}
       {id === 'mtproto' && <>
         <div className="col-span-2">{field(t('mtSni'), sni, setSni)}</div>
-        <div className="col-span-2">{field(t('sponsorChannel'), sponsorChannel, setSponsorChannel)}</div>
-        <div className="col-span-2">{field(t('adtag'), adtag, setAdtag)}</div>
-        <p className="col-span-2 text-xs text-muted">{t('sponsorHint')}
-          {' '}{s.sponsor_active ? '✓ ' + t('sponsorActive') : t('sponsorInactive')}</p>
+        <p className="col-span-2 text-xs text-muted">{t('sponsorSection')}: {t('sponsorHint')}</p>
       </>}
       {id === 'sudoku' && <>
         <div><label className={label}>{t('sudokuHttpmask')}</label>
