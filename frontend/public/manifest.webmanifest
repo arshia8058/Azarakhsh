@@ -6,9 +6,10 @@
   "dir": "rtl",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#080711",
-  "theme_color": "#080711",
+  "background_color": "#05070C",
+  "theme_color": "#05070C",
   "icons": [
-    { "src": "/logo.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+    { "src": "/logo.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },
+    { "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "maskable" }
   ]
 }

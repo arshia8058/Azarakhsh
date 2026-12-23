@@ -477,51 +477,97 @@ pub fn render_sub_page(user: &Value, links: &[(String, String)], geo: &geo::GeoI
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex,nofollow">
 <title>AZARAKHSH — اشتراک {username}</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 64 64%27%3E%3Crect width=%2764%27 height=%2764%27 rx=%2716%27 fill=%27%230B0918%27/%3E%3Cpath d=%27M39 4L16 39h12l-3 21 25-35H37z%27 fill=%27%23FFB224%27 stroke=%27%23FFB224%27 stroke-width=%273%27 stroke-linejoin=%27round%27/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 64 64%27%3E%3Crect width=%2764%27 height=%2764%27 rx=%2716%27 fill=%27%2305070C%27/%3E%3Cpath d=%27M39 4L16 39h12l-3 21 25-35H37z%27 fill=%27%23FFB224%27 stroke=%27%23FFB224%27 stroke-width=%273%27 stroke-linejoin=%27round%27/%3E%3C/svg%3E">
 <style>
-*{{box-sizing:border-box}}body{{margin:0;background:#080711;color:#F5F3FF;
-font-family:"Vazirmatn Variable",Vazirmatn,Tahoma,system-ui,-apple-system,"Segoe UI",sans-serif;padding:20px 14px}}
-.wrap{{max-width:560px;margin:0 auto}}
-.card{{background:#121024;border:1px solid #2B2450;border-radius:18px;padding:22px;margin-bottom:14px}}
-h1{{font-size:22px;margin:0 0 4px}}.muted{{color:#AAA3C7;font-size:13px}}
-.badge{{display:inline-block;padding:3px 12px;border-radius:999px;font-size:13px;font-weight:700}}
-.ok{{background:rgba(52,211,153,.16);color:#34D399}}.bad{{background:rgba(255,80,80,.14);color:#ff7b7b}}
-.bar{{height:12px;background:#1A1633;border-radius:999px;overflow:hidden;margin:12px 0 6px}}
-.fill{{height:100%;background:#FFB224;border-radius:999px;width:{percent:.1}%}}
+/* AZARAKHSH identity: obsidian night, amber bolt, ice-blue storm front,
+   bolt-cut corners. Self-contained: no external assets. */
+*{{box-sizing:border-box}}
+body{{margin:0;color:#F4F7FC;min-height:100dvh;
+font-family:"Vazirmatn Variable",Vazirmatn,Tahoma,system-ui,-apple-system,"Segoe UI",sans-serif;
+padding:22px 14px 30px;background-color:#05070C;background-image:
+radial-gradient(760px 380px at 85% -8%,rgba(56,189,248,.16),transparent 62%),
+radial-gradient(640px 420px at 8% 108%,rgba(255,178,36,.12),transparent 60%),
+repeating-linear-gradient(115deg,rgba(125,211,252,.035) 0 1px,transparent 1px 16px),
+linear-gradient(180deg,#0A1120 0%,#05070C 46%,#030408 100%);
+background-attachment:fixed}}
+::selection{{background:rgba(255,178,36,.4)}}
+.wrap{{max-width:560px;margin:0 auto;position:relative}}
+.brand{{display:flex;align-items:center;gap:12px;margin-bottom:16px}}
+.brand-name{{font-weight:800;font-size:21px;letter-spacing:.14em}}
+.brand-sub{{color:#A3B1C6;font-size:13px}}
+.card{{position:relative;background:linear-gradient(160deg,rgba(125,211,252,.06),transparent 45%),#0C101B;
+border:1px solid #26334C;padding:22px;margin-bottom:14px;
+clip-path:polygon(0 0,calc(100% - 20px) 0,100% 20px,100% 100%,20px 100%,0 calc(100% - 20px));
+box-shadow:0 14px 34px rgba(0,0,0,.45)}}
+.card::before{{content:"";position:absolute;top:0;inset-inline-start:20px;width:38px;height:2px;
+background:linear-gradient(90deg,#FFB224,rgba(255,178,36,0));transform:skewX(-32deg)}}
+[dir="rtl"] .card::before{{background:linear-gradient(-90deg,#FFB224,rgba(255,178,36,0))}}
+h1{{font-size:24px;margin:0 0 4px;letter-spacing:.01em}}.muted{{color:#A3B1C6;font-size:13px;line-height:1.9}}
+.badge{{display:inline-block;padding:3px 14px;font-size:13px;font-weight:800;
+clip-path:polygon(0 0,calc(100% - 8px) 0,100% 8px,100% 100%,8px 100%,0 calc(100% - 8px))}}
+.ok{{background:rgba(52,211,153,.16);color:#34D399;border:1px solid rgba(52,211,153,.4)}}
+.bad{{background:rgba(255,80,80,.13);color:#ff8a8a;border:1px solid rgba(255,80,80,.4)}}
+.bar{{height:12px;background:#070B13;border:1px solid #17202F;overflow:hidden;margin:14px 0 6px;
+clip-path:polygon(0 0,calc(100% - 7px) 0,100% 7px,100% 100%,7px 100%,0 calc(100% - 7px))}}
+.fill{{height:100%;width:{percent:.1}%;
+background:linear-gradient(90deg,#FF8A1E,#FFB224 55%,#FFE9B0);
+box-shadow:0 0 16px rgba(255,178,36,.55)}}
 .grid{{display:grid;grid-template-columns:1fr 1fr;gap:12px}}
-.kv{{background:#1A1633;border:1px solid #2B2450;border-radius:14px;padding:12px}}
-.kv .k{{color:#AAA3C7;font-size:12px;margin-bottom:4px}}.kv .v{{font-weight:700;font-size:16px}}
-button{{width:100%;padding:14px;border:none;border-radius:14px;background:#FFB224;color:#080711;
-font-size:16px;font-weight:800;cursor:pointer;font-family:inherit}}button:active{{transform:scale(.99)}}
-h2{{font-size:16px;margin:0 0 10px}}
-.cfg{{background:#1A1633;border:1px solid #2B2450;border-radius:18px;padding:14px;margin-bottom:12px}}
+.kv{{background:linear-gradient(180deg,#121826,#0A0F1A);border:1px solid #17202F;padding:12px 14px;
+clip-path:polygon(0 0,calc(100% - 12px) 0,100% 12px,100% 100%,12px 100%,0 calc(100% - 12px))}}
+.kv .k{{color:#A3B1C6;font-size:12px;margin-bottom:4px}}.kv .v{{font-weight:800;font-size:16px}}
+button{{width:100%;padding:14px;border:none;color:#05070C;
+background:linear-gradient(120deg,#FFE9B0,#FFB224 45%,#FF8A1E);
+font-size:16px;font-weight:800;cursor:pointer;font-family:inherit;
+clip-path:polygon(0 0,calc(100% - 10px) 0,100% 10px,100% 100%,10px 100%,0 calc(100% - 10px));
+box-shadow:0 0 24px rgba(255,178,36,.25);transition:filter .15s,transform .1s;
+-webkit-tap-highlight-color:transparent}}
+button:hover{{filter:brightness(1.07)}}button:active{{transform:scale(.985)}}
+button:focus-visible,a:focus-visible,textarea:focus-visible{{outline:2px solid #38BDF8;outline-offset:2px}}
+h2{{font-size:16px;margin:0 0 12px;font-weight:800}}
+h2::before{{content:"";display:inline-block;width:3px;height:16px;margin-inline-end:9px;
+vertical-align:-2px;background:linear-gradient(180deg,#FFB224,#38BDF8);
+clip-path:polygon(0 0,100% 0,100% 65%,0 100%)}}
+.cfg{{background:linear-gradient(180deg,#121826,#0A0F1A);border:1px solid #26334C;
+padding:14px;margin-bottom:12px;
+clip-path:polygon(0 0,calc(100% - 16px) 0,100% 16px,100% 100%,16px 100%,0 calc(100% - 16px))}}
 .cfg:last-child{{margin-bottom:0}}
-.cfg-head{{display:flex;justify-content:space-between;gap:10px;margin-bottom:10px}}
+.cfg-head{{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px}}
 .cfg-name{{font-weight:800}}
-.cfg-link{{width:100%;background:#080711;color:#FFCF6B;border:1px solid #2B2450;border-radius:14px;
-padding:10px;font-size:12px;resize:none;word-break:break-all;font-family:ui-monospace,monospace}}
+.cfg-head .muted{{color:#7DD3FC;font-weight:700}}
+.cfg-link{{width:100%;background:#05070C;color:#FFCF6B;border:1px solid #17202F;
+padding:10px;font-size:12px;resize:none;word-break:break-all;font-family:ui-monospace,monospace;
+clip-path:polygon(0 0,calc(100% - 9px) 0,100% 9px,100% 100%,9px 100%,0 calc(100% - 9px))}}
 .cfg-actions{{display:flex;gap:8px;margin-top:10px}}
 .cfg-actions .copy{{flex:1;padding:12px;font-size:15px}}
-.cfg-actions .ghost{{width:auto;padding:12px 18px;background:#1A1633;color:#FFCF6B;
-border:1px solid #2B2450;font-size:15px}}
-.cfg-actions a.dl{{display:inline-flex;align-items:center;text-decoration:none;
-border-radius:14px;font-weight:800}}
-.qr{{margin-top:12px;background:#fff;border-radius:18px;padding:10px;text-align:center}}
+.cfg-actions .ghost{{width:auto;padding:12px 18px;background:rgba(56,189,248,.08);color:#7DD3FC;
+border:1px solid rgba(56,189,248,.4);font-size:15px;box-shadow:none}}
+.cfg-actions a.dl{{display:inline-flex;align-items:center;text-decoration:none;font-weight:800;
+clip-path:polygon(0 0,calc(100% - 10px) 0,100% 10px,100% 100%,10px 100%,0 calc(100% - 10px))}}
+.qr{{margin-top:12px;background:#fff;padding:12px;text-align:center;
+clip-path:polygon(0 0,calc(100% - 16px) 0,100% 16px,100% 100%,16px 100%,0 calc(100% - 16px))}}
 .qr svg{{max-width:200px;height:auto}}
-.actions{{display:grid;gap:10px}}
-.actions .ghost{{background:#1A1633;color:#FFCF6B;border:1px solid #2B2450}}
+.actions{{display:grid;gap:10px;margin-bottom:14px}}
+.actions .ghost{{background:rgba(56,189,248,.08);color:#7DD3FC;
+border:1px solid rgba(56,189,248,.4);box-shadow:none}}
 .apps{{display:grid;grid-template-columns:1fr 1fr;gap:10px}}
-.app{{background:#1A1633;color:#F5F3FF;border:1px solid #2B2450;padding:14px 10px;
+.app{{background:linear-gradient(180deg,#121826,#0A0F1A);color:#F4F7FC;
+border:1px solid #26334C;padding:14px 10px;box-shadow:none;
 display:flex;flex-direction:column;gap:3px;align-items:center}}
-.app span{{color:#AAA3C7;font-size:12px;font-weight:400}}
-.guide{{background:#1A1633;border:1px solid #2B2450;border-radius:14px;padding:12px;margin-bottom:10px}}
+.app:hover{{border-color:rgba(56,189,248,.6);box-shadow:0 0 20px rgba(56,189,248,.18)}}
+.app span{{color:#A3B1C6;font-size:12px;font-weight:400}}
+.guide{{background:linear-gradient(180deg,#121826,#0A0F1A);border:1px solid #17202F;
+padding:12px 14px;margin-bottom:10px;
+clip-path:polygon(0 0,calc(100% - 12px) 0,100% 12px,100% 100%,12px 100%,0 calc(100% - 12px))}}
 .guide h3{{margin:0 0 6px;font-size:15px}}.guide p{{margin:0;line-height:1.9}}
 @media (max-width:420px){{.grid{{grid-template-columns:1fr 1fr;gap:8px}}
-.cfg-actions{{flex-wrap:wrap}}body{{padding:14px 10px}}}}
+.card{{padding:18px 16px}}.cfg-actions{{flex-wrap:wrap}}body{{padding:16px 10px 24px}}
+.cfg-actions .ghost{{flex:1}}}}
+@media (prefers-reduced-motion:reduce){{*{{transition:none!important}}}}
 </style></head><body><div class="wrap">
-<div style="display:flex;align-items:center;gap:12px;margin-bottom:16px">
-<svg width='48' height='48' viewBox='0 0 64 64' role='img' aria-label='AZARAKHSH'><defs><linearGradient id='azarakhsh-bg' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='#2B2450'/><stop offset='.55' stop-color='#1A1633'/><stop offset='1' stop-color='#0B0918'/></linearGradient><linearGradient id='azarakhsh-bolt' x1='0' y1='0' x2='.6' y2='1'><stop offset='0' stop-color='#FFCF6B'/><stop offset='.55' stop-color='#FFB224'/><stop offset='1' stop-color='#FF8A3D'/></linearGradient></defs><rect x='.75' y='.75' width='62.5' height='62.5' rx='17.5' fill='url(#azarakhsh-bg)' stroke='#8B5CF6' stroke-opacity='.45' stroke-width='1.5'/><path d='M38 6L18 38h11l-3 20 22-32H36z' fill='url(#azarakhsh-bolt)' stroke='url(#azarakhsh-bolt)' stroke-width='3' stroke-linejoin='round'/></svg>
-<div><div style="font-weight:800;font-size:20px" dir="ltr">AZARAKHSH</div><div class="muted">پنل مدیریت اشتراک</div></div></div>
+<div class="brand">
+<svg width='50' height='50' viewBox='0 0 64 64' role='img' aria-label='AZARAKHSH' style='filter:drop-shadow(0 0 14px rgba(255,178,36,.4))'><defs><linearGradient id='azarakhsh-bg' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='#16233C'/><stop offset='.55' stop-color='#0C101B'/><stop offset='1' stop-color='#05070C'/></linearGradient><linearGradient id='azarakhsh-bolt' x1='0' y1='0' x2='.6' y2='1'><stop offset='0' stop-color='#FFE9B0'/><stop offset='.55' stop-color='#FFB224'/><stop offset='1' stop-color='#FF8A1E'/></linearGradient></defs><rect x='.75' y='.75' width='62.5' height='62.5' rx='17.5' fill='url(#azarakhsh-bg)' stroke='#38BDF8' stroke-opacity='.45' stroke-width='1.5'/><path d='M38 6L18 38h11l-3 20 22-32H36z' fill='url(#azarakhsh-bolt)' stroke='url(#azarakhsh-bolt)' stroke-width='3' stroke-linejoin='round'/></svg>
+<div><div class="brand-name" dir="ltr">AZARAKHSH</div><div class="brand-sub">پنل مدیریت اشتراک</div></div></div>
 <div class="card">
 <h1 dir="ltr">{username}</h1>
 <p class="muted">اشتراک AZARAKHSH</p>

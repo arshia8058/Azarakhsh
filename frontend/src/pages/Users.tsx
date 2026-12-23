@@ -22,6 +22,21 @@ const dateInput = (v: any): string => {
   return v ? String(v).slice(0, 10) : '';
 };
 
+function Bolt({ className = 'w-4 h-4' }: { className?: string }) {
+  return <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden className={className}>
+    <path d="M13.2 2 4.6 13.4h5L8.4 22l8.9-11.7h-5.1L13.2 2Z" /></svg>;
+}
+const chipCls = (on: boolean) =>
+  `flex items-center gap-1.5 border px-2.5 py-1.5 text-xs font-semibold cursor-pointer transition select-none ${on
+    ? 'border-primary/70 text-primaryText bg-primary/10 shadow-[inset_0_0_0_1px_rgba(255,178,36,.25)]'
+    : 'border-line text-muted bg-panel2/50 hover:border-faint hover:text-text'}`;
+function FormSection({ title, children }: { title: string; children: React.ReactNode }) {
+  return <fieldset className="rounded-2xl border border-lineSoft bg-ink/30 p-3.5 space-y-3.5 min-w-0">
+    <legend className="px-1.5 text-[11.5px] font-extrabold text-accentText">
+      <span className="inline-flex items-center gap-1.5"><Bolt className="w-3 h-3 text-primary" />{title}</span>
+    </legend>{children}</fieldset>;
+}
+
 function UserForm({ initial, onClose, onSaved }: { initial?: any; onClose: () => void; onSaved: () => void }) {
   const { t } = useI18n();
   const [name, setName] = useState(initial?.name ?? initial?.username ?? '');
@@ -81,6 +96,7 @@ function UserForm({ initial, onClose, onSaved }: { initial?: any; onClose: () =>
   };
   return <Modal title={initial ? t('edit') : t('createUser')} onClose={onClose}>
     <form onSubmit={submit} className="space-y-4">
+      <FormSection title={t('general')}>
       <div><label className={label}>{t('name')}</label>
         <input className={input} value={name} onChange={e => setName(e.target.value)} required dir="ltr" /></div>
       <div className="grid grid-cols-2 gap-3">
@@ -94,20 +110,24 @@ function UserForm({ initial, onClose, onSaved }: { initial?: any; onClose: () =>
           : <div><label className={label}>{t('expiry')}</label>
               <input className={input} type="date" value={expiry} onChange={e => setExpiry(e.target.value)} dir="ltr" /></div>}
       </div>
+      </FormSection>
+      <FormSection title={t('protocol')}>
       <div><label className={label}>{t('protocol')}</label>
         <div className="flex flex-wrap gap-2">{PROTOCOLS.map(p =>
-          <label key={p.id} className={`flex items-center gap-1.5 border rounded-xl px-2.5 py-1.5 text-xs cursor-pointer transition ${protos.includes(p.id) ? 'border-primary/60 text-primaryText bg-primary/10' : 'border-line text-muted'}`}>
+          <label key={p.id} className={`bolt-cut-sm ${chipCls(protos.includes(p.id))}`}>
             <input type="checkbox" className="!w-3.5 !h-3.5" checked={protos.includes(p.id)}
               onChange={e => setProtos(e.target.checked ? [...protos, p.id] : protos.filter(x => x !== p.id))} />
             <span dir="ltr">{p.name}{p.id === 'sudoku' ? ' (experimental)' : ''}</span></label>)}</div>
         <p className="text-[11px] text-warning mt-1">{t('sudokuExperimental')}</p></div>
       {inbounds.length > 0 && <div><label className={label}>{t('userInbounds')}</label>
         <div className="flex flex-wrap gap-2">{inbounds.map((ib: any) =>
-          <label key={ib.id} className={`flex items-center gap-1.5 border rounded-xl px-2.5 py-1.5 text-xs cursor-pointer transition ${ibChecked(ib.id) ? 'border-primary/60 text-primaryText bg-primary/10' : 'border-line text-muted'}`}>
+          <label key={ib.id} className={`bolt-cut-sm ${chipCls(ibChecked(ib.id))}`}>
             <input type="checkbox" className="!w-3.5 !h-3.5" checked={ibChecked(ib.id)}
               onChange={e => toggleIb(ib.id, e.target.checked)} />
             <span dir="ltr">{ib.tag} · {ib.protocol} · {ib.port}</span></label>)}</div>
         <p className="text-[11px] text-muted mt-1">{t('userInboundsHint')}</p></div>}
+      </FormSection>
+      <FormSection title={t('subscriptionInfo')}>
       <div className="grid grid-cols-2 gap-3">
         <div><label className={label}>{t('startAt')}</label>
           <input className={input} type="date" value={startAt} onChange={e => setStartAt(e.target.value)} dir="ltr" /></div>
@@ -130,10 +150,12 @@ function UserForm({ initial, onClose, onSaved }: { initial?: any; onClose: () =>
         <input className={input} value={expiryMessage} onChange={e => setExpiryMessage(e.target.value)} maxLength={500} /></div>
       <div><label className={label}>{t('note')}</label>
         <input className={input} value={note} maxLength={1000} onChange={e => setNote(e.target.value)} /></div>
-      <label className="flex items-center gap-2 text-sm cursor-pointer">
-        <input type="checkbox" checked={enabled} onChange={e => setEnabled(e.target.checked)} />{t('enabled')}</label>
-      {error && <p className="text-sm text-red-300">{error}</p>}
-      <div className="flex gap-2 justify-end">
+      </FormSection>
+      <label className={`flex items-center justify-between gap-2 text-sm font-bold cursor-pointer rounded-2xl border px-4 py-3 transition ${enabled ? 'border-success/50 bg-success/10 text-success' : 'border-line bg-panel2/50 text-muted'}`}>
+        {t('enabled')}
+        <input type="checkbox" checked={enabled} onChange={e => setEnabled(e.target.checked)} /></label>
+      {error && <p className="text-sm text-red-200 bg-red-500/10 border border-red-500/40 rounded-xl px-3 py-2" dir="auto">{error}</p>}
+      <div className="flex gap-2 justify-end border-t border-lineSoft pt-4 sticky bottom-0 bg-panel pb-1">
         <button type="button" className={btnGhost} onClick={onClose}>{t('cancel')}</button>
         <button className={btnPrimary} disabled={busy}>{busy ? '…' : t('save')}</button>
       </div>
@@ -146,7 +168,7 @@ function AmountModal({ title, unit, onClose, onOk }: { title: string; unit: stri
   return <Modal title={title} onClose={onClose}>
     <label className={label}>{title} ({unit})</label>
     <input className={input} type="number" min="0" step="any" value={v} onChange={e => setV(e.target.value)} dir="ltr" autoFocus />
-    {error && <p className="text-sm text-red-300 mt-3">{error}</p>}
+    {error && <p className="text-sm text-red-200 bg-red-500/10 border border-red-500/40 rounded-xl px-3 py-2 mt-3" dir="auto">{error}</p>}
     <div className="flex gap-2 justify-end mt-5">
       <button className={btnGhost} onClick={onClose}>{t('cancel')}</button>
       <button className={btnPrimary} disabled={busy || !v} onClick={async () => {
@@ -192,10 +214,16 @@ export default function Users({ openUser, role = 'owner' }: { openUser: (id: str
 
   return <div className="space-y-4">
     <FreshnessBanner data={unwrap(data ?? {})} />
-    <div className="flex flex-wrap gap-2 items-center">
-      <input className={`${input} !w-auto flex-1 min-w-[180px]`} placeholder={t('search')} value={search}
-        onChange={e => { setSearch(e.target.value); setPage(1); }} />
-      <select className={`${input} !w-auto`} value={status} onChange={e => { setStatus(e.target.value); setPage(1); }}>
+    <div className="relative overflow-hidden flex flex-wrap gap-2 items-center rounded-3xl border border-line bg-gradient-to-bl from-panel2 via-panel to-ink shadow-card p-3 sm:p-4">
+      <span aria-hidden className="absolute inset-0 storm-lines pointer-events-none" />
+<span aria-hidden className="absolute -top-8 start-16 w-32 h-32 rounded-full bg-primary/10 blur-3xl pointer-events-none" />
+      <span aria-hidden className="absolute top-0 end-0 text-primary/10 pointer-events-none"><Bolt className="w-16 h-16 -rotate-12 translate-x-4 -translate-y-3" /></span>
+      <div className="relative flex-1 min-w-[180px]">
+        <span aria-hidden className="absolute start-3 top-1/2 -translate-y-1/2 text-faint pointer-events-none">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" className="w-4 h-4"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" strokeLinecap="round" /></svg></span>
+        <input className={`${input} !ps-9 !bg-ink/70`} placeholder={t('search')} value={search}
+        onChange={e => { setSearch(e.target.value); setPage(1); }} /></div>
+      <select className={`${input} relative !w-auto !bg-ink/70`} value={status} onChange={e => { setStatus(e.target.value); setPage(1); }}>
         <option value="all">{t('all')}</option><option value="active">{t('active')}</option>
         <option value="not_started">{t('notStarted')}</option>
         <option value="disabled">{t('disabled')}</option><option value="expired">{t('expired')}</option>
@@ -211,11 +239,11 @@ export default function Users({ openUser, role = 'owner' }: { openUser: (id: str
         } catch (e) { setActionError(errMsg(e)); }
       }}>{t('exportCsv')}</button>
       {isFull && <button className={btnGhost} onClick={() => run(() => api.post('/users/maintenance'))}>{t('maintenance')}</button>}
-      {!readOnly && <button className={btnPrimary} onClick={() => setForm({})}>+ {t('createUser')}</button>}
+      {!readOnly && <button className={`${btnPrimary} relative`} onClick={() => setForm({})}><Bolt className="w-3.5 h-3.5" />{t('createUser')}</button>}
     </div>
 
-    {!readOnly && selected.size > 0 && <Card className="flex flex-wrap items-center gap-2 !py-3">
-      <span className="text-sm text-muted">{selected.size.toLocaleString(locale)} {t('selected')}</span>
+    {!readOnly && selected.size > 0 && <Card className="flex flex-wrap items-center gap-2 !py-3 !border-primary/50 !bg-primary/5 shadow-glow">
+      <span className="flex items-center gap-2 text-sm font-extrabold text-primaryText"><Bolt className="w-4 h-4" />{selected.size.toLocaleString(locale)} {t('selected')}</span>
       <select className={`${input} !w-auto !py-1.5`} value={bulkAction} onChange={e => setBulkAction(e.target.value)}>
         <option value="enable">{t('enable')}</option><option value="disable">{t('disable')}</option>
         <option value="extend">{t('extend')}</option><option value="add-volume">{t('addVolume')}</option>
@@ -230,8 +258,8 @@ export default function Users({ openUser, role = 'owner' }: { openUser: (id: str
       {loading ? <Spinner /> : error ? <div className="p-4"><ErrorBox error={error} onRetry={reload} /></div>
       : users.length === 0 ? <Empty /> : <>
         <div className="overflow-x-auto">
-          <table className="w-full text-sm min-w-[760px]">
-            <thead><tr className="text-muted text-xs border-b border-line text-start">
+          <table className="w-full text-sm min-w-[700px]">
+            <thead><tr className="text-faint text-[11.5px] font-extrabold bg-panel2/70 border-b border-line text-start">
               {!readOnly && <th className="p-3"><input type="checkbox" checked={users.every((u: any) => selected.has(u.id))}
                 onChange={e => setSelected(e.target.checked ? new Set(users.map((u: any) => u.id)) : new Set())} /></th>}
               {[t('name'), t('status'), t('usage'), t('expiry'), t('created'), t('actions')].map(h =>
@@ -240,18 +268,30 @@ export default function Users({ openUser, role = 'owner' }: { openUser: (id: str
             <tbody>{users.map((u: any) => {
               const used = num(usedBytes(u)), lim = num(limitBytes(u));
               const st = userStatus(u);
-              return <tr key={u.id} className="border-b border-line/60 hover:bg-panel2/60 transition">
+              return <tr key={u.id} className={`border-b border-lineSoft transition ${selected.has(u.id) ? 'bg-primary/[.07]' : 'hover:bg-panel2/60'}`}>
                 {!readOnly && <td className="p-3"><input type="checkbox" checked={selected.has(u.id)} onChange={() => toggle(u.id)} /></td>}
                 <td className="p-3">
-                  <button className="font-bold text-text hover:text-primaryText" dir="ltr" onClick={() => openUser(u.id)}>{u.name ?? u.username ?? u.id}</button>
-                  {Array.isArray(u.protocols) && <div className="text-[11px] text-muted" dir="ltr">
-                    {u.protocols.map((p: any) => protoName(String(typeof p === 'string' ? p : p.id ?? p.protocol))).join(' · ')}</div>}
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span aria-hidden className={`bolt-cut grid place-items-center w-9 h-9 shrink-0 text-sm font-black ${u.online ? 'bg-bolt text-ink shadow-glow' : 'bg-panel2 border border-line text-accentText'}`}>
+                      {String(u.name ?? u.username ?? u.id).slice(0, 1).toUpperCase()}</span>
+                    <div className="min-w-0">
+                      <button className="font-extrabold text-text hover:text-primaryText transition truncate block max-w-[180px]" dir="ltr" onClick={() => openUser(u.id)}>{u.name ?? u.username ?? u.id}</button>
+                      {Array.isArray(u.protocols) && u.protocols.length > 0 &&
+                        <div className="flex flex-wrap gap-1 mt-1" dir="ltr">
+                          {u.protocols.slice(0, 4).map((p: any, i: number) =>
+                            <span key={i} className="text-[10px] font-bold text-accentText bg-accent/10 border border-accent/30 rounded-md px-1.5 py-px">
+                              {protoName(String(typeof p === 'string' ? p : p.id ?? p.protocol))}</span>)}
+                          {u.protocols.length > 4 &&
+                            <span className="text-[10px] font-bold text-faint px-1 py-px">+{u.protocols.length - 4}</span>}
+                        </div>}
+                    </div>
+                  </div>
                 </td>
                 <td className="p-3"><div className="flex flex-wrap gap-1"><Badge value={st} /><Badge value={u.online ? 'online' : 'offline'} />
                   {u.disconnect_failed > 0 && <Badge value="failed" />}
                   {u.disconnect_pending > 0 && <Badge value="pending" />}</div></td>
                 <td className="p-3 min-w-[170px]">
-                  <div className="text-xs mb-1 tabular-nums" dir="ltr">{fmtBytes(used, locale)} / {lim ? fmtBytes(lim, locale) : t('unlimited')}</div>
+                  <div className="text-xs mb-1.5 tabular-nums" dir="ltr"><span className="font-extrabold text-text">{fmtBytes(used, locale)}</span><span className="text-faint"> / {lim ? fmtBytes(lim, locale) : t('unlimited')}</span></div>
                   {lim ? <Progress percent={used !== null ? (used / lim) * 100 : null} /> : null}
                   {(u.speed_limit_up_kbps || u.speed_limit_down_kbps) ? (
                     <div className={`text-[11px] mt-1 ${u.speed_enforcement === 'active' ? 'text-muted' : 'text-warning'}`} dir="ltr">
@@ -259,7 +299,7 @@ export default function Users({ openUser, role = 'owner' }: { openUser: (id: str
                       {u.speed_enforcement !== 'active' ? ` · ${u.speed_enforcement === 'not_enforced' ? t('speedNotEnforced') : t('speedUnknown')}` : ''}
                     </div>) : null}
                 </td>
-                <td className="p-3 text-xs">{pick(u, 'expires_at', 'expiry') ? fmtDate(pick(u, 'expires_at', 'expiry'), locale) : t('never')}</td>
+                <td className={`p-3 text-xs whitespace-nowrap ${st === 'expired' ? 'text-warning font-bold' : ''}`}>{pick(u, 'expires_at', 'expiry') ? fmtDate(pick(u, 'expires_at', 'expiry'), locale) : <span className="text-accentText font-bold">{t('never')}</span>}</td>
                 <td className="p-3 text-xs text-muted">{fmtDate(pick(u, 'created_at'), locale)}</td>
                 <td className="p-3"><div className="flex flex-wrap gap-1">
                   <button className={`${btnGhost} !px-2 !py-1 text-xs`} onClick={() => openUser(u.id)}>{t('detail')}</button>
@@ -278,8 +318,8 @@ export default function Users({ openUser, role = 'owner' }: { openUser: (id: str
             })}</tbody>
           </table>
         </div>
-        <div className="flex items-center justify-between p-3 text-sm">
-          <span className="text-muted">{t('page')} {page.toLocaleString(locale)} {t('of')} {pages.toLocaleString(locale)} · {total.toLocaleString(locale)} {t('users')}</span>
+        <div className="flex flex-wrap gap-2 items-center justify-between p-3 text-sm bg-panel2/40 border-t border-lineSoft">
+          <span className="text-muted tabular-nums">{t('page')} {page.toLocaleString(locale)} {t('of')} {pages.toLocaleString(locale)} · {total.toLocaleString(locale)} {t('users')}</span>
           <div className="flex gap-2">
             <button className={btnGhost} disabled={page <= 1} onClick={() => setPage(page - 1)}>{t('prev')}</button>
             <button className={btnGhost} disabled={page >= pages} onClick={() => setPage(page + 1)}>{t('next')}</button>

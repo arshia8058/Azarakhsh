@@ -1,19 +1,68 @@
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
-/* AZARAKHSH (آذرخش = lightning) identity: deep violet-black surfaces,
-   electric-amber primary (#FFB224, the bolt), violet accent (#8B5CF6),
-   success decoupled to #34D399, rounded corners, clean Iranian brand. */
-html { color-scheme: dark; }
-body { background:#080711; color:#F5F3FF; font-family:'Vazirmatn Variable',Vazirmatn,Tahoma,system-ui,-apple-system,'Segoe UI',sans-serif; font-size:14.5px; line-height:1.65; -webkit-font-smoothing:antialiased; }
-::selection { background:rgba(255,178,36,.35); }
-* { scrollbar-width:thin; scrollbar-color:#2B2450 transparent; }
-input[type='checkbox'] { accent-color:#FFB224; width:1rem; height:1rem; }
-select option { background:#121024; }
-table { border-collapse:collapse; width:100%; }
-thead th { font-size:11.5px; font-weight:700; color:#AAA3C7; padding:11px 14px; border-bottom:1px solid #2B2450; background:#1A1633; white-space:nowrap; text-align:start; }
-tbody td { padding:11px 14px; border-bottom:1px solid #1E1A38; vertical-align:middle; }
-tbody tr { transition:background .15s ease; }
-tbody tr:hover { background:#1E1A38; }
-:focus-visible { outline:2px solid #FFB224; outline-offset:1px; }
-@media (prefers-reduced-motion:reduce){ *{transition:none!important; animation:none!important} }
+/* AZARAKHSH identity: obsidian night, white-hot amber bolt, ice-blue
+   storm front, bolt-cut clipped corners, diagonal storm-line texture. */
+html { color-scheme: dark; scroll-behavior: smooth; }
+body {
+  background-color: #05070C; color: #F4F7FC;
+  font-family: 'Vazirmatn Variable', Vazirmatn, Tahoma, system-ui, -apple-system, 'Segoe UI', sans-serif;
+  font-size: 14.5px; line-height: 1.65; -webkit-font-smoothing: antialiased;
+  background-image:
+    radial-gradient(900px 420px at 85% -10%, rgba(255,178,36,.09), transparent 60%),
+    radial-gradient(800px 460px at 0% 0%, rgba(56,189,248,.08), transparent 55%),
+    repeating-linear-gradient(115deg, rgba(125,211,252,.028) 0 1px, transparent 1px 18px);
+  background-attachment: fixed;
+}
+::selection { background: rgba(255,178,36,.4); color: #fff; }
+* { scrollbar-width: thin; scrollbar-color: #26334C transparent; }
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-thumb { background: #26334C; border-radius: 8px; }
+input[type='checkbox'] { accent-color: #FFB224; width: 1rem; height: 1rem; }
+select option { background: #0C101B; }
+input:-webkit-autofill { -webkit-text-fill-color: #F4F7FC; -webkit-box-shadow: 0 0 0 40px #070B13 inset; }
+
+/* Bolt-cut: opposite corners sliced on the bolt's diagonal. */
+.bolt-cut { clip-path: polygon(0 0, calc(100% - 13px) 0, 100% 13px, 100% 100%, 13px 100%, 0 calc(100% - 13px)); }
+.bolt-cut-sm { clip-path: polygon(0 0, calc(100% - 7px) 0, 100% 7px, 100% 100%, 7px 100%, 0 calc(100% - 7px)); }
+.bolt-cut-lg { clip-path: polygon(0 0, calc(100% - 22px) 0, 100% 22px, 100% 100%, 22px 100%, 0 calc(100% - 22px)); }
+.storm-lines { background-image: repeating-linear-gradient(115deg, rgba(125,211,252,.055) 0 1px, transparent 1px 14px); }
+
+/* Card shell: sheen + a short amber storm-slash on the top edge. */
+.az-card { position: relative; background-image: linear-gradient(160deg, rgba(125,211,252,.06), transparent 45%); }
+.az-card::before {
+  content: ''; position: absolute; inset-inline-start: 18px; top: -1px; width: 34px; height: 2px;
+  background: linear-gradient(90deg, #FFB224, rgba(255,178,36,0)); transform: skewX(-32deg);
+  border-radius: 2px; pointer-events: none;
+}
+[dir='rtl'] .az-card::before { background: linear-gradient(-90deg, #FFB224, rgba(255,178,36,0)); }
+
+/* Skeleton shimmer (loading states). */
+.skeleton {
+  background: linear-gradient(100deg, #121826 40%, #1C2740 50%, #121826 60%);
+  background-size: 200% 100%; animation: shimmer 1.6s linear infinite; border-radius: 8px;
+}
+@keyframes shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
+
+/* Mobile drawer slides from the inline-start edge in both directions. */
+@keyframes drawerLtr { from { transform: translateX(-100%); } to { transform: none; } }
+@keyframes drawerRtl { from { transform: translateX(100%); } to { transform: none; } }
+.drawer-panel { animation: drawerLtr .24s cubic-bezier(.32,.72,.24,1) both; }
+[dir='rtl'] .drawer-panel { animation-name: drawerRtl; }
+
+table { border-collapse: collapse; width: 100%; }
+thead th {
+  font-size: 11.5px; font-weight: 700; color: #A3B1C6; padding: 11px 14px; white-space: nowrap; text-align: start;
+  border-bottom: 1px solid #26334C;
+  background: linear-gradient(180deg, #141C2E, #101726);
+}
+tbody td { padding: 11px 14px; border-bottom: 1px solid #17202F; vertical-align: middle; }
+tbody tr { transition: background .15s ease; }
+tbody tr:hover { background: rgba(56,189,248,.05); }
+
+:focus-visible { outline: 2px solid #FFB224; outline-offset: 2px; border-radius: 6px; }
+button, a, input, select, textarea { -webkit-tap-highlight-color: transparent; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; animation: none !important; }
+  html { scroll-behavior: auto; }
+}

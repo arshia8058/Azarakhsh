@@ -3,6 +3,11 @@ import { api, unwrap, listOf, pick, fmtBytes, fmtDate } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 import { Badge, btnDanger, btnGhost, Card, Confirm, CopyBtn, Empty, ErrorBox, FreshnessBanner, input, Spinner, useFetch } from '../lib/ui';
 
+function Bolt({ className = 'w-4 h-4' }: { className?: string }) {
+  return <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden className={className}>
+    <path d="M13.2 2 4.6 13.4h5L8.4 22l8.9-11.7h-5.1L13.2 2Z" /></svg>;
+}
+
 export function ConnectionTable({ rows, onDisconnect }: {
   rows: any[]; onDisconnect?: (id: number) => void;
 }) {
@@ -10,22 +15,31 @@ export function ConnectionTable({ rows, onDisconnect }: {
   if (!rows.length) return <Empty />;
   return <div className="overflow-x-auto -mx-1 px-1">
     <table className="w-full text-sm min-w-[820px]">
-      <thead><tr className="text-muted text-xs border-b border-line">
+      <thead><tr className="text-faint text-[11.5px] font-extrabold bg-panel2/70 border-b border-line">
         {[t('user'), 'IP', t('protocol'), t('appName'), t('device'), t('startedAt'),
           t('lastSeen'), t('traffic'), t('status'), t('actions')].map(h =>
-          <th key={h} className="text-start font-medium p-3 whitespace-nowrap">{h}</th>)}
+          <th key={h} className="text-start p-3 whitespace-nowrap">{h}</th>)}
       </tr></thead>
-      <tbody className="divide-y divide-line">{rows.map((r: any) =>
-        <tr key={r.id} className="hover:bg-panel2/60">
-          <td className="p-3 font-medium" dir="ltr">{r.username ?? '—'}</td>
-          <td className="p-3 tabular-nums" dir="ltr">{r.ip || '—'}</td>
-          <td className="p-3" dir="ltr">{r.protocol || '—'}</td>
+      <tbody className="divide-y divide-lineSoft">{rows.map((r: any) =>
+        <tr key={r.id} className={`transition ${r.online ? 'hover:bg-panel2/60' : 'opacity-60 hover:opacity-100 hover:bg-panel2/40'}`}>
+          <td className="p-3">
+            <span className="flex items-center gap-2.5">
+              <span aria-hidden className={`bolt-cut grid place-items-center w-8 h-8 shrink-0 text-xs font-black ${r.online ? 'bg-bolt text-ink shadow-glow' : 'bg-panel2 border border-line text-faint'}`}>
+                {String(r.username ?? '—').slice(0, 1).toUpperCase()}</span>
+              <span className="font-extrabold" dir="ltr">{r.username ?? '—'}</span>
+            </span></td>
+          <td className="p-3 tabular-nums text-muted" dir="ltr">{r.ip || '—'}</td>
+          <td className="p-3" dir="ltr">{r.protocol
+            ? <span className="text-[11px] font-bold text-accentText bg-accent/10 border border-accent/30 rounded-md px-1.5 py-0.5 whitespace-nowrap">{r.protocol}</span>
+            : '—'}</td>
           <td className="p-3" dir="auto">{r.app || '—'}</td>
           <td className="p-3" dir="auto">{r.device || '—'}</td>
           <td className="p-3 whitespace-nowrap text-muted">{fmtDate(r.started_at, locale)}</td>
           <td className="p-3 whitespace-nowrap text-muted">{fmtDate(r.last_seen_at, locale)}</td>
-          <td className="p-3 tabular-nums whitespace-nowrap" dir="ltr">
-            ↓ {fmtBytes(r.download_bytes, locale)} · ↑ {fmtBytes(r.upload_bytes, locale)}</td>
+          <td className="p-3 tabular-nums whitespace-nowrap text-xs" dir="ltr">
+            <span className="font-extrabold text-primaryText">↓ {fmtBytes(r.download_bytes, locale)}</span>
+            <span className="text-faint"> · </span>
+            <span className="font-bold text-accentText">↑ {fmtBytes(r.upload_bytes, locale)}</span></td>
           <td className="p-3"><div className="flex flex-col items-start gap-1">
             <Badge value={r.online ? 'online' : r.ended_at ? 'ended' : 'offline'} />
             {r.disconnect_status && r.disconnect_status !== 'none' &&
@@ -77,14 +91,19 @@ export default function Connections({ role = 'owner' }: { role?: string }) {
   };
   return <div className="space-y-4">
     <FreshnessBanner data={data ?? {}} />
-    <Card>
-      <div className="flex flex-wrap items-center gap-2 mb-3">
-        <h3 className="font-bold">{t('connections')}</h3>
-        <span className="text-xs text-muted" dir="ltr">{data?.total ?? rows.length}</span>
-        <div className="ms-auto flex flex-wrap items-center gap-2">
-          <input className={`${input} !w-44 !py-1.5`} placeholder={t('search')}
+    <Card className="!p-0 overflow-hidden">
+      <div className="relative overflow-hidden flex flex-wrap items-center gap-3 px-4 sm:px-5 py-4 bg-gradient-to-bl from-panel2 via-panel to-ink border-b border-lineSoft">
+        <span aria-hidden className="absolute inset-0 storm-lines pointer-events-none" />
+<span aria-hidden className="absolute -top-8 start-20 w-32 h-32 rounded-full bg-accent/10 blur-3xl pointer-events-none" />
+        <span className="bolt-cut relative grid place-items-center w-11 h-11 bg-bolt text-ink shadow-glow"><Bolt className="w-5 h-5" /></span>
+        <div className="relative">
+          <h3 className="font-extrabold text-[15px] leading-tight">{t('connections')}</h3>
+          <p className="text-xs text-muted tabular-nums" dir="auto">{data?.total ?? rows.length}</p>
+        </div>
+        <div className="relative ms-auto flex flex-wrap items-center gap-2">
+          <input className={`${input} !w-44 !py-1.5 !bg-ink/70`} placeholder={t('search')}
             value={search} onChange={e => setSearch(e.target.value)} />
-          <select className={`${input} !w-auto !py-1.5`} value={filter}
+          <select className={`${input} !w-auto !py-1.5 !bg-ink/70`} value={filter}
             onChange={e => setFilter(e.target.value)}>
             <option value="active">{t('activeOnly')}</option>
             <option value="all">{t('allConnections')}</option>
@@ -97,17 +116,25 @@ export default function Connections({ role = 'owner' }: { role?: string }) {
           <button className={btnGhost} onClick={reload}>↻ {t('refresh')}</button>
         </div>
       </div>
-      <p className="text-xs text-muted mb-3">{t('disconnectHint')}</p>
-      {notice && <p className="text-sm text-warning bg-warning/10 border border-warning/30 rounded-xl px-3 py-2 mb-3">{notice}</p>}
-      {loading ? <Spinner /> : error ? <ErrorBox error={error} onRetry={reload} />
-        : <ConnectionTable rows={rows} onDisconnect={disconnect} />}
+      <div className="p-4 sm:p-5 pt-3">
+        <p className="text-xs text-muted mb-3 leading-relaxed">{t('disconnectHint')}</p>
+        {notice && <p className="flex gap-2 text-sm text-warning bg-warning/10 border border-warning/30 rounded-xl px-3 py-2.5 mb-3" dir="auto">
+          <span className="shrink-0 mt-0.5"><Bolt className="w-3.5 h-3.5" /></span>{notice}</p>}
+        {loading ? <Spinner /> : error ? <ErrorBox error={error} onRetry={reload} />
+          : <ConnectionTable rows={rows} onDisconnect={disconnect} />}
+      </div>
     </Card>
-    {(role === 'owner' || role === 'admin') && <Card>
-      <h3 className="font-bold mb-2">{t('telemetryToken')}</h3>
-      <p className="text-sm text-muted mb-3">{t('telemetryHint')}</p>
+    {(role === 'owner' || role === 'admin') && <Card className="!border-warning/30">
+      <div className="flex items-center gap-2.5 mb-2">
+        <span className="text-warning shrink-0"><Bolt className="w-4 h-4" /></span>
+        <h3 className="font-extrabold text-[15px] tracking-tight">{t('telemetryToken')}</h3>
+        <span aria-hidden className="h-px flex-1 bg-gradient-to-l from-transparent via-line to-warning/40" />
+      </div>
+      <p className="text-sm text-muted mb-3 leading-relaxed">{t('telemetryHint')}</p>
       {token
-        ? <div className="bg-ink border border-line rounded-xl p-3">
-            <p className="text-xs break-all" dir="ltr">{token}</p>
+        ? <div className="relative overflow-hidden bg-ink border border-warning/40 rounded-2xl p-3.5">
+            <span aria-hidden className="absolute top-0 start-0 h-full w-[3px] bg-warning" />
+            <p className="text-xs break-all leading-relaxed text-muted" dir="ltr">{token}</p>
             <div className="mt-3"><CopyBtn text={token} small /></div>
           </div>
         : <button className={btnGhost} onClick={() => setConfirmRotate(true)}>{t('rotateTelemetryToken')}</button>}

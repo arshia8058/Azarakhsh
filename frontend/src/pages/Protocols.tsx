@@ -4,6 +4,13 @@ import { useI18n } from '../lib/i18n';
 import { PROTOCOLS, protoName } from '../lib/protocols';
 import { Badge, btnPrimary, Card, Empty, ErrorBox, input, label, Spinner, useFetch, errMsg } from '../lib/ui';
 
+// AZARAKHSH identity (part C): obsidian surfaces, amber bolt primary,
+// ice-blue (accent token) secondary, bolt-cut corners. Token-based only,
+// so the global palette redefinition flows through these pages.
+const boltBtn = 'bolt-cut-sm bg-bolt shadow-glow hover:brightness-110 active:scale-[.98]';
+const cardBolt = 'relative overflow-hidden bolt-cut-lg bg-gradient-to-b from-panel2/60 via-panel to-panel before:pointer-events-none before:absolute before:inset-x-0 before:top-0 before:h-[2px] before:z-10 before:bg-gradient-to-l before:from-primary before:via-accent before:to-transparent before:content-[\'\']';
+const fieldBolt = 'bolt-cut-sm bg-ink/70 hover:border-accent/50 focus:!border-accent';
+
 function ProtocolCard({ proto, health, onSaved }: { proto: any; health?: any; onSaved: () => void }) {
   const { t } = useI18n();
   const id = String(pick(proto, 'id', 'protocol', 'name') ?? '').toLowerCase();
@@ -44,17 +51,19 @@ function ProtocolCard({ proto, health, onSaved }: { proto: any; health?: any; on
   };
   const field = (lbl: string, v: string, set: (x: string) => void, type = 'text') =>
     <div><label className={label}>{lbl}</label>
-      <input className={input} type={type} value={v} onChange={e => set(e.target.value)} dir="ltr" /></div>;
-  return <Card>
-    <div className="flex items-center justify-between mb-4">
-      <h3 className="font-extrabold text-lg" dir="ltr">{protoName(id)}</h3>
+      <input className={`${input} ${fieldBolt}`} type={type} value={v} onChange={e => set(e.target.value)} dir="ltr" /></div>;
+  return <Card className={cardBolt}>
+    <div className="flex items-center justify-between gap-3 mb-4">
+      <h3 className="flex items-center gap-2.5 font-extrabold text-lg tracking-tight" dir="ltr">
+        <span aria-hidden className={`grid h-9 w-9 shrink-0 place-items-center text-sm ${enabled ? 'bg-bolt text-ink shadow-glow' : 'bg-panel2 text-faint border border-lineSoft'} bolt-cut-sm`}>⚡</span>
+        {protoName(id)}</h3>
       <Badge value={String(pick(proto, 'status', 'state') ?? (enabled ? 'enabled' : 'disabled'))} />
     </div>
-    <label className="flex items-center justify-between bg-panel2 border border-line rounded-xl px-3 py-2.5 mb-3 cursor-pointer text-sm">
+    <label className="flex items-center justify-between bg-ink/50 border border-lineSoft hover:border-accent/40 transition bolt-cut px-3 py-2.5 mb-3 cursor-pointer text-sm">
       {t('enabled')}
       <button type="button" role="switch" aria-checked={enabled} onClick={() => setEnabled(!enabled)}
-        className={`w-11 h-6 rounded-full transition relative ${enabled ? 'bg-primary' : 'bg-line'}`}>
-        <span className={`absolute top-0.5 w-5 h-5 rounded-full bg-white transition-all ${enabled ? 'start-[22px]' : 'start-0.5'}`} />
+        className={`w-11 h-6 shrink-0 bolt-cut-sm transition relative ${enabled ? 'bg-bolt shadow-glow' : 'bg-line'}`}>
+        <span className={`absolute top-0.5 w-5 h-5 bolt-cut-sm bg-text shadow transition-all ${enabled ? 'start-[22px]' : 'start-0.5'}`} />
       </button>
     </label>
     <div className="grid grid-cols-2 gap-3">
@@ -68,11 +77,11 @@ function ProtocolCard({ proto, health, onSaved }: { proto: any; health?: any; on
         <div className="col-span-2">{field(t('sni'), sni, setSni)}</div>
         <div className="col-span-2">{field(t('pinnedCa256'), pinnedCa256, setPinnedCa256)}</div>
         <div className="col-span-2">{field(t('obfsPassword'), obfsPassword, setObfsPassword)}</div>
-        <label className="col-span-2 flex items-center justify-between bg-panel2 border border-line rounded-xl px-3 py-2.5 cursor-pointer text-sm">
+        <label className="col-span-2 flex items-center justify-between bg-ink/50 border border-lineSoft hover:border-accent/40 transition bolt-cut px-3 py-2.5 cursor-pointer text-sm">
           {t('insecure')}
           <button type="button" role="switch" aria-checked={insecure} onClick={() => setInsecure(!insecure)}
-            className={`w-11 h-6 rounded-full transition relative ${insecure ? 'bg-primary' : 'bg-line'}`}>
-            <span className={`absolute top-0.5 w-5 h-5 rounded-full bg-white transition-all ${insecure ? 'start-[22px]' : 'start-0.5'}`} />
+            className={`w-11 h-6 shrink-0 bolt-cut-sm transition relative ${insecure ? 'bg-bolt shadow-glow' : 'bg-line'}`}>
+            <span className={`absolute top-0.5 w-5 h-5 bolt-cut-sm bg-text shadow transition-all ${insecure ? 'start-[22px]' : 'start-0.5'}`} />
           </button>
         </label>
       </>}
@@ -85,46 +94,46 @@ function ProtocolCard({ proto, health, onSaved }: { proto: any; health?: any; on
       </>}
       {id === 'sudoku' && <>
         <div><label className={label}>{t('sudokuHttpmask')}</label>
-          <select className={input} value={httpmaskMode} onChange={e => setHttpmaskMode(e.target.value)} dir="ltr">
+          <select className={`${input} ${fieldBolt}`} value={httpmaskMode} onChange={e => setHttpmaskMode(e.target.value)} dir="ltr">
             {['legacy','stream','poll','ws','auto','off'].map(m =>
               <option key={m} value={m}>{m}</option>)}
           </select></div>
-        <label className="flex items-center justify-between bg-panel2 border border-line rounded-xl px-3 py-2.5 cursor-pointer text-sm">
+        <label className="flex items-center justify-between bg-ink/50 border border-lineSoft hover:border-accent/40 transition bolt-cut px-3 py-2.5 cursor-pointer text-sm">
           {t('sudokuVerified')}
           <button type="button" role="switch" aria-checked={sudokuVerified} onClick={() => setSudokuVerified(!sudokuVerified)}
-            className={`w-11 h-6 rounded-full transition relative ${sudokuVerified ? 'bg-primary' : 'bg-line'}`}>
-            <span className={`absolute top-0.5 w-5 h-5 rounded-full bg-white transition-all ${sudokuVerified ? 'start-[22px]' : 'start-0.5'}`} />
+            className={`w-11 h-6 shrink-0 bolt-cut-sm transition relative ${sudokuVerified ? 'bg-bolt shadow-glow' : 'bg-line'}`}>
+            <span className={`absolute top-0.5 w-5 h-5 bolt-cut-sm bg-text shadow transition-all ${sudokuVerified ? 'start-[22px]' : 'start-0.5'}`} />
           </button>
         </label>
         <p className="col-span-2 text-xs text-warning">{t('sudokuExperimental')}</p>
         <p className="col-span-2 text-xs text-muted">{t('sudokuNotCounted')}</p>
       </>}
       {id === 'wireguard' && <>
-      <label className="col-span-2 flex items-center justify-between bg-panel2 border border-line rounded-xl px-3 py-2.5 cursor-pointer text-sm">
+      <label className="col-span-2 flex items-center justify-between bg-ink/50 border border-lineSoft hover:border-accent/40 transition bolt-cut px-3 py-2.5 cursor-pointer text-sm">
         {t('awg')}
         <button type="button" role="switch" aria-checked={awg} onClick={() => setAwg(!awg)}
-          className={`w-11 h-6 rounded-full transition relative ${awg ? 'bg-primary' : 'bg-line'}`}>
-          <span className={`absolute top-0.5 w-5 h-5 rounded-full bg-white transition-all ${awg ? 'start-[22px]' : 'start-0.5'}`} />
+          className={`w-11 h-6 shrink-0 bolt-cut-sm transition relative ${awg ? 'bg-bolt shadow-glow' : 'bg-line'}`}>
+          <span className={`absolute top-0.5 w-5 h-5 bolt-cut-sm bg-text shadow transition-all ${awg ? 'start-[22px]' : 'start-0.5'}`} />
         </button>
       </label>
       {awg && field(t('awgPort'), awgPort, setAwgPort, 'number')}
-      <label className="col-span-2 flex items-center justify-between bg-panel2 border border-line rounded-xl px-3 py-2.5 cursor-pointer text-sm">
+      <label className="col-span-2 flex items-center justify-between bg-ink/50 border border-lineSoft hover:border-accent/40 transition bolt-cut px-3 py-2.5 cursor-pointer text-sm">
         {t('wgWs')}
         <button type="button" role="switch" aria-checked={wgWs} onClick={() => setWgWs(!wgWs)}
-          className={`w-11 h-6 rounded-full transition relative ${wgWs ? 'bg-primary' : 'bg-line'}`}>
-          <span className={`absolute top-0.5 w-5 h-5 rounded-full bg-white transition-all ${wgWs ? 'start-[22px]' : 'start-0.5'}`} />
+          className={`w-11 h-6 shrink-0 bolt-cut-sm transition relative ${wgWs ? 'bg-bolt shadow-glow' : 'bg-line'}`}>
+          <span className={`absolute top-0.5 w-5 h-5 bolt-cut-sm bg-text shadow transition-all ${wgWs ? 'start-[22px]' : 'start-0.5'}`} />
         </button>
       </label></>}
     </div>
-    {health && <p className="text-xs text-muted mt-3 flex flex-wrap gap-x-3">
+    {health && <p className="text-xs text-muted mt-3 flex flex-wrap items-center gap-x-3 gap-y-1.5 bg-ink/50 border border-lineSoft bolt-cut-sm px-3 py-2">
       <Badge value={String(health.status ?? 'unknown')} />
       {health.latency_ms != null && <span dir="ltr">{health.latency_ms} ms</span>}
       <span dir="ltr">{health.test_type}</span>
       {health.error && <span dir="ltr">{health.error}</span>}
     </p>}
     <div className="flex items-center gap-3 mt-4">
-      <button className={btnPrimary} onClick={save} disabled={busy}>{busy ? '…' : t('saveProtocol')}</button>
-      {msg && <span className="text-xs text-muted">{msg}</span>}
+      <button className={`${btnPrimary} ${boltBtn} max-sm:flex-1`} onClick={save} disabled={busy}>{busy ? '…' : t('saveProtocol')}</button>
+      {msg && <span className="text-xs text-muted break-words" dir="auto">{msg}</span>}
     </div>
   </Card>;
 }
@@ -150,14 +159,14 @@ export default function Protocols() {
   const byId = new Map((data ?? []).map((p: any) => [String(pick(p, 'id', 'protocol', 'name') ?? '').toLowerCase(), p]));
   const merged = PROTOCOLS.map(p => byId.get(p.id) ?? { id: p.id, enabled: false, status: 'disabled' });
   const extras = (data ?? []).filter((p: any) => !PROTOCOLS.some(k => k.id === String(pick(p, 'id', 'protocol', 'name') ?? '').toLowerCase()));
-  return <div className="space-y-4">
+  return <div className="space-y-4 sm:space-y-5">
     <div className="flex items-center gap-3">
-      <button className={btnPrimary} onClick={runHealth} disabled={checking}>
+      <button className={`${btnPrimary} ${boltBtn} max-sm:w-full`} onClick={runHealth} disabled={checking}>
         {checking ? '…' : t('healthCheck')}</button>
       {Object.keys(health).length > 0 &&
         <span className="text-xs text-muted">{t('latency')}: TCP connect</span>}
     </div>
-    <div className="grid md:grid-cols-2 xl:grid-cols-3 gap-4">
+    <div className="grid md:grid-cols-2 xl:grid-cols-3 gap-4 sm:gap-5">
       {[...merged, ...extras].map((p: any, i: number) => {
         const pid = String(pick(p, 'id', 'protocol', 'name') ?? '').toLowerCase();
         return <ProtocolCard key={pid || i} proto={p} health={health[pid]} onSaved={reload} />;

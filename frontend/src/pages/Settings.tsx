@@ -3,6 +3,15 @@ import { api, unwrap, pick, fmtDate, listOf } from '../lib/api';
 import { useI18n, Lang } from '../lib/i18n';
 import { btnGhost, btnPrimary, Card, ErrorBox, input, label, Spinner, useFetch, errMsg } from '../lib/ui';
 
+// AZARAKHSH identity (part C): obsidian surfaces, amber bolt primary,
+// ice-blue (accent token) secondary, bolt-cut corners. Token-based only,
+// so the global palette redefinition flows through these pages.
+const boltBtn = 'bolt-cut-sm bg-bolt shadow-glow hover:brightness-110 active:scale-[.98]';
+const ghostBtn = 'bolt-cut-sm hover:border-accent/60 hover:text-accentText hover:bg-accent/10 hover:shadow-ice active:scale-[.98]';
+const cardBolt = 'relative overflow-hidden bolt-cut-lg bg-gradient-to-b from-panel2/60 via-panel to-panel before:pointer-events-none before:absolute before:inset-x-0 before:top-0 before:h-[2px] before:z-10 before:bg-gradient-to-l before:from-primary before:via-accent before:to-transparent before:content-[\'\']';
+const headBolt = 'flex items-center gap-2.5 font-extrabold tracking-tight text-text before:h-5 before:w-[3px] before:shrink-0 before:bg-gradient-to-b before:from-primary before:to-accent before:[clip-path:polygon(0_0,100%_0,100%_65%,0_100%)] before:content-[\'\']';
+const fieldBolt = 'bolt-cut-sm bg-ink/70 hover:border-accent/50 focus:!border-accent';
+
 const NOTIFY_FIELDS = [
   ['expiry', 'notifyExpiry'], ['volume', 'notifyVolume'], ['core', 'notifyCore'],
   ['disk', 'notifyDisk'], ['ram', 'notifyRam'], ['backup', 'notifyBackup'],
@@ -123,44 +132,44 @@ export default function Settings() {
     try { await api.post('/auth/force-logout', {}); await reloadSessions(); }
     catch (e) { setMsg(errMsg(e)); } finally { setBusy(false); }
   };
-  return <div className="grid lg:grid-cols-2 gap-4 items-start">
-    <Card>
-      <h3 className="font-bold mb-4">{t('general')}</h3>
+  return <div className="grid lg:grid-cols-2 gap-4 sm:gap-5 items-start">
+    <Card className={cardBolt}>
+      <h3 className={`${headBolt} mb-4`}>{t('general')}</h3>
       <label className={label}>{t('host')}</label>
-      <input className={input} value={host} onChange={e => setHost(e.target.value)} dir="ltr" placeholder="example.com" />
-      <h4 className="font-bold mt-6 mb-2">{lang === 'fa' ? 'حالت ورودی' : 'Entry mode'}</h4>
+      <input className={`${input} ${fieldBolt}`} value={host} onChange={e => setHost(e.target.value)} dir="ltr" placeholder="example.com" />
+      <h4 className={`${headBolt} mt-6 mb-2`}>{lang === 'fa' ? 'حالت ورودی' : 'Entry mode'}</h4>
       <div className="flex gap-2 flex-wrap">
         {[['legacy', lang === 'fa' ? 'فعلی' : 'Legacy'], ['ip', lang === 'fa' ? 'بدون دامنه (IP)' : 'IP Mode'], ['domain', lang === 'fa' ? 'با دامنه' : 'Domain Mode']].map(([v, l]) =>
-          <button key={v} type="button" className={entryMode === v ? btnPrimary : btnGhost} onClick={() => setEntryMode(v)}>{l}</button>)}
+          <button key={v} type="button" className={entryMode === v ? `${btnPrimary} ${boltBtn}` : `${btnGhost} ${ghostBtn}`} onClick={() => setEntryMode(v)}>{l}</button>)}
       </div>
       <p className="text-xs text-muted mt-2">{lang === 'fa'
         ? 'تغییر حالت کانفیگ‌های قبلی را خراب نمی‌کند؛ فقط پیش‌فرض اینباندهای جدید عوض می‌شود. در حالت IP همه ترنسپورت‌های HTTP روی یک پورت ورودی‌اند (بدون TLS).'
         : 'Switching never rewrites existing configs; it only sets defaults for new inbounds. IP Mode shares one entry port for HTTP transports (no TLS).'}</p>
       {entryMode === 'ip' && <><label className={`${label} mt-3`}>{lang === 'fa' ? 'IP عمومی سرور' : 'Public server IP'}</label>
-        <input className={input} value={entryIp} onChange={e => setEntryIp(e.target.value)} dir="ltr" placeholder="203.0.113.10" /></>}
+        <input className={`${input} ${fieldBolt}`} value={entryIp} onChange={e => setEntryIp(e.target.value)} dir="ltr" placeholder="203.0.113.10" /></>}
       {entryMode === 'domain' && <><label className={`${label} mt-3`}>{lang === 'fa' ? 'دامنه ورودی' : 'Entry domain'}</label>
-        <input className={input} value={entryDomain} onChange={e => setEntryDomain(e.target.value)} dir="ltr" placeholder="vpn.example.com" /></>}
+        <input className={`${input} ${fieldBolt}`} value={entryDomain} onChange={e => setEntryDomain(e.target.value)} dir="ltr" placeholder="vpn.example.com" /></>}
       {entryMode !== 'legacy' && <><label className={`${label} mt-3`}>{lang === 'fa' ? 'پورت ورودی اصلی' : 'Main entry port'}</label>
-        <input className={input} type="number" min="1" max="65535" value={entryPort} onChange={e => setEntryPort(e.target.value)} dir="ltr" /></>}
+        <input className={`${input} ${fieldBolt}`} type="number" min="1" max="65535" value={entryPort} onChange={e => setEntryPort(e.target.value)} dir="ltr" /></>}
       <label className={`${label} mt-4`}>{t('language')}</label>
-      <select className={input} value={lang} onChange={e => setLang(e.target.value as Lang)}>
+      <select className={`${input} ${fieldBolt}`} value={lang} onChange={e => setLang(e.target.value as Lang)}>
         <option value="fa">فارسی</option><option value="en">English</option>
       </select>
       <label className={`${label} mt-4`}>{t('timezone')}</label>
-      <input className={input} value={timezone} onChange={e => setTimezone(e.target.value)} dir="ltr" placeholder="Asia/Tehran" />
+      <input className={`${input} ${fieldBolt}`} value={timezone} onChange={e => setTimezone(e.target.value)} dir="ltr" placeholder="Asia/Tehran" />
       <label className="flex items-center gap-2 mt-4 text-sm cursor-pointer">
         <input type="checkbox" checked={panelHttps} onChange={e => setPanelHttps(e.target.checked)} />
         {t('panelHttps')}
       </label>
       <label className={`${label} mt-4`}>{t('dataRetention')}</label>
-      <input className={input} type="number" min="0" max="3650" dir="ltr"
+      <input className={`${input} ${fieldBolt}`} type="number" min="0" max="3650" dir="ltr"
         value={retentionDays} onChange={e => setRetentionDays(e.target.value)} />
       <label className={`${label} mt-4`}>{t('updateUrl')}</label>
-      <input className={input} value={updateUrl} onChange={e => setUpdateUrl(e.target.value)} dir="ltr" placeholder="https://…" />
+      <input className={`${input} ${fieldBolt}`} value={updateUrl} onChange={e => setUpdateUrl(e.target.value)} dir="ltr" placeholder="https://…" />
       <div className="flex flex-wrap items-center gap-2 mt-4">
-        <button className={btnGhost} onClick={checkUpdate} disabled={busy}>{t('checkUpdate')}</button>
-        <button className={btnGhost} onClick={runMaintenance} disabled={busy}>{t('runMaintenance')}</button>
-        <button className={btnGhost} onClick={runCleanup} disabled={busy}>{t('runCleanup')}</button>
+        <button className={`${btnGhost} ${ghostBtn}`} onClick={checkUpdate} disabled={busy}>{t('checkUpdate')}</button>
+        <button className={`${btnGhost} ${ghostBtn}`} onClick={runMaintenance} disabled={busy}>{t('runMaintenance')}</button>
+        <button className={`${btnGhost} ${ghostBtn}`} onClick={runCleanup} disabled={busy}>{t('runCleanup')}</button>
       </div>
       {versionInfo && <p className="text-sm text-muted mt-3" dir="auto">
         {t('currentVersion')}: <span dir="ltr">{versionInfo.version ?? '—'}</span>
@@ -170,79 +179,79 @@ export default function Settings() {
               {versionInfo.error ? <> · <span dir="ltr">{versionInfo.error}</span></> : null}</>
           : <> · {t('noUpdateUrl')}</>}
       </p>}
-      <h4 className="font-bold mt-6 mb-3">{t('ports')}</h4>
+      <h4 className={`${headBolt} mt-6 mb-3`}>{t('ports')}</h4>
       <div className="grid grid-cols-2 gap-3">{PORT_FIELDS.map(([k, name]) =>
         <div key={k}><label className={label}><span dir="ltr">{name}</span></label>
-          <input className={input} type="number" min="1" max="65535" dir="ltr"
+          <input className={`${input} ${fieldBolt}`} type="number" min="1" max="65535" dir="ltr"
             value={ports[k] ?? ''} onChange={e => setPorts({ ...ports, [k]: e.target.value })} /></div>)}</div>
     </Card>
-    <Card>
-      <h3 className="font-bold mb-4">{t('telegram')}</h3>
+    <Card className={cardBolt}>
+      <h3 className={`${headBolt} mb-4`}>{t('telegram')}</h3>
       <label className={label}>{t('telegramToken')}{tgConfigured ? ' ✓' : ''}</label>
-      <input className={input} type="password" value={tgToken} onChange={e => setTgToken(e.target.value)} dir="ltr"
+      <input className={`${input} ${fieldBolt}`} type="password" value={tgToken} onChange={e => setTgToken(e.target.value)} dir="ltr"
         placeholder={tgConfigured ? '••••••••' : ''} autoComplete="off" />
       <label className={`${label} mt-4`}>{t('tlsCert')} (path)</label>
-      <input className={input} value={tlsPath} onChange={e => setTlsPath(e.target.value)} dir="ltr"
+      <input className={`${input} ${fieldBolt}`} value={tlsPath} onChange={e => setTlsPath(e.target.value)} dir="ltr"
         placeholder="/etc/letsencrypt/live/example.com/fullchain.pem" autoComplete="off" />
       <label className={`${label} mt-4`}>{t('telegramChat')}</label>
-      <input className={input} value={tgChat} onChange={e => setTgChat(e.target.value)} dir="ltr" />
+      <input className={`${input} ${fieldBolt}`} value={tgChat} onChange={e => setTgChat(e.target.value)} dir="ltr" />
       {secretEncrypted && <p className="text-xs text-success mt-2">🔒 {t('secretEncrypted')}</p>}
-      <h4 className="font-bold mt-6 mb-3">{t('notifications')}</h4>
+      <h4 className={`${headBolt} mt-6 mb-3`}>{t('notifications')}</h4>
       <div className="grid sm:grid-cols-2 gap-2">
         {NOTIFY_FIELDS.map(([key, labelKey]) =>
-          <label key={key} className="flex items-center gap-2 text-sm cursor-pointer">
+          <label key={key} className="flex items-center gap-2 text-sm cursor-pointer bg-ink/50 border border-lineSoft hover:border-accent/40 transition bolt-cut-sm px-3 py-2.5">
             <input type="checkbox" checked={notifications[key] !== false}
               onChange={e => setNotifications({ ...notifications, [key]: e.target.checked })} />
             {t(labelKey as any)}
           </label>)}
       </div>
-      <div className="flex items-center gap-3 mt-6">
-        <button className={btnPrimary} onClick={save} disabled={busy}>{busy ? '…' : t('save')}</button>
+      <div className="flex flex-wrap items-center gap-3 mt-6">
+        <button className={`${btnPrimary} ${boltBtn} max-sm:flex-1`} onClick={save} disabled={busy}>{busy ? '…' : '⚡ ' + t('save')}</button>
         {msg && <span className="text-sm text-muted">{msg}</span>}
       </div>
     </Card>
-    <Card>
-      <h3 className="font-bold mb-4">{t('country')}</h3>
-      <p className="text-lg font-bold mb-1">
+    <Card className={cardBolt}>
+      <h3 className={`${headBolt} mb-4`}>{t('country')}</h3>
+      <p className="text-lg font-extrabold mb-1 bg-ink/50 border border-lineSoft bolt-cut px-3.5 py-2.5">
         {geo?.status === 'unknown' || !geo
           ? <>🌐 <span className="text-muted text-sm font-normal">{t('geoUnknown')}</span></>
           : <>{geo.flag} {geo.country_name}{geo.city ? ` — ${geo.city}` : ''}
-              {geo.manual ? <span className="text-muted text-xs"> ({t('manualCountry')})</span> : null}</>}
+              {geo.manual ? <span className="text-muted text-xs bg-ink/60"> ({t('manualCountry')})</span> : null}</>}
       </p>
       {geo?.ip ? <p className="text-xs text-muted mb-3" dir="ltr">{geo.ip}</p> : null}
-      <button className={btnGhost} onClick={detectGeo} disabled={busy}>{t('detectCountry')}</button>
-      <h4 className="font-bold mt-6 mb-3">{t('manualCountry')}</h4>
+      <button className={`${btnGhost} ${ghostBtn}`} onClick={detectGeo} disabled={busy}>{t('detectCountry')}</button>
+      <h4 className={`${headBolt} mt-6 mb-3`}>{t('manualCountry')}</h4>
       <div className="grid grid-cols-2 gap-3">
         <div><label className={label}>{t('countryCode')}</label>
-          <input className={input} value={geoCode} maxLength={2} dir="ltr"
+          <input className={`${input} ${fieldBolt}`} value={geoCode} maxLength={2} dir="ltr"
             onChange={e => setGeoCode(e.target.value.toUpperCase())} placeholder="CZ" /></div>
         <div><label className={label}>{t('countryName')}</label>
-          <input className={input} value={geoName} dir="ltr"
+          <input className={`${input} ${fieldBolt}`} value={geoName} dir="ltr"
             onChange={e => setGeoName(e.target.value)} placeholder="Czechia" /></div>
         <div className="col-span-2"><label className={label}>{t('city')}</label>
-          <input className={input} value={geoCity} dir="ltr"
+          <input className={`${input} ${fieldBolt}`} value={geoCity} dir="ltr"
             onChange={e => setGeoCity(e.target.value)} placeholder="Prague" /></div>
       </div>
       <div className="flex items-center gap-3 mt-4">
-        <button className={btnPrimary} onClick={saveGeo} disabled={busy}>{t('save')}</button>
+        <button className={`${btnPrimary} ${boltBtn} max-sm:flex-1`} onClick={saveGeo} disabled={busy}>{t('save')}</button>
         {geoMsg && <span className="text-sm text-muted" dir="auto">{geoMsg}</span>}
       </div>
     </Card>
-    <Card>
-      <h3 className="font-bold mb-4">{t('sessions')}</h3>
+    <Card className={cardBolt}>
+      <h3 className={`${headBolt} mb-4`}>{t('sessions')}</h3>
       <div className="space-y-2">
         {(sessionsData ?? []).map((sess: any) =>
-          <div key={sess.id} className="flex flex-wrap items-center gap-2 border border-line rounded-xl px-3 py-2 text-sm">
+          <div key={sess.id} className="flex flex-wrap items-center gap-2 border border-lineSoft bg-ink/50 hover:border-accent/40 transition bolt-cut px-3 py-2.5 text-sm">
             <span className="font-medium" dir="ltr">{sess.username}</span>
-            <span className="text-muted text-xs" dir="ltr">{sess.ip || '—'}</span>
-            <span className="text-muted text-xs">{fmtDate(sess.created_at, lang === 'fa' ? 'fa-IR' : 'en-US')}</span>
+            <span className="text-muted text-xs bg-ink/60" dir="ltr">{sess.ip || '—'}</span>
+            <span className="text-muted text-xs bg-ink/60">{fmtDate(sess.created_at, lang === 'fa' ? 'fa-IR' : 'en-US')}</span>
             {sess.current && <span className="text-success text-xs">● {t('currentSession')}</span>}
-            <button className={`${btnGhost} !px-2.5 !py-1 text-xs ms-auto`} disabled={busy}
+            <button className={`${btnGhost} ${ghostBtn} !px-2.5 !py-1 text-xs ms-auto`} disabled={busy}
               onClick={() => revokeSession(sess.id)}>{t('revokeSession')}</button>
           </div>)}
         {(sessionsData ?? []).length === 0 && <p className="text-muted text-sm">—</p>}
       </div>
-      <button className={`${btnGhost} mt-4`} onClick={forceLogout} disabled={busy}>{t('forceLogout')}</button>
+      <button className={`${btnGhost} ${ghostBtn} mt-4`} onClick={forceLogout} disabled={busy}>{t('forceLogout')}</button>
     </Card>
   </div>;
 }

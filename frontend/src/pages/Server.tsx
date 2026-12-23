@@ -3,6 +3,14 @@ import { api, unwrap, listOf, pick, num, fmtBytes, fmtDate, fmtRate, fmtUptime }
 import { useI18n } from '../lib/i18n';
 import { Badge, btnGhost, Card, Empty, ErrorBox, input, Progress, ResourceChart, Spinner, useFetch } from '../lib/ui';
 
+// AZARAKHSH identity (part C): obsidian surfaces, amber bolt primary,
+// ice-blue (accent token) secondary, bolt-cut corners. Token-based only,
+// so the global palette redefinition flows through these pages.
+const ghostBtn = 'bolt-cut-sm hover:border-accent/60 hover:text-accentText hover:bg-accent/10 hover:shadow-ice active:scale-[.98]';
+const cardBolt = 'relative overflow-hidden bolt-cut-lg bg-gradient-to-b from-panel2/60 via-panel to-panel before:pointer-events-none before:absolute before:inset-x-0 before:top-0 before:h-[2px] before:z-10 before:bg-gradient-to-l before:from-primary before:via-accent before:to-transparent before:content-[\'\']';
+const headBolt = 'flex items-center gap-2.5 font-extrabold tracking-tight text-text before:h-5 before:w-[3px] before:shrink-0 before:bg-gradient-to-b before:from-primary before:to-accent before:[clip-path:polygon(0_0,100%_0,100%_65%,0_100%)] before:content-[\'\']';
+const fieldBolt = 'bolt-cut-sm bg-ink/70 hover:border-accent/50 focus:!border-accent';
+
 export default function Server() {
   const { t, locale } = useI18n();
   const [lines, setLines] = useState(200);
@@ -64,26 +72,26 @@ export default function Server() {
     [t('networkRate'), `↓ ${fmtRate(pick(d.network ?? sys, 'rx_rate_bytes_per_sec'), locale)} · ↑ ${fmtRate(pick(d.network ?? sys, 'tx_rate_bytes_per_sec'), locale)}`],
   ];
   const tls = d.tls ?? sys.tls;
-  return <div className="space-y-4">
+  return <div className="space-y-4 sm:space-y-5">
     <div className="grid lg:grid-cols-2 gap-4">
-      <Card>
-        <div className="flex items-center justify-between mb-4"><h3 className="font-bold">{t('server')}</h3>
-          <button className={btnGhost} onClick={() => { server.reload(); health.reload(); logs.reload(); }}>↻ {t('refresh')}</button></div>
+      <Card className={cardBolt}>
+        <div className="flex items-center justify-between mb-4"><h3 className={`${headBolt}`}>{t('server')}</h3>
+          <button className={`${btnGhost} ${ghostBtn}`} onClick={() => { server.reload(); health.reload(); logs.reload(); }}>↻ {t('refresh')}</button></div>
         {server.loading ? <Spinner /> : server.error ? <ErrorBox error={server.error} onRetry={server.reload} /> : <>
           <div className="space-y-3">{resources.map(([name, p, sub]) =>
             <div key={name}><div className="flex justify-between text-sm mb-1"><span className="text-muted">{name}</span>
               {sub && <span className="text-xs text-muted" dir="ltr">{sub}</span>}</div><Progress percent={p} /></div>)}</div>
           <dl className="mt-5 space-y-2 text-sm">{info.filter(([, v]) => v !== undefined && v !== null && v !== '—').map(([k, v]) =>
-            <div key={k} className="flex justify-between gap-3"><dt className="text-muted">{k}</dt><dd className="font-medium break-all" dir="auto">{String(v)}</dd></div>)}</dl>
+            <div key={k} className="flex justify-between gap-3 border-b border-lineSoft/70 pb-2 last:border-0 last:pb-0"><dt className="text-muted">{k}</dt><dd className="font-medium break-all" dir="auto">{String(v)}</dd></div>)}</dl>
         </>}
       </Card>
-      <Card>
-        <h3 className="font-bold mb-3">{t('health')} & {t('services')}</h3>
+      <Card className={cardBolt}>
+        <h3 className={`${headBolt} mb-3`}>{t('health')} & {t('services')}</h3>
         {health.loading ? <Spinner /> : health.error ? <ErrorBox error={health.error} onRetry={health.reload} />
           : <div className="flex items-center gap-2 mb-4 text-sm">{t('health')}: {healthStatus && <Badge value={healthStatus} />}</div>}
         {services.length === 0 && !server.loading ? <Empty /> :
           <ul className="space-y-2">{services.map((s: any, i: number) =>
-            <li key={i} className="flex items-center justify-between bg-panel2 border border-line rounded-xl px-3 py-2.5 text-sm">
+            <li key={i} className="flex items-center justify-between bg-ink/50 border border-lineSoft hover:border-accent/40 transition bolt-cut px-3 py-2.5 text-sm">
               <span dir="ltr" className="font-medium">{pick(s, 'name', 'protocol', 'id') ?? '—'}</span>
               <span className="flex items-center gap-2">
                 {pick(s, 'port') !== undefined && <span className="text-xs text-muted" dir="ltr">:{s.port}</span>}
@@ -96,14 +104,14 @@ export default function Server() {
       </Card>
     </div>
     <div className="grid lg:grid-cols-5 gap-4">
-      <Card className="lg:col-span-3">
+      <Card className={`${cardBolt} lg:col-span-3`}>
         <div className="flex items-center justify-between mb-3">
-          <h3 className="font-bold">{t('resourceHistory')}</h3>
-          <button className={btnGhost} onClick={history.reload}>↻ {t('refresh')}</button>
+          <h3 className={`${headBolt}`}>{t('resourceHistory')}</h3>
+          <button className={`${btnGhost} ${ghostBtn}`} onClick={history.reload}>↻ {t('refresh')}</button>
         </div>
         {history.loading ? <Spinner /> : <ResourceChart rows={history.data ?? []} />}
       </Card>
-      <Card className="lg:col-span-2"><h3 className="font-bold mb-3">{t('tlsCert')}</h3>
+      <Card className={`${cardBolt} lg:col-span-2`}><h3 className={`${headBolt} mb-3`}>{t('tlsCert')}</h3>
         {tls ? <div className="space-y-2 text-sm">
           <div className="flex justify-between gap-3"><span className="text-muted">{t('status')}</span>
             <Badge value={String(tls.status ?? 'unknown')} /></div>
@@ -118,37 +126,37 @@ export default function Server() {
         </div> : <Empty />}
       </Card>
     </div>
-    <Card>
+    <Card className={cardBolt}>
       <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-        <h3 className="font-bold">{t('logs')}</h3>
+        <h3 className={`${headBolt}`}>{t('logs')}</h3>
         <div className="flex flex-wrap items-center gap-2">
-          <input className={`${input} !w-44 !py-1.5`} placeholder={t('logSearch')}
+          <input className={`${input} ${fieldBolt} !w-full sm:!w-44 !py-1.5`} placeholder={t('logSearch')}
             value={logQ} onChange={e => setLogQ(e.target.value)}
             onKeyDown={e => { if (e.key === 'Enter') applyLogs(); }} />
-          <select className={`${input} !w-auto !py-1.5`} value={logLevel}
+          <select className={`${input} ${fieldBolt} !w-auto !py-1.5`} value={logLevel}
             onChange={e => setLogLevel(e.target.value)} aria-label={t('logLevel')}>
             <option value="">{t('logLevel')}: {t('all')}</option>
             {['INFO', 'WARN', 'ERROR', 'CRITICAL'].map(l =>
               <option key={l} value={l}>{l}</option>)}
           </select>
-          <input className={`${input} !w-32 !py-1.5`} placeholder={t('logProtocol')}
+          <input className={`${input} ${fieldBolt} !w-32 !py-1.5`} placeholder={t('logProtocol')}
             value={logProtocol} onChange={e => setLogProtocol(e.target.value)} dir="ltr"
             onKeyDown={e => { if (e.key === 'Enter') applyLogs(); }} />
-          <input className={`${input} !w-32 !py-1.5`} placeholder={t('logUser')}
+          <input className={`${input} ${fieldBolt} !w-32 !py-1.5`} placeholder={t('logUser')}
             value={logUser} onChange={e => setLogUser(e.target.value)} dir="ltr"
             onKeyDown={e => { if (e.key === 'Enter') applyLogs(); }} />
-          <input className={`${input} !w-32 !py-1.5`} placeholder={t('logService')}
+          <input className={`${input} ${fieldBolt} !w-32 !py-1.5`} placeholder={t('logService')}
             value={logService} onChange={e => setLogService(e.target.value)} dir="ltr"
             onKeyDown={e => { if (e.key === 'Enter') applyLogs(); }} />
-          <button className={btnGhost} onClick={applyLogs}>{t('search')}</button>
-          <select className={`${input} !w-auto !py-1.5`} value={lines} onChange={e => setLines(Number(e.target.value))}>
+          <button className={`${btnGhost} ${ghostBtn}`} onClick={applyLogs}>{t('search')}</button>
+          <select className={`${input} ${fieldBolt} !w-auto !py-1.5`} value={lines} onChange={e => setLines(Number(e.target.value))}>
             {[50, 100, 200, 500, 1000].map(n => <option key={n} value={n}>{n}</option>)}
           </select>
-          <button className={btnGhost} onClick={logs.reload}>↻ {t('refresh')}</button>
+          <button className={`${btnGhost} ${ghostBtn}`} onClick={logs.reload}>↻ {t('refresh')}</button>
         </div>
       </div>
       {logs.loading ? <Spinner /> : logs.error ? <ErrorBox error={logs.error} onRetry={logs.reload} />
-        : logs.data ? <pre dir="ltr" className="bg-input border border-line rounded-xl p-3 text-xs leading-relaxed overflow-auto max-h-[480px] whitespace-pre-wrap break-all text-accentText">{logs.data}</pre>
+        : logs.data ? <pre dir="ltr" className="bg-ink/80 storm-lines border border-lineSoft bolt-cut p-3.5 text-xs leading-relaxed overflow-auto max-h-[480px] whitespace-pre-wrap break-all text-accentText">{logs.data}</pre>
         : <Empty />}
     </Card>
   </div>;
