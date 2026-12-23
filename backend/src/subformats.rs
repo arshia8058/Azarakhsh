@@ -32,6 +32,9 @@ pub struct Proxy {
     pub reality_short_id: String,
     /// Sudoku httpmask mode (legacy|stream|poll|ws|auto|off).
     pub sudoku_httpmask_mode: String,
+    /// Sudoku packed downlink (link x:true): enable_pure_downlink
+    /// must be false on client AND server, or download breaks.
+    pub sudoku_packed_downlink: bool,
 }
 
 fn pct_decode(s: &str) -> String {
@@ -79,7 +82,7 @@ pub fn parse_link(link: &str) -> Option<Proxy> {
             security: if g("tls") == "tls" { "tls".into() } else { "none".into() },
             sni: g("sni"), host: g("host"), path: g("path"), plugin: String::new(),
             reality_public_key: String::new(), reality_short_id: String::new(),
-            sudoku_httpmask_mode: String::new(),
+            sudoku_httpmask_mode: String::new(), sudoku_packed_downlink: false,
         });
     }
     if scheme == "sudoku" {
@@ -99,6 +102,8 @@ pub fn parse_link(link: &str) -> Option<Proxy> {
             sni: String::new(), host: String::new(), path: String::new(),
             plugin: String::new(), reality_public_key: String::new(),
             reality_short_id: String::new(), sudoku_httpmask_mode: mode,
+            sudoku_packed_downlink:
+                v.get("x").and_then(|x| x.as_bool()) == Some(true),
         });
     }
     if !matches!(scheme, "vless" | "trojan" | "ss") { return None; }
@@ -122,7 +127,7 @@ pub fn parse_link(link: &str) -> Option<Proxy> {
         plugin: param(&params, "plugin").to_string(),
         reality_public_key: param(&params, "pbk").to_string(),
         reality_short_id: param(&params, "sid").to_string(),
-        sudoku_httpmask_mode: String::new(),
+        sudoku_httpmask_mode: String::new(), sudoku_packed_downlink: false,
     };
     if p.transport.is_empty() { p.transport = "tcp".into(); }
     if p.security.is_empty() { p.security = "none".into(); }
@@ -173,7 +178,11 @@ pub fn clash_yaml(proxies: &[Proxy]) -> String {
     // would hand the client a dead config. It stays in the base64
     // subscription for v2rayNG/Xray clients.
     let proxies: Vec<&Proxy> = proxies.iter().filter(|p| p.transport != "xhttp").collect();
-    let mut out = String::from("mixed-port: 7890\nallow-lan: false\nmode: rule\nlog-level: info\nproxies:\n");
+    // unified-delay: mihomo probes twice and counts the second, so
+    // the displayed delay excludes first-connection handshake cost
+    // (Sudoku's X25519 handshake + httpmask made its number look
+    // ~seconds while steady-state latency was far lower).
+    let mut out = String::from("mixed-port: 7890\nallow-lan: false\nmode: rule\nlog-level: info\nunified-delay: true\nproxies:\n");
     for p in &proxies {
         out.push_str(&format!("  - name: {}\n    type: {}\n    server: {}\n    port: {}\n    udp: true\n",
             yaml_str(&p.name), p.kind, yaml_str(&p.server), p.port));
@@ -199,8 +208,9 @@ pub fn clash_yaml(proxies: &[Proxy]) -> String {
                 // Mihomo fields (clash.md Sudoku): httpmask is a
                 // nested object {disable, mode}, not flat keys.
                 out.push_str(&format!(
-                    "    key: {}\n    aead-method: {}\n    table-type: prefer_entropy\n    padding-min: 5\n    padding-max: 15\n    enable-pure-downlink: true\n    httpmask:\n      disable: {}\n      mode: {}\n",
+                    "    key: {}\n    aead-method: {}\n    table-type: prefer_entropy\n    padding-min: 5\n    padding-max: 15\n    enable-pure-downlink: {}\n    httpmask:\n      disable: {}\n      mode: {}\n",
                     yaml_str(&p.credential), yaml_str(&p.method),
+                    !p.sudoku_packed_downlink,
                     p.sudoku_httpmask_mode == "off",
                     yaml_str(if p.sudoku_httpmask_mode == "off" { "legacy" }
                              else { &p.sudoku_httpmask_mode })));
@@ -279,7 +289,7 @@ pub fn singbox_outbound(p: &Proxy) -> Value {
                 o["table_type"] = json!("prefer_entropy");
                 o["padding_min"] = json!(5);
                 o["padding_max"] = json!(15);
-                o["enable_pure_downlink"] = json!(true);
+                o["enable_pure_downlink"] = json!(!p.sudoku_packed_downlink);
                 o["http_mask"] = if p.sudoku_httpmask_mode == "off" {
                     json!({"enabled": false})
                 } else {
@@ -389,11 +399,12 @@ mod tests {
     fn sudoku_in_clash_and_singbox_with_verified_fields() {
         let key = "ab".repeat(64);
         let payload = URL_SAFE_NO_PAD.encode(format!(
-            r#"{{"n":"S1","h":"example.com","p":8447,"k":"{key}","a":"entropy","e":"chacha20-poly1305","m":1080}}"#));
+            r#"{{"n":"S1","h":"example.com","p":8447,"k":"{key}","a":"entropy","e":"chacha20-poly1305","m":1080,"x":true}}"#));
         let ps = parse_links(&[("sudoku".into(), format!("sudoku://{payload}"))]);
         assert_eq!(ps.len(), 1);
         let yaml = clash_yaml(&ps);
         for needle in ["type: sudoku", "aead-method:", "table-type: prefer_entropy",
+                       "enable-pure-downlink: false",
                        "httpmask:", "disable: false", "mode: \"legacy\""] {
             assert!(yaml.contains(needle), "clash sudoku missing {needle}:\n{yaml}");
         }
@@ -406,6 +417,8 @@ mod tests {
         assert_eq!(ob["table_type"], "prefer_entropy");
         assert_eq!(ob["http_mask"]["enabled"], true);
         assert_eq!(ob["http_mask"]["mode"], "legacy");
+        assert_eq!(ob["enable_pure_downlink"], false,
+            "packed downlink (x:true) must reach sing-box outbound");
     }
 
     #[test]

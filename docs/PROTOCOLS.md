@@ -483,15 +483,35 @@ executable; no Sudoku code or binary is vendored into AZARAKHSH.
   mihomo builds may work via Clash YAML — needs a real test).
 - **Fixed parameters** (client/server must match exactly):
   AEAD `chacha20-poly1305`, table/ascii `prefer_entropy`, padding
-  5/15 (the official short-link parser hard-codes it), pure
-  downlink on, multiplex off. Subscription emits the official
+  5/15 (the official short-link parser hard-codes it), multiplex
+  off. Downlink is **packed by default**
+  (`enable_pure_downlink: false`, panel toggle
+  `sudoku_packed_downlink`, link flag `x:true`): pure downlink
+  costs ~4x wire bytes like the uplink, packed costs ~1.33x, so
+  packed is up to ~3x faster on download and burns ~3x less
+  volume/CPU there. Uplink stays pure Sudoku (~4x) — that part is
+  inherent to the protocol and cannot be configured away for
+  forward proxy traffic. Turn packed OFF only if a client ignores
+  the link's `x` flag (then it assumes pure and download breaks);
+  Clash/sing-box entries always carry the explicit value. Subscription emits the official
   `sudoku://` short link and a Mihomo/Clash `type: sudoku` entry
   with the same values; the sing-box profile excludes Sudoku.
 - **Transport reality:** Sudoku is **TCP-native; UDP is relayed via
   UDP-over-TCP** (no raw UDP listener). Pure encoding costs
   **roughly 4x wire overhead** (each payload byte becomes at least
-  4 wire bytes, uplink and pure downlink) plus padding — volume
-  burns about 4x faster than the payload. The handshake uses a
+  4 wire bytes) plus 5–15% padding: that is the uplink always,
+  and the downlink only in pure mode (packed downlink ~1.33x).
+  Displayed client "ping" is a fresh-connection delay test (TCP +
+  Sudoku handshake + request ≈ several Iran→server RTTs), not
+  ICMP latency; the Clash profile sets `unified-delay: true` so
+  mihomo counts the second probe. Multiplex stays off because
+  mihomo only supports mux in httpmask tunnel modes, not legacy.
+  **FlClash ≥0.9.6 runs the Concord core, whose published
+  protocol list has no Sudoku** — unsupported nodes are skipped
+  with a warning, so a FlClash delay/speed result may not be
+  Sudoku traffic at all. Test Sudoku with ClashMetaForAndroid
+  (mihomo), Hiddify or Sudodroid, and check the FlClash version
+  before trusting its numbers. The handshake uses a
   timestamp/nonce anti-replay check: **client and server clocks
   must be in sync within ~60 seconds** (NTP) or handshakes fail.
   `legacy` httpmask is one fake HTTP header then a raw stream (not

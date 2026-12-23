@@ -98,6 +98,13 @@ pub struct ProtocolSettings {
     /// test. Subscription links are emitted only when the protocol
     /// is enabled AND this is true (default off, experimental).
     pub sudoku_verified: bool,
+    /// Sudoku packed downlink (enable_pure_downlink=false): download
+    /// uses the official 6-bit packed form (~1.33x wire) instead of
+    /// pure Sudoku encoding (~4x wire). Default ON for speed; both
+    /// ends must match, so server config, sudoku:// link (x:true),
+    /// Clash and sing-box entries all derive from this one setting.
+    /// Turn OFF only if a client ignores the link's x flag.
+    pub sudoku_packed_downlink: bool,
     /// Sudoku master PUBLIC key (64 hex) shown in panel; the master
     /// private key is encrypted in settings and never returned.
     pub sudoku_master_public: String,
@@ -184,6 +191,9 @@ pub fn protocol_settings(map: &HashMap<String, String>, p: &str) -> ProtocolSett
             if crate::protocols::valid_sudoku_httpmask_mode(&v) { v }
             else { "legacy".to_string() }
         },
+        sudoku_packed_downlink: !matches!(
+            map.get(&format!("proto_{p}_packed_downlink")).map(|v| v.as_str()),
+            Some("0") | Some("false")),
         sudoku_verified: matches!(
             map.get(&format!("proto_{p}_verified")).map(|v| v.as_str()),
             Some("1") | Some("true")),
@@ -242,6 +252,7 @@ pub fn protocol_json(map: &HashMap<String, String>, p: &str) -> serde_json::Valu
             "mtproto_secret_configured": valid_mtproto_secret(&s.mtproto_secret),
             "httpmask_mode": s.sudoku_httpmask_mode,
             "sudoku_verified": s.sudoku_verified,
+            "sudoku_packed_downlink": s.sudoku_packed_downlink,
             "sudoku_master_public": s.sudoku_master_public,
             "sudoku_configured": s.sudoku_configured,
             "experimental": p == "sudoku",
@@ -273,6 +284,9 @@ pub async fn ensure_defaults(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     defaults.push(("proto_sudoku_enabled".into(), "0".into()));
     defaults.push(("proto_sudoku_verified".into(), "0".into()));
     defaults.push(("proto_sudoku_httpmask_mode".into(), "legacy".into()));
+    // Packed downlink default ON: pure downlink costs ~4x wire bytes
+    // and was the main download-speed ceiling (see PROTOCOLS.md).
+    defaults.push(("proto_sudoku_packed_downlink".into(), "1".into()));
     for (k, v) in defaults {
         sqlx::query("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)")
             .bind(k).bind(v).execute(pool).await?;

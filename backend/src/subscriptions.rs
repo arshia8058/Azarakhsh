@@ -253,7 +253,7 @@ pub async fn build_links(pool: &SqlitePool, user: &Value) -> ApiResult<Vec<(Stri
             } else { credentials[proto].clone() };
             let link_result = if proto == "sudoku" {
                 protocols::sudoku_link(&cred, &proto_host, ps.port, &name,
-                    &ps.sudoku_httpmask_mode)
+                    &ps.sudoku_httpmask_mode, ps.sudoku_packed_downlink)
             } else {
                 protocols::client_link(proto, &cred, &extra, &ctx)
             };

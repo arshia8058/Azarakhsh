@@ -32,6 +32,7 @@ function ProtocolCard({ proto, health, onSaved }: { proto: any; health?: any; on
   const [sponsorChannel, setSponsorChannel] = useState(String(pick(s, 'sponsor_channel') ?? ''));
   const [httpmaskMode, setHttpmaskMode] = useState(String(pick(s, 'httpmask_mode') ?? 'legacy'));
   const [sudokuVerified, setSudokuVerified] = useState<boolean>(Boolean(s.sudoku_verified));
+  const [sudokuPacked, setSudokuPacked] = useState<boolean>(s.sudoku_packed_downlink !== false);
   const [msg, setMsg] = useState(''); const [busy, setBusy] = useState(false);
   useEffect(() => { setEnabled(proto.enabled ?? s.enabled ?? false); }, [proto]); // eslint-disable-line
   const save = async () => {
@@ -45,7 +46,7 @@ function ProtocolCard({ proto, health, onSaved }: { proto: any; health?: any; on
     if (id === 'hysteria2') { settings.sni = sni; settings.insecure = insecure; settings.pinned_ca256 = pinnedCa256.trim(); settings.obfs_password = obfsPassword.trim(); }
     if (id === 'wireguard') { settings.wg_ws = wgWs; settings.awg_enabled = awg; if (awgPort) settings.awg_port = Number(awgPort); }
     if (id === 'mtproto') { settings.sni = sni.trim(); settings.adtag = adtag.trim(); settings.sponsor_channel = sponsorChannel.trim(); }
-    if (id === 'sudoku') { settings.httpmask_mode = httpmaskMode; settings.sudoku_verified = sudokuVerified; }
+    if (id === 'sudoku') { settings.httpmask_mode = httpmaskMode; settings.sudoku_verified = sudokuVerified; settings.sudoku_packed_downlink = sudokuPacked; }
     try { await api.put(`/protocols/${id}`, { enabled, settings, ...settings }); setMsg('✓ ' + t('saved')); onSaved(); }
     catch (e) { setMsg(errMsg(e)); } finally { setBusy(false); }
   };
@@ -103,6 +104,13 @@ function ProtocolCard({ proto, health, onSaved }: { proto: any; health?: any; on
           <button type="button" role="switch" aria-checked={sudokuVerified} onClick={() => setSudokuVerified(!sudokuVerified)}
             className={`w-11 h-6 shrink-0 bolt-cut-sm transition relative ${sudokuVerified ? 'bg-bolt shadow-glow' : 'bg-line'}`}>
             <span className={`absolute top-0.5 w-5 h-5 bolt-cut-sm bg-text shadow transition-all ${sudokuVerified ? 'start-[22px]' : 'start-0.5'}`} />
+          </button>
+        </label>
+        <label className="col-span-2 flex items-center justify-between bg-ink/50 border border-lineSoft hover:border-accent/40 transition bolt-cut px-3 py-2.5 cursor-pointer text-sm">
+          {t('sudokuPacked')}
+          <button type="button" role="switch" aria-checked={sudokuPacked} onClick={() => setSudokuPacked(!sudokuPacked)}
+            className={`w-11 h-6 shrink-0 bolt-cut-sm transition relative ${sudokuPacked ? 'bg-bolt shadow-glow' : 'bg-line'}`}>
+            <span className={`absolute top-0.5 w-5 h-5 bolt-cut-sm bg-text shadow transition-all ${sudokuPacked ? 'start-[22px]' : 'start-0.5'}`} />
           </button>
         </label>
         <p className="col-span-2 text-xs text-warning">{t('sudokuExperimental')}</p>

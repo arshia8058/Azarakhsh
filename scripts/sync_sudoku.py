@@ -82,6 +82,8 @@ def validate_sudoku_config(text):
     mode = ((cfg.get("httpmask") or {}).get("mode") or "")
     if mode not in HTTPMASK_MODES:
         raise ValueError("sudoku httpmask.mode invalid")
+    if not isinstance(cfg.get("enable_pure_downlink"), bool):
+        raise ValueError("sudoku enable_pure_downlink must be bool")
     if cfg.get("padding_min") != 5 or cfg.get("padding_max") != 15:
         raise ValueError("sudoku padding must be 5/15 (short-link parser fixes it)")
     return len(users)

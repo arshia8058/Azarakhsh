@@ -256,7 +256,7 @@ pub fn client_link(protocol: &str, credential: &str, extra: &Value, ctx: &LinkCt
                 if ctx.mtu > 0 { ctx.mtu } else { 1280 },
                 if ctx.keepalive > 0 { ctx.keepalive } else { 25 })
         }
-        "sudoku" => sudoku_link(credential, h, p, ctx.name, "legacy")?,
+        "sudoku" => sudoku_link(credential, h, p, ctx.name, "legacy", true)?,
         "mtproto" => {
             // mtg FakeTLS mode requires secret = ee + 32hex +
             // hex(SNI domain); a bare 32hex secret only works in plain
@@ -576,12 +576,16 @@ pub fn sudoku_user_hash(split_key_hex: &str) -> Result<String, String> {
 }
 
 /// Official sudoku:// short link: base64url(no pad) of the JSON
-/// payload {n,h,p,k,a,e,m,hm?,hd?} (internal/config/shortlink.go in
-/// SUDOKU-ASCII/sudoku). Padding is fixed 5/15 by the link parser,
-/// so the server config uses exactly that. `hm` is omitted for the
-/// legacy default, `hd` set when the mask is off.
+/// payload {n,h,p,k,a,e,m,hm?,hd?,x?} (internal/config/shortlink.go
+/// in SUDOKU-ASCII/sudoku). Padding is fixed 5/15 by the link
+/// parser, so the server config uses exactly that. `hm` is omitted
+/// for the legacy default, `hd` set when the mask is off, and
+/// `x:true` selects the packed (bandwidth-optimized) downlink —
+/// without it the client assumes pure downlink and will not match
+/// a packed server (enable_pure_downlink=false).
 pub fn sudoku_link(split_key: &str, host: &str, port: i64, name: &str,
-                   httpmask_mode: &str) -> Result<String, String> {
+                   httpmask_mode: &str, packed_downlink: bool)
+    -> Result<String, String> {
     if !valid_sudoku_split_key(split_key) {
         return Err("sudoku credential missing/not derived yet".into());
     }
@@ -606,6 +610,9 @@ pub fn sudoku_link(split_key: &str, host: &str, port: i64, name: &str,
     } else if httpmask_mode != "legacy" {
         payload.insert("hm".into(), json!(httpmask_mode));
     }
+    if packed_downlink {
+        payload.insert("x".into(), json!(true));
+    }
     Ok(format!("sudoku://{}",
         URL_SAFE_NO_PAD.encode(Value::Object(payload).to_string())))
 }
@@ -617,7 +624,7 @@ pub fn sudoku_link(split_key: &str, host: &str, port: i64, name: &str,
 /// controller (loopback only) feeds agent stats polling (/users).
 pub fn sudoku_server_config(port: i64, master_public: &str,
                             httpmask_mode: &str, users: &[ServerUser],
-                            controller_secret: &str)
+                            controller_secret: &str, packed_downlink: bool)
     -> Result<Value, String>
 {
     if !(1..=65535).contains(&port) { return Err("invalid port".into()); }
@@ -648,7 +655,10 @@ pub fn sudoku_server_config(port: i64, master_public: &str,
         "padding_min": 5,
         "padding_max": 15,
         "ascii": "prefer_entropy",
-        "enable_pure_downlink": true,
+        // Packed downlink (~1.33x wire) vs pure (~4x): the single
+        // biggest download-speed lever Sudoku offers; uplink stays
+        // pure Sudoku either way (inherent ~4x, see PROTOCOLS.md).
+        "enable_pure_downlink": !packed_downlink,
         "multiplex": "off",
         "httpmask": {
             "disable": httpmask_mode == "off",
@@ -794,12 +804,13 @@ pub fn server_config_with_settings(protocol: &str, port: i64, users: &[ServerUse
             // Official sidecar config; master public + httpmask mode
             // come from protocol settings, controller secret is
             // injected by get_server_config (admin-only) afterwards.
-            let (public, mode) = match ps {
+            let (public, mode, packed) = match ps {
                 Some(ps) => (ps.sudoku_master_public.clone(),
-                             ps.sudoku_httpmask_mode.clone()),
-                None => (String::new(), "legacy".to_string()),
+                             ps.sudoku_httpmask_mode.clone(),
+                             ps.sudoku_packed_downlink),
+                None => (String::new(), "legacy".to_string(), true),
             };
-            sudoku_server_config(port, &public, &mode, users, "")?
+            sudoku_server_config(port, &public, &mode, users, "", packed)?
         }
         _ => return Err(format!("unknown protocol {protocol}")),
     };
@@ -1090,6 +1101,8 @@ pub struct ProtocolSettingsBody {
     pub httpmask_mode: Option<String>,
     /// Sudoku verified gate (admin sets after a real phone test).
     pub sudoku_verified: Option<bool>,
+    /// Sudoku packed downlink toggle (default on).
+    pub sudoku_packed_downlink: Option<bool>,
     /// MTProto shared secret rotation (32 hex); omit = keep.
     pub mtproto_secret: Option<String>,
 }
@@ -1135,6 +1148,8 @@ pub async fn update_protocol(
     let sponsor_channel = pick(nested.sponsor_channel, body.flat.sponsor_channel);
     let httpmask_mode = pick(nested.httpmask_mode, body.flat.httpmask_mode);
     let sudoku_verified = nested.sudoku_verified.or(body.flat.sudoku_verified);
+    let sudoku_packed_downlink =
+        nested.sudoku_packed_downlink.or(body.flat.sudoku_packed_downlink);
     let mtproto_secret = pick(nested.mtproto_secret, body.flat.mtproto_secret);
 
     let sync = (enabled, port, transport.clone(), security.clone(), path.clone(), host.clone(), sni.clone());
@@ -1300,6 +1315,10 @@ pub async fn update_protocol(
         }
         if let Some(v) = sudoku_verified {
             settings::set(&pool, "proto_sudoku_verified",
+                if v { "1" } else { "0" }).await?;
+        }
+        if let Some(v) = sudoku_packed_downlink {
+            settings::set(&pool, "proto_sudoku_packed_downlink",
                 if v { "1" } else { "0" }).await?;
         }
         // Enabling Sudoku creates the master keypair once and derives
@@ -1998,7 +2017,7 @@ mod tests {
         let (master_private, master_public) = sudoku_generate_master();
         let split = sudoku_derive_split_key(&master_private).unwrap();
         for mode in SUDOKU_HTTPMASK_MODES {
-            let link = sudoku_link(&split, "example.org", 8447, "CZ | Sudoku", mode).unwrap();
+            let link = sudoku_link(&split, "example.org", 8447, "CZ | Sudoku", mode, true).unwrap();
             validate_link("sudoku", &link).unwrap();
             assert!(!link.contains(&master_private), "master private in link");
             assert!(!link.contains(&master_public), "master public in link");
@@ -2010,10 +2029,15 @@ mod tests {
             assert_eq!(payload["a"], "entropy");
             if mode == "legacy" { assert!(payload.get("hm").is_none()); }
             if mode == "off" { assert_eq!(payload["hd"], true); }
+            assert_eq!(payload["x"], true, "packed downlink flag missing");
         }
         let users = vec![ServerUser { username: "alice".into(),
             credential: split.clone(), extra: json!({}) }];
-        let cfg = sudoku_server_config(8447, &master_public, "ws", &users, "ctl").unwrap();
+        let cfg = sudoku_server_config(8447, &master_public, "ws", &users, "ctl", true).unwrap();
+        assert_eq!(cfg["enable_pure_downlink"], false,
+            "packed downlink must reach the sidecar config");
+        let pure = sudoku_server_config(8447, &master_public, "ws", &users, "ctl", false).unwrap();
+        assert_eq!(pure["enable_pure_downlink"], true);
         validate_server_config("sudoku", &cfg).unwrap();
         assert_eq!(cfg["key"], master_public);
         assert_eq!(cfg["users"][0]["alias"], "alice");
@@ -2030,7 +2054,12 @@ mod tests {
         bad2.as_object_mut().unwrap().remove("users");
         assert!(validate_server_config("sudoku", &bad2).is_err());
         // Empty credential never becomes a link.
-        assert!(sudoku_link("", "example.org", 8447, "x", "legacy").is_err());
+        assert!(sudoku_link("", "example.org", 8447, "x", "legacy", true).is_err());
+        // Pure-downlink link carries no x flag (absent = pure).
+        let pure_link = sudoku_link(&split, "example.org", 8447, "x", "legacy", false).unwrap();
+        let pure_payload: Value = serde_json::from_slice(
+            &URL_SAFE_NO_PAD.decode(pure_link.trim_start_matches("sudoku://")).unwrap()).unwrap();
+        assert!(pure_payload.get("x").is_none());
     }
 
     #[test]
@@ -2040,6 +2069,7 @@ mod tests {
         assert!(!ps.enabled, "sudoku must default off");
         assert!(!ps.sudoku_verified, "sudoku must default unverified");
         assert_eq!(ps.sudoku_httpmask_mode, "legacy");
+        assert!(ps.sudoku_packed_downlink, "packed downlink defaults on");
         assert_eq!(service_for("sudoku"), Some("vireon-sudoku"));
     }
 }

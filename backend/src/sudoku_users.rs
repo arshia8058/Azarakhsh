@@ -244,7 +244,8 @@ pub async fn public_sub(State(state): State<AppState>, Path(token): Path<String>
         .map_err(|e| ApiError::internal(format!("sudoku key: {e}")))?;
     let name = format!("AZARAKHSH Sudoku · {}", user["name"].as_str().unwrap_or(""));
     let link = protocols::sudoku_link(&key, &host, ps.port, &name,
-        &ps.sudoku_httpmask_mode).map_err(ApiError::internal)?;
+        &ps.sudoku_httpmask_mode, ps.sudoku_packed_downlink)
+        .map_err(ApiError::internal)?;
     let proxies = subformats::parse_links(&[("sudoku".into(), link.clone())]);
     let (body, ctype) = match q.format.as_deref() {
         Some("clash") => (subformats::clash_yaml(&proxies), "text/yaml; charset=utf-8"),
