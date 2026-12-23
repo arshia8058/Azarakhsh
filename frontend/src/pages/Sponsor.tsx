@@ -85,6 +85,14 @@ export default function Sponsor() {
   const [confirm, setConfirm] = useState<null | { msg: string; fn: () => Promise<void> }>(null);
   const [actionError, setActionError] = useState('');
   const [showGuide, setShowGuide] = useState(false);
+  const [genHash, setGenHash] = useState('');
+  // 32-hex Telegram proxy secret from the browser CSPRNG
+  // (16 random bytes). Never Math.random.
+  const generateHash = () => {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    setGenHash([...bytes].map(b => b.toString(16).padStart(2, '0')).join(''));
+  };
   const { data, error, loading, reload } =
     useFetch(async () => api.get('/sponsor-channels'));
   if (loading) return <Spinner />;
@@ -104,6 +112,9 @@ export default function Sponsor() {
     // Empty adtag on edit means "keep the saved one" (it is never
     // shown back); on create it means "not registered yet".
     if (!form.id || form.adtag) body.adtag = form.adtag;
+    // Optional operator secret from the hash generator (create
+    // only); empty keeps the panel auto-generating one.
+    if (!form.id && form.secret) body.secret = form.secret;
     if (form.id) await api.put(`/sponsor-channels/${form.id}`, body);
     else await api.post('/sponsor-channels', body);
     setForm(null);
@@ -128,10 +139,26 @@ export default function Sponsor() {
       <div className="text-primaryText mt-3"><Diagram /></div>
       <div className="flex flex-wrap gap-2 mt-3">
         <button className={btnPrimary}
-          onClick={() => setForm({ name: '', username: '', adtag: '',
+          onClick={() => setForm({ name: '', username: '', adtag: '', secret: '',
             enabled: true, apply_to_all: false })}>{t('sponsorNew')}</button>
         <button className={btnGhost} onClick={() => setShowGuide(!showGuide)}>
           {t('sponsorGuide')}</button>
+      </div>
+    </Card>
+    <Card>
+      <p className="font-extrabold">{t('sponsorHashGen')}</p>
+      <p className="text-sm text-muted leading-relaxed mt-2">{t('sponsorHashGenHint')}</p>
+      {genHash && <div className="flex items-center gap-2 mt-3">
+        <code className="text-sm font-bold break-all flex-1" dir="ltr">{genHash}</code>
+        <CopyBtn text={genHash} small />
+      </div>}
+      <div className="flex flex-wrap gap-2 mt-3">
+        <button className={btnPrimary} onClick={generateHash}>
+          {genHash ? t('sponsorHashRegenerate') : t('sponsorHashGenerate')}</button>
+        {genHash && <button className={btnGhost}
+          onClick={() => setForm({ name: '', username: '', adtag: '',
+            secret: genHash, enabled: true, apply_to_all: false })}>
+          {t('sponsorHashUseNew')}</button>}
       </div>
     </Card>
     {actionError && <ErrorBox error={actionError} />}
@@ -211,6 +238,11 @@ export default function Sponsor() {
         <div><label className={label}>{t('sponsorUsername')}</label>
           <input className={input} dir="ltr" value={form.username}
             onChange={e => setForm({ ...form, username: e.target.value })} /></div>
+        {!form.id && <div><label className={label}>{t('sponsorHashManual')}</label>
+          <input className={input} dir="ltr" value={form.secret ?? ''}
+            placeholder={t('sponsorHashAuto')}
+            onChange={e => setForm({ ...form, secret: e.target.value })} />
+          <p className="text-xs text-muted mt-1">{t('sponsorHashManualHint')}</p></div>}
         <div><label className={label}>{t('adtag')}</label>
           <input className={input} dir="ltr" value={form.adtag}
             placeholder={form.adtag_configured ? '•••••••• (saved)' : ''}

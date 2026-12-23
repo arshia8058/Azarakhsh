@@ -2440,13 +2440,26 @@ async fn sponsor_channels_multi_assign_rotate_delete() {
         Some(json!({"name": "x", "username": "@mychannel",
                     "adtag": "nope"})), c, s).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
-    // Channel without adtag: incomplete, links unchanged.
+    // Manual secret from the hash generator: invalid rejected,
+    // valid stored as-is, duplicate rejected.
     let r = call(&t.app, "POST", "/api/sponsor-channels",
-        Some(json!({"name": "Main", "username": "https://t.me/MyChannel"})),
+        Some(json!({"name": "x", "username": "@mychannel",
+                    "secret": "not-32-hex"})), c, s).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    // Channel without adtag: incomplete, links unchanged.
+    let manual_secret = "12".repeat(16);
+    let r = call(&t.app, "POST", "/api/sponsor-channels",
+        Some(json!({"name": "Main", "username": "https://t.me/MyChannel",
+                    "secret": manual_secret})),
         c, s).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["secret"], manual_secret);
     let ch = r.body["id"].as_i64().unwrap();
-    let ch_secret = r.body["secret"].as_str().unwrap().to_string();
+    let r = call(&t.app, "POST", "/api/sponsor-channels",
+        Some(json!({"name": "Dup", "username": "@dupchannel",
+                    "secret": manual_secret})), c, s).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    let ch_secret = manual_secret.clone();
     assert_eq!(ch_secret.len(), 32);
     let r = call(&t.app, "PUT",
         &format!("/api/sponsor-channels/{ch}/assignments"),

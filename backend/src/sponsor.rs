@@ -250,8 +250,25 @@ pub struct ChannelInput {
     pub username: Option<String>,
     /// "" clears; omit keeps (update) / empty (create).
     pub adtag: Option<String>,
+    /// Create only: optional operator-supplied 32-hex secret (e.g.
+    /// from the in-panel hash generator). Omit/empty = panel
+    /// generates one, exactly as before. Ignored on update (secret
+    /// changes go through rotate-secret so the adtag is cleared).
+    pub secret: Option<String>,
     pub enabled: Option<bool>,
     pub apply_to_all: Option<bool>,
+}
+
+/// Validate an operator-supplied channel secret: exactly 32 hex
+/// chars, not all-zero, normalized to lowercase. Duplicate checks
+/// against other channels / the shared secret happen in create().
+pub fn validate_manual_secret(raw: &str) -> ApiResult<String> {
+    let secret = raw.trim().to_ascii_lowercase();
+    if !settings::valid_mtproto_secret(&secret) || secret.chars().all(|c| c == '0') {
+        return Err(ApiError::bad(
+            "secret must be exactly 32 hex chars (use the hash generator)"));
+    }
+    Ok(secret)
 }
 
 fn validate_input(name: &str, username_raw: &str, adtag: &str)
@@ -335,7 +352,25 @@ pub async fn create(State(state): State<AppState>,
     let (username, adtag) = validate_input(
         &name, &input.username.unwrap_or_default(),
         &input.adtag.unwrap_or_default())?;
-    let secret = random_hex(16);
+    ensure_legacy_import(&pool).await?;
+    let secret = match input.secret.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => {
+            let secret = validate_manual_secret(raw)?;
+            // A duplicate secret would merge two telemt groups into
+            // one (and one @MTProxybot registration); the shared
+            // default secret is reserved for non-sponsor users.
+            let map = settings::get_all(&pool).await;
+            let shared = settings::protocol_settings(&map, "mtproto").mtproto_secret;
+            if secret == shared.to_ascii_lowercase()
+                || load_channels(&pool).await?.iter()
+                    .any(|c| c.secret.to_ascii_lowercase() == secret) {
+                return Err(ApiError::bad(
+                    "secret already in use by another channel or the default proxy"));
+            }
+            secret
+        }
+        _ => random_hex(16),
+    };
     let at = now();
     let id = sqlx::query(
         "INSERT INTO sponsor_channels(name,username,secret_encrypted,adtag_encrypted,\
@@ -476,6 +511,16 @@ mod tests {
         assert_eq!(normalize_username("https://t.me/+invitehash"), None);
         assert_eq!(normalize_username("bad-name!"), None);
         assert_eq!(normalize_username("1channel"), None);
+    }
+
+    #[test]
+    fn manual_secret_validation() {
+        assert_eq!(validate_manual_secret(&"AB".repeat(16)).unwrap(),
+                   "ab".repeat(16));
+        assert!(validate_manual_secret("abc").is_err());
+        assert!(validate_manual_secret(&"zz".repeat(16)).is_err());
+        assert!(validate_manual_secret(&"0".repeat(32)).is_err());
+        assert!(validate_manual_secret(&"a".repeat(33)).is_err());
     }
 
     #[test]
