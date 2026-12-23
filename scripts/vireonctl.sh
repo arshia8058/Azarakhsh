@@ -255,14 +255,20 @@ resolve_update_sources() {
         fi
         mkdir -p "${TMP_WORK}/release"
         tar -xzf "${tarball}" -C "${TMP_WORK}/release"
-        if [[ -f "${TMP_WORK}/release/vireon" ]]; then
+        # Official release tarballs use app/vireon + app/frontend (the same
+        # layout the in-panel updater expects); accept the older flat layouts too.
+        if [[ -f "${TMP_WORK}/release/app/vireon" ]]; then
+            SRC_BINARY="${TMP_WORK}/release/app/vireon"
+        elif [[ -f "${TMP_WORK}/release/vireon" ]]; then
             SRC_BINARY="${TMP_WORK}/release/vireon"
         elif [[ -f "${TMP_WORK}/release/bin/vireon" ]]; then
             SRC_BINARY="${TMP_WORK}/release/bin/vireon"
         else
             die "Release tarball does not contain a 'vireon' binary."
         fi
-        if [[ -d "${TMP_WORK}/release/frontend" ]]; then
+        if [[ -d "${TMP_WORK}/release/app/frontend" ]]; then
+            SRC_FRONTEND="${TMP_WORK}/release/app/frontend"
+        elif [[ -d "${TMP_WORK}/release/frontend" ]]; then
             SRC_FRONTEND="${TMP_WORK}/release/frontend"
         fi
     elif [[ -n "${VIREON_BINARY_PATH:-}" ]]; then

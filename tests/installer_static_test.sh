@@ -94,6 +94,10 @@ assert_contains "${INSTALL_SH}" "VIREON_ENABLED_PORTS" "install.sh: only enabled
 assert_contains "${INSTALL_SH}" "/healthz" "install.sh: health check"
 assert_contains "${INSTALL_SH}" "Username:" "install.sh: prints initial login info"
 assert_contains "${INSTALL_SH}" "Keeping existing config" "install.sh: idempotent config handling"
+assert_contains "${INSTALL_SH}" "release/app/vireon" "install.sh: official app/ release layout"
+assert_contains "${INSTALL_SH}" "release/app/frontend" "install.sh: official app/frontend layout"
+assert_contains "${CTL_SH}" "release/app/vireon" "vireonctl: official app/ release layout"
+assert_contains "${CTL_SH}" "release/app/frontend" "vireonctl: official app/frontend layout"
 
 # --- systemd hardening (unit file AND the installer's embedded copy) ----------
 for directive in \
