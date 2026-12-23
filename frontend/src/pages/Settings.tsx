@@ -19,6 +19,10 @@ export default function Settings() {
   const { t, lang, setLang } = useI18n();
   const { data, error, loading, reload } = useFetch(async () => unwrap(await api.get('/settings')));
   const [host, setHost] = useState('');
+  const [entryMode, setEntryMode] = useState('legacy');
+  const [entryIp, setEntryIp] = useState('');
+  const [entryDomain, setEntryDomain] = useState('');
+  const [entryPort, setEntryPort] = useState('443');
   const [ports, setPorts] = useState<Record<string, string>>({});
   const [tgToken, setTgToken] = useState('');
   const [tgChat, setTgChat] = useState('');
@@ -41,6 +45,10 @@ export default function Settings() {
     if (!data) return;
     const d = data.settings ?? data;
     setHost(String(pick(d, 'server_host', 'host', 'domain') ?? ''));
+    setEntryMode(String(d.entry_mode ?? 'legacy'));
+    setEntryIp(String(d.entry_public_ip ?? ''));
+    setEntryDomain(String(d.entry_domain ?? ''));
+    setEntryPort(String(d.entry_port ?? 443));
     const p: Record<string, string> = {};
     for (const [k] of PORT_FIELDS) {
       const v = pick(d, k) ?? d.ports?.[k.replace('_port', '')] ?? d.ports?.[k];
@@ -68,7 +76,7 @@ export default function Settings() {
     setBusy(true); setMsg('');
     const body: any = { server_host: host, host, language: lang, telegram_chat_id: tgChat, tls_cert_path: tlsPath,
       timezone, panel_https: panelHttps, data_retention_days: Number(retentionDays || 0),
-      update_url: updateUrl, notifications };
+      update_url: updateUrl, notifications, entry_mode: entryMode, entry_public_ip: entryIp, entry_domain: entryDomain, entry_port: Number(entryPort || 443) };
     for (const [k] of PORT_FIELDS) if (ports[k]) body[k] = Number(ports[k]);
     if (tgToken) body.telegram_bot_token = tgToken;
     try { await api.put('/settings', body); setMsg('✓ ' + t('saved')); setTgToken(''); reload(); }
@@ -120,6 +128,20 @@ export default function Settings() {
       <h3 className="font-bold mb-4">{t('general')}</h3>
       <label className={label}>{t('host')}</label>
       <input className={input} value={host} onChange={e => setHost(e.target.value)} dir="ltr" placeholder="example.com" />
+      <h4 className="font-bold mt-6 mb-2">{lang === 'fa' ? 'حالت ورودی' : 'Entry mode'}</h4>
+      <div className="flex gap-2 flex-wrap">
+        {[['legacy', lang === 'fa' ? 'فعلی' : 'Legacy'], ['ip', lang === 'fa' ? 'بدون دامنه (IP)' : 'IP Mode'], ['domain', lang === 'fa' ? 'با دامنه' : 'Domain Mode']].map(([v, l]) =>
+          <button key={v} type="button" className={entryMode === v ? btnPrimary : btnGhost} onClick={() => setEntryMode(v)}>{l}</button>)}
+      </div>
+      <p className="text-xs text-muted mt-2">{lang === 'fa'
+        ? 'تغییر حالت کانفیگ‌های قبلی را خراب نمی‌کند؛ فقط پیش‌فرض اینباندهای جدید عوض می‌شود. در حالت IP همه ترنسپورت‌های HTTP روی یک پورت ورودی‌اند (بدون TLS).'
+        : 'Switching never rewrites existing configs; it only sets defaults for new inbounds. IP Mode shares one entry port for HTTP transports (no TLS).'}</p>
+      {entryMode === 'ip' && <><label className={`${label} mt-3`}>{lang === 'fa' ? 'IP عمومی سرور' : 'Public server IP'}</label>
+        <input className={input} value={entryIp} onChange={e => setEntryIp(e.target.value)} dir="ltr" placeholder="203.0.113.10" /></>}
+      {entryMode === 'domain' && <><label className={`${label} mt-3`}>{lang === 'fa' ? 'دامنه ورودی' : 'Entry domain'}</label>
+        <input className={input} value={entryDomain} onChange={e => setEntryDomain(e.target.value)} dir="ltr" placeholder="vpn.example.com" /></>}
+      {entryMode !== 'legacy' && <><label className={`${label} mt-3`}>{lang === 'fa' ? 'پورت ورودی اصلی' : 'Main entry port'}</label>
+        <input className={input} type="number" min="1" max="65535" value={entryPort} onChange={e => setEntryPort(e.target.value)} dir="ltr" /></>}
       <label className={`${label} mt-4`}>{t('language')}</label>
       <select className={input} value={lang} onChange={e => setLang(e.target.value as Lang)}>
         <option value="fa">فارسی</option><option value="en">English</option>

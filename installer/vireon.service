@@ -1,5 +1,5 @@
 [Unit]
-Description=ADRAKHSH panel
+Description=AZARAKHSH panel
 After=network-online.target
 Wants=network-online.target
 

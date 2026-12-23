@@ -257,7 +257,7 @@ async fn subscription_output_revoke_rotate() {
     assert_eq!(r.status, StatusCode::OK);
     assert!(r.headers.contains_key("subscription-userinfo"));
     for needle in ["proxies:", "type: vless", "type: vmess", "type: trojan",
-                   "type: ss", "proxy-groups:", "MATCH,ADRAKHSH"] {
+                   "type: ss", "proxy-groups:", "MATCH,AZARAKHSH"] {
         assert!(r.text.contains(needle), "clash missing {needle}:\n{}", r.text);
     }
     let r = call(&t.app, "GET", &format!("/sub/{token}?format=singbox"), None, None, None).await;
@@ -951,7 +951,7 @@ async fn subscription_page_negotiation_and_geo_naming() {
     let r = call(&t.app, "GET", &format!("/sub/{token}/wireguard.conf"), None, None, None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert!(r.headers.get("content-disposition").unwrap().to_str().unwrap()
-        .contains("adrakhsh-sara.conf"));
+        .contains("azarakhsh-sara.conf"));
     for needle in ["[Interface]", "PrivateKey = ", "Address = 10.66.0.",
                    "DNS = 1.1.1.1", "MTU = 1280", "[Peer]", "PublicKey = ",
                    "Endpoint = ", "AllowedIPs = 0.0.0.0/0",

@@ -1,4 +1,4 @@
-# ADRAKHSH single-port direct front (example template).
+# AZARAKHSH single-port direct front (example template).
 #
 # All domain-mode transports (ws / httpupgrade / grpc / xhttp /
 # Shadowsocks-WS) share ONE allocated TCP port on the owner's own

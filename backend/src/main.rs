@@ -1,4 +1,4 @@
-//! ADRAKHSH panel binary. CLI contract: docs/INSTALL.md.
+//! AZARAKHSH panel binary. CLI contract: docs/INSTALL.md.
 //!   vireon serve        [--config PATH]   (also: no arguments)
 //!   vireon migrate      [--config PATH]
 //!   vireon create-admin [--config PATH] --username NAME
@@ -50,7 +50,7 @@ fn load(config: Option<PathBuf>) -> Result<Config, i32> {
 async fn run(cmd: Command) -> i32 {
     match cmd {
         Command::Version => {
-            println!("ADRAKHSH {}", vireon::VERSION);
+            println!("AZARAKHSH {}", vireon::VERSION);
             0
         }
         Command::Help => {
@@ -185,7 +185,7 @@ async fn serve(cfg: Config) -> i32 {
             return 1;
         }
     };
-    tracing::info!("ADRAKHSH {} listening on {bind}", vireon::VERSION);
+    tracing::info!("AZARAKHSH {} listening on {bind}", vireon::VERSION);
     let shutdown = async {
         let ctrl_c = tokio::signal::ctrl_c();
         #[cfg(unix)]

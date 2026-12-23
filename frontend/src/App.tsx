@@ -159,7 +159,7 @@ export default function App() {
         {shownRoute === 'audit' && <Audit />}
         {shownRoute === 'settings' && <Settings />}
       </main>
-      <footer className="px-4 sm:px-6 pb-6 text-center text-xs text-muted">آدرخش · <span dir="ltr">ADRAKHSH Panel</span></footer>
+      <footer className="px-4 sm:px-6 pb-6 text-center text-xs text-muted">آذرخش · <span dir="ltr">AZARAKHSH Panel</span></footer>
     </div>
   </div>;
 }

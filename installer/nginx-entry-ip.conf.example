@@ -1,0 +1,35 @@
+# AZARAKHSH IP Mode entry listener — single public IPv4, ONE entry
+# port, no domain / DNS / Cloudflare / TLS certificate.
+#
+# How it works: every IP-mode inbound (VLESS/VMess/Trojan over
+# ws/xhttp/httpupgrade/grpc, Shadowsocks over ws) shares this one
+# TCP port and is distinguished by its neutral path. The panel
+# generates the location blocks (GET /api/inbounds/nginx, applied by
+# scripts/sync_nginx_routes.py); this server block only listens and
+# includes them. Unknown paths fall to the decoy/404 fallback.
+# NEVER add a panel/admin location here.
+#
+# Honest limits (docs/ENTRY.md): plain HTTP entry — VMess and
+# Shadowsocks payloads stay AEAD-encrypted, VLESS/Trojan over
+# ws/none are NOT encrypted. WireGuard can reuse this port number
+# over UDP; AmneziaWG/Sudoku/direct Shadowsocks need their own
+# ports; MTProto can share via the stream SNI split
+# (installer/nginx-front-stream.conf.example).
+#
+# Replace 443 with your entry port if different. Binding <1024
+# needs root or CAP_NET_BIND_SERVICE (nginx master runs as root).
+
+server {
+    listen 443;
+    server_name _;
+    server_tokens off;
+
+    # Generated IP/domain inbound routes (path -> loopback core).
+    include /opt/vireon/nginx/vireon-routes.conf;
+
+    # Decoy fallback for probes / unknown paths.
+    location / {
+        root /opt/vireon/decoy;
+        try_files $uri $uri/ =404;
+    }
+}

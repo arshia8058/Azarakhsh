@@ -1,4 +1,4 @@
-# ADRAKHSH MTProto-shared front (example template) - nginx STREAM context.
+# AZARAKHSH MTProto-shared front (example template) - nginx STREAM context.
 #
 # WHY THIS EXISTS (measured live 2026-12-22): on some hosts (Altare)
 # the primary allocated port does NOT pass raw TCP from outside, so

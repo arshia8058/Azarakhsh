@@ -16,7 +16,7 @@
 //!      restart (VIREON_UPDATE_RESTART_CMD, else systemctl, else
 //!      re-exec self).
 //!
-//! Env: VIREON_UPDATE_REPO (default arshia8058/Vireon),
+//! Env: VIREON_UPDATE_REPO (default arshia8058/Azarakhsh, legacy fallback arshia8058/Vireon),
 //! VIREON_UPDATE_BRANCH (default clean), VIREON_COMMIT (build commit
 //! shown in UI), VIREON_UPDATE_RESTART_CMD, VIREON_GITHUB_TOKEN
 //! (optional, private repos / rate limits; never logged).
@@ -60,10 +60,10 @@ impl Job {
 
 pub fn repo() -> String {
     let r = std::env::var("VIREON_UPDATE_REPO")
-        .or_else(|_| std::env::var("ADRAKHSH_UPDATE_REPO"))
-        .unwrap_or_else(|_| "arshia8058/Vireon".into());
+        .or_else(|_| std::env::var("AZARAKHSH_UPDATE_REPO"))
+        .unwrap_or_else(|_| "arshia8058/Azarakhsh".into());
     let r = r.trim().trim_matches('/').to_string();
-    if valid_repo(&r) { r } else { "arshia8058/Vireon".into() }
+    if valid_repo(&r) { r } else { "arshia8058/Azarakhsh".into() }
 }
 pub fn valid_repo(r: &str) -> bool {
     let mut it = r.split('/');
@@ -79,9 +79,9 @@ fn branch() -> String {
     else { "clean".into() }
 }
 pub fn current_commit() -> Option<String> {
-    std::env::var("VIREON_COMMIT").or_else(|_| std::env::var("ADRAKHSH_COMMIT")).ok()
+    std::env::var("VIREON_COMMIT").or_else(|_| std::env::var("AZARAKHSH_COMMIT")).ok()
         .map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
-        .or_else(|| option_env!("ADRAKHSH_COMMIT").map(|s| s.to_string()))
+        .or_else(|| option_env!("AZARAKHSH_COMMIT").map(|s| s.to_string()))
 }
 
 /// Parse "v1.2.3" / "1.2" into comparable tuple.
@@ -99,7 +99,7 @@ pub fn update_available(latest: &str, current: &str) -> Option<bool> {
 }
 
 /// Pick (tarball, checksum) assets from a GitHub release JSON.
-/// Tarball: *.tar.gz preferring adrakhsh/vireon in the name.
+/// Tarball: *.tar.gz preferring azarakhsh/vireon in the name.
 /// Checksum: SHA256SUMS*, *.sha256, checksums*.
 pub fn pick_assets(release: &Value) -> (Option<Value>, Option<Value>) {
     let assets = release["assets"].as_array().cloned().unwrap_or_default();
@@ -108,7 +108,7 @@ pub fn pick_assets(release: &Value) -> (Option<Value>, Option<Value>) {
         .filter(|a| name(a).ends_with(".tar.gz") || name(a).ends_with(".tgz")).collect();
     tarballs.sort_by_key(|a| {
         let n = name(a);
-        if n.contains("adrakhsh") { 0 } else if n.contains("vireon") { 1 } else { 2 }
+        if n.contains("azarakhsh") { 0 } else if n.contains("adrakhsh") { 1 } else if n.contains("vireon") { 2 } else { 3 }
     });
     let tarball = tarballs.first().map(|a| (*a).clone());
     let checksum = assets.iter().find(|a| {
@@ -143,7 +143,7 @@ pub fn safe_tar_entry(entry: &str) -> bool {
 fn gh_client() -> Result<reqwest::Client, String> {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(reqwest::header::USER_AGENT,
-        "ADRAKHSH-Panel-Updater".parse().unwrap());
+        "AZARAKHSH-Panel-Updater".parse().unwrap());
     headers.insert(reqwest::header::ACCEPT,
         "application/vnd.github+json".parse().unwrap());
     if let Ok(tok) = std::env::var("VIREON_GITHUB_TOKEN") {
@@ -166,8 +166,31 @@ async fn gh_get(client: &reqwest::Client, url: &str) -> Result<(u16, Value), Str
 }
 
 /// Real check against GitHub. Pure-ish: network only, no state.
+/// Primary repo (Azarakhsh after rename) + legacy fallback until
+/// the GitHub repo rename lands; GitHub redirects renamed repos,
+/// but a not-yet-renamed repo 404s under the new name.
+pub fn repo_candidates() -> Vec<String> {
+    let primary = repo();
+    let mut out = vec![primary.clone()];
+    for legacy in ["arshia8058/Vireon"] {
+        if primary != legacy { out.push(legacy.into()); }
+    }
+    out
+}
+
 pub async fn check_github() -> Result<Value, String> {
-    let repo = repo();
+    let mut last_err = String::new();
+    for repo in repo_candidates() {
+        match check_github_repo(&repo).await {
+            Ok(v) => return Ok(v),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+async fn check_github_repo(repo: &str) -> Result<Value, String> {
+    let repo = repo.to_string();
     let client = gh_client()?;
     let (status, rel) = gh_get(&client,
         &format!("https://api.github.com/repos/{repo}/releases/latest")).await?;
@@ -392,7 +415,7 @@ async fn run_update(state: AppState) -> Result<(), String> {
 fn find_payload(stage: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
     let candidates = [
         stage.join("app/vireon"), stage.join("vireon"),
-        stage.join("bin/vireon"), stage.join("app/adrakhsh"),
+        stage.join("bin/vireon"), stage.join("app/azarakhsh"),
     ];
     let bin = candidates.into_iter().find(|p| p.is_file())?;
     let front = [stage.join("app/frontend"), stage.join("frontend")]
@@ -537,7 +560,7 @@ mod tests {
     use super::*;
     #[test]
     fn repo_validation() {
-        assert!(valid_repo("arshia8058/Vireon"));
+        assert!(valid_repo("arshia8058/Azarakhsh"));
         assert!(!valid_repo("a/b/c"));
         assert!(!valid_repo("../etc"));
         assert!(!valid_repo("a b/c"));
@@ -553,15 +576,15 @@ mod tests {
     fn assets_and_hash() {
         let rel = json!({"assets": [
             {"name": "notes.txt", "browser_download_url": "https://x/n"},
-            {"name": "adrakhsh-v0.2.0.tar.gz", "browser_download_url": "https://x/a", "size": 10},
+            {"name": "azarakhsh-v0.2.0.tar.gz", "browser_download_url": "https://x/a", "size": 10},
             {"name": "SHA256SUMS", "browser_download_url": "https://x/s"},
         ]});
         let (t, c) = pick_assets(&rel);
-        assert_eq!(t.unwrap()["name"], "adrakhsh-v0.2.0.tar.gz");
+        assert_eq!(t.unwrap()["name"], "azarakhsh-v0.2.0.tar.gz");
         assert_eq!(c.unwrap()["name"], "SHA256SUMS");
         let h = "a".repeat(64);
-        assert_eq!(expected_hash(&format!("{h}  adrakhsh-v0.2.0.tar.gz\n"),
-            "adrakhsh-v0.2.0.tar.gz"), Some(h.clone()));
+        assert_eq!(expected_hash(&format!("{h}  azarakhsh-v0.2.0.tar.gz\n"),
+            "azarakhsh-v0.2.0.tar.gz"), Some(h.clone()));
         assert_eq!(expected_hash(&h, "other.tar.gz"), Some(h));
         assert_eq!(expected_hash("nope", "x"), None);
     }

@@ -286,8 +286,13 @@ pub async fn request_log(State(state): State<crate::AppState>, req: Request, nex
         duration_ms: Some(duration_ms),
         ..Default::default()
     };
-    let pool = state.pool().await;
-    log_entry(&pool, &entry).await;
+    // Weak-VPS write amplification: successful GET polls (dashboard,
+    // users, heartbeat reads, subscription fetches) are not DB-logged;
+    // mutations and every WARN/ERROR still are.
+    if !(entry.method == "GET" && status.is_success()) {
+        let pool = state.pool().await;
+        log_entry(&pool, &entry).await;
+    }
     if let Ok(v) = request_id.parse() {
         resp.headers_mut().insert("x-request-id", v);
     }

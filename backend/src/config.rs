@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 pub const USAGE: &str = "\
-ADRAKHSH — panel backend
+AZARAKHSH — panel backend
 
 USAGE:
     vireon [--version | --help]
@@ -416,7 +416,7 @@ mod tests {
     }
 
     const INSTALLER_TOML: &str = "\
-# ADRAKHSH panel configuration. Created by installer/install.sh.
+# AZARAKHSH panel configuration. Created by installer/install.sh.
 [panel]
 bind = \"0.0.0.0\"
 port = 8080

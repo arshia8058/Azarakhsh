@@ -60,7 +60,7 @@ pub async fn notify_event(state: &AppState, event: &str, text: String) -> bool {
     let chat_id = settings::get(&pool, "telegram_chat_id").await;
     if token.is_empty() || chat_id.is_empty() { return true; }
     let event = event.to_string();
-    let text = format!("🟢 آدرخش (ADRAKHSH)\n{text}");
+    let text = format!("🟢 آذرخش (AZARAKHSH)\n{text}");
     tokio::spawn(async move {
         if let Err(e) = send_message(&token, &chat_id, &text).await {
             // e is already token-free (sanitize_error); redact again
@@ -88,7 +88,7 @@ pub async fn test_send(
     if token.is_empty() || chat_id.is_empty() {
         return Err(ApiError::bad("telegram token/chat_id not configured"));
     }
-    let text = body.text.unwrap_or_else(|| "✅ پیام آزمایشی آدرخش".into());
+    let text = body.text.unwrap_or_else(|| "✅ پیام آزمایشی آذرخش".into());
     if let Err(e) = send_message(&token, &chat_id, &text).await {
         let e = sanitize_error(&token, &e);
         audit::log_event(&pool, "ERROR", "telegram", "", "", &ctx.username,

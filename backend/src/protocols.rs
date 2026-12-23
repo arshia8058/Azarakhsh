@@ -137,8 +137,12 @@ pub fn client_link(protocol: &str, credential: &str, extra: &Value, ctx: &LinkCt
     // CDN front (VIREON_FRONT_DOMAIN on :443): packet-up. Direct
     // front (VIREON_FRONT_PORT != 443) or no front: auto.
     let mode_q = if transport == "xhttp" {
+        // IP entry / IP front value is never a CDN front.
         let front = std::env::var("VIREON_FRONT_DOMAIN")
-            .map(|v| !v.trim().is_empty()).unwrap_or(false);
+            .map(|v| { let v = v.trim();
+                !v.is_empty() && v.parse::<std::net::IpAddr>().is_err() })
+            .unwrap_or(false)
+            && ctx.host.parse::<std::net::IpAddr>().is_err();
         match xhttp_link_mode(front, crate::inbounds::front_port()) {
             "packet-up" => "&mode=packet-up",
             _ => "&mode=auto",
@@ -272,7 +276,7 @@ pub fn wireguard_client_config(credential: &str, extra: &Value, ctx: &LinkCtx) -
     // on some ISPs. With wg_ws on, run a local wstunnel client and
     // point Endpoint at it; the server WS endpoint forwards to WG.
     let ws_note = if ctx.wg_ws {
-        format!("# ADRAKHSH WG-over-WebSocket enabled: wstunnel client -L udp://127.0.0.1:{}:{}:{} wss://{}/{} \n# then set Endpoint = 127.0.0.1:{} below.\n",
+        format!("# AZARAKHSH WG-over-WebSocket enabled: wstunnel client -L udp://127.0.0.1:{}:{}:{} wss://{}/{} \n# then set Endpoint = 127.0.0.1:{} below.\n",
             ctx.port, ctx.host, ctx.port, ctx.host,
             if ctx.path.is_empty() { "wg-ws" } else { ctx.path.trim_start_matches('/') }, ctx.port)
     } else { String::new() };
@@ -1280,7 +1284,7 @@ pub async fn update_protocol(
     // settings so links reflect either UI.
     if crate::inbounds::INBOUND_PROTOCOLS.contains(&protocol.as_str()) {
         let (en, port, transport, security, path, host, sni) = sync;
-        let _ = sqlx::query("UPDATE inbounds SET enabled=COALESCE(?,enabled),port=COALESCE(?,port),transport=COALESCE(NULLIF(?,''),transport),security=COALESCE(NULLIF(?,''),security),path=COALESCE(?,path),host=COALESCE(?,host),sni=COALESCE(?,sni),updated_at=? WHERE id=(SELECT MIN(id) FROM inbounds WHERE protocol=?)")
+        let _ = sqlx::query("UPDATE inbounds SET enabled=COALESCE(?,enabled),port=COALESCE(?,port),transport=COALESCE(NULLIF(?,''),transport),security=COALESCE(NULLIF(?,''),security),path=COALESCE(?,path),host=COALESCE(?,host),sni=COALESCE(?,sni),updated_at=? WHERE id=(SELECT MIN(id) FROM inbounds WHERE protocol=? AND extra_json NOT LIKE '%\"mode\":\"ip\"%' AND extra_json NOT LIKE '%\"mode\": \"ip\"%' AND extra_json NOT LIKE '%\"mode\":\"domain\"%' AND extra_json NOT LIKE '%\"mode\": \"domain\"%')")
             .bind(en.map(|v| if v {1} else {0})).bind(port).bind(transport).bind(security)
             .bind(path).bind(host).bind(sni).bind(crate::now()).bind(&protocol)
             .execute(&pool).await;

@@ -12,7 +12,8 @@ const DOMAIN_TRANSPORTS = ['ws', 'xhttp', 'httpupgrade', 'grpc'];
 // may lack extra.mode/public_port): always shown/served on the front
 // port (VIREON_FRONT_PORT from the API, default 443; legacy 443 rows
 // still count).
-const isDomainInbound = (ib: any, frontPort = 443) => DOMAIN_TRANSPORTS.includes(ib?.transport) && (
+const isIpInbound = (ib: any) => DOMAIN_TRANSPORTS.includes(ib?.transport) && ib?.extra?.mode === 'ip';
+const isDomainInbound = (ib: any, frontPort = 443) => !isIpInbound(ib) && DOMAIN_TRANSPORTS.includes(ib?.transport) && (
   ib?.extra?.mode === 'domain' || ib?.extra?.bridge === true ||
   ib?.extra?.tls_mode === 'proxy' || Number(ib?.extra?.public_port) === 443 ||
   Number(ib?.extra?.public_port) === frontPort ||
@@ -41,9 +42,13 @@ export default function Inbounds() {
     const extra = { ...(form.extra ?? {}) };
     if (extra.public_port === '' || extra.public_port == null) delete extra.public_port;
     else extra.public_port = Number(extra.public_port);
-    const isDomain = form.mode === 'domain' || isDomainInbound(form, frontPort);
+    const isIp = form.mode === 'ip' || isIpInbound(form);
+    const isDomain = !isIp && (form.mode === 'domain' || isDomainInbound(form, frontPort));
     const body: any = { ...form, extra };
-    if (isDomain) {
+    if (isIp) {
+      body.mode = 'ip'; body.security = 'none';
+      if (!form.id) { delete body.port; delete body.path; delete body.tag; }
+    } else if (isDomain) {
       // Domain mode: panel auto-assigns internal port/path/host/SNI.
       body.mode = 'domain'; body.security = 'tls';
       if (!form.id) { delete body.port; delete body.path; delete body.host; delete body.sni; delete body.tag; }
@@ -80,7 +85,7 @@ export default function Inbounds() {
         <tbody>{items.map((ib: any) => <tr key={ib.id} className="border-t border-line">
           <td className="p-2 font-mono" dir="ltr">{ib.tag}</td>
           <td className="p-2">{ib.protocol}</td><td className="p-2">{ib.transport}</td>
-          <td className="p-2">{ib.security}</td><td className="p-2">{isDomainInbound(ib, frontPort) ? <span dir="ltr">{(ib.extra?.public_host || ib.host || data?.domain || '')}:{frontPort}</span> : ib.port}</td>
+          <td className="p-2">{ib.security}</td><td className="p-2">{isIpInbound(ib) ? <span dir="ltr">{ib.extra?.public_host || ib.host}:{ib.extra?.public_port}</span> : isDomainInbound(ib, frontPort) ? <span dir="ltr">{(ib.extra?.public_host || ib.host || data?.domain || '')}:{frontPort}</span> : ib.port}</td>
           <td className="p-2"><Badge value={ib.enabled ? 'enabled' : 'disabled'} /></td>
           <td className="p-2"><div className="flex gap-1.5">
             <button className={btnGhost} onClick={() => setForm({ ...ib })}>{t('edit')}</button>
@@ -91,20 +96,21 @@ export default function Inbounds() {
     </Card>
     {form && <Modal title={t('inbounds')} onClose={() => setForm(null)}>
       {(() => { const isNew = !form.id;
-        const isDomain = form.mode === 'domain' || isDomainInbound(form, frontPort);
+        const isIp = form.mode === 'ip' || isIpInbound(form);
+        const isDomain = isIp || form.mode === 'domain' || isDomainInbound(form, frontPort);
         const transports = isDomain
           ? (form.protocol === 'shadowsocks' ? ['ws'] : DOMAIN_TRANSPORTS)
           : TRANSPORTS;
         return <div className="grid sm:grid-cols-2 gap-3">
         {isNew && <div className="sm:col-span-2">
-          <div className="grid grid-cols-2 gap-2">
-            {(['domain', 'direct'] as const).map(m =>
+          <div className="grid grid-cols-3 gap-2">
+            {(['domain', 'ip', 'direct'] as const).map(m =>
               <button type="button" key={m}
                 className={`border rounded-xl px-3 py-2.5 text-sm cursor-pointer transition ${form.mode === m ? 'border-primary/60 text-primaryText bg-primary/10' : 'border-line text-muted'}`}
                 onClick={() => setForm((f: any) => ({ ...f, mode: m,
-                  transport: m === 'domain' && !DOMAIN_TRANSPORTS.includes(f.transport) ? 'ws' : f.transport,
-                  security: m === 'domain' ? 'tls' : f.security }))}>
-                {m === 'domain' ? `${t('inboundModeDomain')} (${frontPort})` : t('inboundModeDirect')}
+                  transport: m !== 'direct' && !DOMAIN_TRANSPORTS.includes(f.transport) ? 'ws' : f.transport,
+                  security: m === 'domain' ? 'tls' : m === 'ip' ? 'none' : f.security }))}>
+                {m === 'domain' ? `${t('inboundModeDomain')} (${frontPort})` : m === 'ip' ? `IP (${data?.entry_port ?? 443})` : t('inboundModeDirect')}
               </button>)}
           </div>
           <p className="text-[11px] text-muted mt-1">{isDomain ? t('inboundDomainHint') : t('inboundDirectHint')}</p>

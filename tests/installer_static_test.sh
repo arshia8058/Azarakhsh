@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Static tests for the ADRAKHSH installer, vireonctl, systemd unit and docs.
+# Static tests for the AZARAKHSH installer, vireonctl, systemd unit and docs.
 #
 # STATIC ONLY: this script never runs the installer, never starts a service
 # and never installs anything. It only parses shell syntax (bash -n),

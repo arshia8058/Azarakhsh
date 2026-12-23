@@ -161,7 +161,7 @@ where S: AsyncReadExt + AsyncWriteExt + Unpin {
     let start = Instant::now();
     let req = format!(
         "GET /__down?bytes={bytes} HTTP/1.0\r\nHost: {host}\r\n\
-         User-Agent: ADRAKHSH-SpeedTest\r\nConnection: close\r\n\r\n");
+         User-Agent: AZARAKHSH-SpeedTest\r\nConnection: close\r\n\r\n");
     tokio::time::timeout(Duration::from_secs(5), stream.write_all(req.as_bytes()))
         .await.map_err(|_| "write timeout".to_string())?
         .map_err(|e| format!("write failed: {e}"))?;

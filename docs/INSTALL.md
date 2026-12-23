@@ -1,4 +1,4 @@
-# نصب ADRAKHSH — Install Guide
+# نصب AZARAKHSH — Install Guide
 
 > وضعیت صادقانه: نصب‌کننده و ابزار مدیریت آماده و به‌صورت استاتیک تست شده‌اند
 > (`bash -n` + تست‌های grep در `tests/installer_static_test.sh`). نصب واقعی روی

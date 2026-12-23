@@ -125,8 +125,22 @@ pub fn cdn_front(front_domain: &str, front_port: i64) -> bool {
 /// internal 11001..=11999 port all mean domain topology. A direct
 /// allocated-port inbound (e.g. SS ws on 25235 with no domain
 /// markers) matches none.
+/// IP Mode inbound: self-describing row (extra.mode="ip",
+/// public_host=<IPv4>, public_port=<entry port>) served plain-HTTP
+/// behind the single entry listener, path-routed like domain mode
+/// but with NO domain/TLS/Cloudflare. Existing domain/direct rows
+/// are untouched by IP mode.
+pub fn is_ip_inbound(ib: &Inbound) -> bool {
+    DOMAIN_TRANSPORTS.contains(&ib.transport.as_str())
+        && ib.extra_str("mode") == "ip" && !ib.path.is_empty()
+}
+/// Any path-routed front inbound (domain TLS front or IP entry).
+pub fn is_front_inbound(ib: &Inbound) -> bool {
+    is_ip_inbound(ib) || is_domain_inbound(ib)
+}
 pub fn is_domain_inbound_with(ib: &Inbound, front_port: i64) -> bool {
     if !DOMAIN_TRANSPORTS.contains(&ib.transport.as_str()) { return false; }
+    if ib.extra_str("mode") == "ip" { return false; }
     if ib.extra_str("mode") == "domain" { return true; }
     if ib.extra.get("bridge").and_then(|v| v.as_bool()) == Some(true) {
         return true;
@@ -150,6 +164,12 @@ pub fn is_domain_inbound(ib: &Inbound) -> bool {
 /// (VIREON_FRONT_PORT, default 443), never the internal listen
 /// port, even when extra.public_port is missing/stale.
 pub fn public_port_with(ib: &Inbound, front_port: i64) -> i64 {
+    // IP rows carry their own entry port; env front port must never
+    // override it (that would silently break IP configs).
+    if is_ip_inbound(ib) {
+        return ib.extra.get("public_port").and_then(|v| v.as_i64())
+            .filter(|p| (1..=65535).contains(p)).unwrap_or(ib.port);
+    }
     if is_domain_inbound_with(ib, front_port) { return front_port; }
     ib.extra.get("public_port").and_then(|v| v.as_i64())
         .filter(|p| (1..=65535).contains(p)).unwrap_or(ib.port)
@@ -215,6 +235,28 @@ pub fn normalize_domain_extra(extra: &mut Value, protocol: &str,
         } else if front_port != 443 && cur == "packet-up" {
             extra["xhttp_mode"] = json!("auto");
         }
+    }
+    if protocol == "shadowsocks" && transport == "ws" {
+        extra["bridge"] = json!(true);
+        extra["bridge_kind"] = json!("v2ray-plugin");
+    }
+}
+
+/// Normalise extra for an IP-mode inbound. tls_mode=proxy is kept:
+/// it already means "core plain behind the front" everywhere
+/// (sing-box tls strip, xray security=none+loopback, bridge
+/// exclusion); the client link says security=none, honestly.
+pub fn normalize_ip_extra(extra: &mut Value, protocol: &str,
+                          transport: &str, ip: &str, entry_port: i64) {
+    if !extra.is_object() { *extra = json!({}); }
+    extra["mode"] = json!("ip");
+    extra["front"] = json!("ip");
+    extra["public_host"] = json!(ip);
+    extra["public_port"] = json!(entry_port);
+    extra["tls_mode"] = json!("proxy");
+    if transport == "xhttp" {
+        let cur = extra.get("xhttp_mode").and_then(|v| v.as_str()).unwrap_or("");
+        if cur == "packet-up" { extra["xhttp_mode"] = json!("auto"); }
     }
     if protocol == "shadowsocks" && transport == "ws" {
         extra["bridge"] = json!(true);
@@ -411,7 +453,13 @@ fn validate(b: &InboundBody, cur: Option<&Inbound>) -> ApiResult<(String,String,
             security: security.clone(), port, path: path.clone(),
             host: host.clone(), sni: sni.clone(), enabled,
             extra: extra.clone() };
-        if is_domain_inbound(&probe) {
+        if is_ip_inbound(&probe) {
+            let ip = extra.get("public_host").and_then(|v| v.as_str())
+                .filter(|v| !v.is_empty()).unwrap_or(&host).to_string();
+            let entry = extra.get("public_port").and_then(|v| v.as_i64())
+                .filter(|p| (1..=65535).contains(p)).unwrap_or(443);
+            normalize_ip_extra(&mut extra, &protocol, &transport, &ip, entry);
+        } else if is_domain_inbound(&probe) {
             let front = front_domain();
             normalize_domain_extra(&mut extra, &protocol, &transport,
                                    &host, &front, front_port());
@@ -483,8 +531,13 @@ pub async fn set_user_inbounds(pool: &SqlitePool, user_id: i64,
 pub async fn list(State(state): State<crate::AppState>) -> ApiResult<Json<Value>> {
     let pool = state.pool().await;
     let items: Vec<Value> = list_inbounds(&pool).await.iter().map(|i| i.to_json()).collect();
+    let map = settings::get_all(&pool).await;
     Ok(Json(json!({"items": items, "domain": panel_domain(&pool).await,
         "front_port": front_port(),
+        "entry_mode": map.get("entry_mode").cloned().unwrap_or_else(|| "legacy".into()),
+        "entry_public_ip": map.get("entry_public_ip").cloned().unwrap_or_default(),
+        "entry_domain": map.get("entry_domain").cloned().unwrap_or_default(),
+        "entry_port": map.get("entry_port").and_then(|v| v.parse::<i64>().ok()).unwrap_or(443),
         "domain_transports": DOMAIN_TRANSPORTS,
         "protocols": INBOUND_PROTOCOLS, "transports": TRANSPORTS, "securities": SECURITIES})))
 }
@@ -581,8 +634,43 @@ pub fn classify_ports(allocated: &BTreeSet<i64>, listening: &BTreeSet<i64>,
         }
     }
     available.sort_by_key(|v| v["port"].as_i64().unwrap_or(0));
+    // Port Manager view: who owns what, what may share, conflicts.
+    let mut owners: std::collections::BTreeMap<i64, Vec<String>> = Default::default();
+    for i in existing.iter().filter(|i| i.enabled) {
+        owners.entry(i.port).or_default().push(i.tag.clone());
+    }
+    let conflicts: Vec<Value> = owners.iter().filter(|(_, v)| v.len() > 1)
+        .map(|(port, tags)| json!({"port": port, "tags": tags,
+            "error": format!("port {port} used by multiple enabled inbounds")}))
+        .collect();
+    let entry_ports: BTreeSet<i64> = existing.iter()
+        .filter(|i| i.enabled && is_front_inbound(i))
+        .map(|i| public_port(i)).collect();
     json!({
         "available": available,
+        "port_manager": {
+            "protected": [{"port": 22, "owner": "ssh"}],
+            "entry_ports": entry_ports.iter().collect::<Vec<_>>(),
+            "shared_entry_inbounds": existing.iter()
+                .filter(|i| i.enabled && is_front_inbound(i))
+                .map(|i| json!({"tag": i.tag, "protocol": i.protocol,
+                    "transport": i.transport, "path": i.path,
+                    "entry_port": public_port(i), "internal_port": i.port,
+                    "mode": if is_ip_inbound(i) { "ip" } else { "domain" }}))
+                .collect::<Vec<_>>(),
+            "own_port_inbounds": existing.iter()
+                .filter(|i| i.enabled && !is_front_inbound(i))
+                .map(|i| json!({"tag": i.tag, "protocol": i.protocol,
+                    "transport": i.transport, "port": i.port}))
+                .collect::<Vec<_>>(),
+            "conflicts": conflicts,
+            "sharing": {
+                "entry_tcp_path_routed": ["vless/ws","vless/xhttp","vless/httpupgrade","vless/grpc","vmess/ws","vmess/xhttp","vmess/httpupgrade","vmess/grpc","trojan/ws","trojan/xhttp","trojan/httpupgrade","trojan/grpc","shadowsocks/ws"],
+                "entry_tcp_sni_split": ["mtproto (FakeTLS SNI via stream ssl_preread)"],
+                "same_number_udp": ["wireguard (UDP side of entry port)"],
+                "own_port_required": ["shadowsocks/tcp","vless/tcp","vmess/tcp","trojan/tcp","reality","amneziawg/udp","sudoku/tcp"]
+            }
+        },
         "allocated": allocated.iter().collect::<Vec<_>>(),
         "listening": listening.iter().collect::<Vec<_>>(),
         "used_by_inbounds": existing.iter().filter(|i| i.enabled)
@@ -672,7 +760,7 @@ pub fn valid_domain_path(path: &str) -> bool {
 /// reject duplicate locations and take every route down).
 pub fn nginx_routes_conf(inbounds: &[Inbound]) -> String {
     let mut out = String::from(
-        "# Generated by ADRAKHSH - do not edit. Include inside the front\n\
+        "# Generated by AZARAKHSH - do not edit. Include inside the front\n\
          # domain HTTP server block: include <this-file>;\n\
          # Only inbound paths are routed here - never add a panel/\n\
          # admin location to the front server block; everything else\n\
@@ -683,7 +771,7 @@ pub fn nginx_routes_conf(inbounds: &[Inbound]) -> String {
          # copy silently shadows the generated route.\n\
          # BEGIN VIREON GENERATED ROUTES\n");
     let mut seen: BTreeSet<String> = BTreeSet::new();
-    for ib in inbounds.iter().filter(|i| i.enabled && is_domain_inbound(i)) {
+    for ib in inbounds.iter().filter(|i| i.enabled && is_front_inbound(i)) {
         let path = if ib.path.starts_with('/') { ib.path.clone() }
             else { format!("/{}", ib.path) };
         if !valid_domain_path(&path) || !seen.insert(path.clone()) { continue; }
@@ -793,7 +881,7 @@ pub fn merge_nginx_routes(existing: &str, generated: &str) -> String {
             !gen && !generated_keys.contains(&(*exact, path.clone())))
         .map(|(_, block, _, _)| block).collect();
     if manual.is_empty() { return generated.to_string(); }
-    format!("{generated}\n# Manual locations preserved by ADRAKHSH\n{}\n",
+    format!("{generated}\n# Manual locations preserved by AZARAKHSH\n{}\n",
         manual.join("\n"))
 }
 
@@ -856,7 +944,7 @@ pub async fn nginx_routes(State(state): State<crate::AppState>) -> ApiResult<Jso
     let pool = state.pool().await;
     let all = list_inbounds(&pool).await;
     let routes: Vec<Value> = all.iter()
-        .filter(|i| i.enabled && is_domain_inbound(i))
+        .filter(|i| i.enabled && is_front_inbound(i))
         .map(|i| json!({"tag": i.tag, "protocol": i.protocol,
             "transport": i.transport, "path": i.path, "port": i.port,
             "public_host": public_host(i, ""), "public_port": public_port(i)}))
@@ -946,14 +1034,108 @@ async fn prepare_domain_body(pool: &SqlitePool, body: &mut InboundBody,
 }
 
 
+/// IP Mode create/update: one public IPv4 + one entry port, no
+/// domain/DNS/Cloudflare. Entry host/port come from body host /
+/// extra.public_port, else entry_* settings, else global host if it
+/// is an IP. security=none (plain HTTP entry; see docs/ENTRY.md for
+/// the honest encryption warning), sni cleared.
+async fn prepare_ip_body(pool: &SqlitePool, body: &mut InboundBody,
+                         cur: Option<&Inbound>) -> ApiResult<()> {
+    if !front_domain().is_empty() {
+        return Err(ApiError::bad(
+            "IP mode and VIREON_FRONT_DOMAIN are mutually exclusive fronts"));
+    }
+    let map = settings::get_all(pool).await;
+    let ip = body.host.clone().filter(|h| !h.trim().is_empty())
+        .or_else(|| body.extra.as_ref()
+            .and_then(|e| e.get("public_host")).and_then(|v| v.as_str())
+            .map(|s| s.to_string()))
+        .or_else(|| map.get("entry_public_ip").cloned().filter(|v| !v.is_empty()))
+        .or_else(|| map.get("host").cloned())
+        .unwrap_or_default();
+    let ip = ip.trim().to_string();
+    if ip.parse::<std::net::Ipv4Addr>().is_err() {
+        return Err(ApiError::bad(
+            "IP mode needs a public IPv4 (set entry_public_ip in settings or host)"));
+    }
+    let entry_port = body.extra.as_ref()
+        .and_then(|e| e.get("public_port")).and_then(|v| v.as_i64())
+        .or_else(|| map.get("entry_port").and_then(|v| v.parse::<i64>().ok()))
+        .filter(|p| (1..=65535).contains(p)).unwrap_or(443);
+    // Port Manager protection: entry must not steal SSH/panel.
+    let panel_port = map.get("panel_port").and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(8080);
+    if entry_port == 22 || entry_port == panel_port {
+        return Err(ApiError::bad(format!(
+            "entry port {entry_port} collides with SSH/panel port; choose another")));
+    }
+    let protocol = body.protocol.clone()
+        .or_else(|| cur.map(|c| c.protocol.clone()))
+        .unwrap_or_else(|| "vless".into());
+    let transport = body.transport.clone()
+        .or_else(|| cur.map(|c| c.transport.clone()))
+        .unwrap_or_else(|| "ws".into());
+    if protocol == "shadowsocks" && transport != "ws" {
+        return Err(ApiError::bad(
+            "shadowsocks in IP mode uses ws (v2ray-plugin) on the entry port; direct SS needs its own port"));
+    }
+    if !DOMAIN_TRANSPORTS.contains(&transport.as_str()) {
+        return Err(ApiError::bad(
+            "IP mode transport must be ws/xhttp/httpupgrade/grpc (tcp/reality need a direct port)"));
+    }
+    if body.security.as_deref() == Some("reality") {
+        return Err(ApiError::bad("reality needs direct mode with its own port"));
+    }
+    let existing = list_inbounds(pool).await;
+    if protocol == "shadowsocks"
+        && !existing.iter().any(|i| i.enabled && i.protocol == "shadowsocks"
+            && i.transport == "tcp" && Some(i.id) != cur.map(|c| c.id)) {
+        return Err(ApiError::bad(
+            "shadowsocks IP bridge needs an enabled direct shadowsocks inbound first (loopback upstream)"));
+    }
+    body.protocol = Some(protocol.clone());
+    body.transport = Some(transport.clone());
+    body.security = Some("none".into());
+    body.host = Some(ip.clone());
+    body.sni = Some(String::new());
+    if body.port.is_none() && cur.is_none() {
+        body.port = Some(auto_internal_port(&existing, &listening_ports())
+            .ok_or_else(|| ApiError::internal("no free internal port"))?);
+    }
+    let path = body.path.clone().filter(|p| !p.is_empty())
+        .or_else(|| cur.map(|c| c.path.clone()).filter(|p| !p.is_empty()));
+    let path = match path {
+        Some(p) => {
+            let p = if p.starts_with('/') { p } else { format!("/{p}") };
+            if !valid_domain_path(&p) {
+                return Err(ApiError::bad("invalid path"));
+            }
+            if existing.iter().any(|i| i.path == p
+                && Some(i.id) != cur.map(|c| c.id)) {
+                return Err(ApiError::bad(format!("path {p} is already used")));
+            }
+            p
+        }
+        None => unique_domain_path(&existing, &transport,
+            &uuid::Uuid::new_v4().simple().to_string()[..6]),
+    };
+    body.path = Some(path);
+    let mut extra = body.extra.clone().unwrap_or(json!({}));
+    if !extra.is_object() { extra = json!({}); }
+    normalize_ip_extra(&mut extra, &protocol, &transport, &ip, entry_port);
+    body.extra = Some(extra);
+    Ok(())
+}
+
 pub async fn create(State(state): State<crate::AppState>,
     Extension(ctx): Extension<AdminCtx>, Json(mut body): Json<InboundBody>) -> ApiResult<Json<Value>>
 {
     let pool = state.pool().await;
     match body.mode.as_deref() {
         Some("domain") => prepare_domain_body(&pool, &mut body, None).await?,
+        Some("ip") => prepare_ip_body(&pool, &mut body, None).await?,
         Some("direct") | None => {}
-        Some(_) => return Err(ApiError::bad("mode must be domain or direct")),
+        Some(_) => return Err(ApiError::bad("mode must be domain, ip or direct")),
     }
     let (protocol, transport, security, path, port, host, sni, name, enabled, extra) =
         validate(&body, None)?;
@@ -962,7 +1144,7 @@ pub async fn create(State(state): State<crate::AppState>,
     if tag.len() > 64 || tag.contains(char::is_whitespace) {
         return Err(ApiError::bad("invalid tag"));
     }
-    if body.mode.as_deref() == Some("domain")
+    if matches!(body.mode.as_deref(), Some("domain") | Some("ip"))
         && list_inbounds(&pool).await.iter().any(|i| i.tag == tag) {
         tag = format!("{tag}-{}", &uuid::Uuid::new_v4().simple().to_string()[..6]);
     }
@@ -997,6 +1179,7 @@ pub async fn update(State(state): State<crate::AppState>,
     let cur = fetch(&pool, id).await?;
     match body.mode.as_deref() {
         Some("domain") => prepare_domain_body(&pool, &mut body, Some(&cur)).await?,
+        Some("ip") => prepare_ip_body(&pool, &mut body, Some(&cur)).await?,
         Some("direct") => {
             // Switching to direct: drop domain routing keys.
             let mut extra = body.extra.clone().unwrap_or(json!({}));
@@ -1009,7 +1192,7 @@ pub async fn update(State(state): State<crate::AppState>,
             body.extra = Some(extra);
         }
         None => {}
-        Some(_) => return Err(ApiError::bad("mode must be domain or direct")),
+        Some(_) => return Err(ApiError::bad("mode must be domain, ip or direct")),
     }
     let (protocol, transport, security, path, port, host, sni, name, enabled, extra) =
         validate(&body, Some(&cur))?;
@@ -1314,7 +1497,7 @@ pub async fn core_config(State(state): State<crate::AppState>,
             .unwrap_or_default();
         let mut clash = json!({"external_controller": "127.0.0.1:9090"});
         if !clash_secret.is_empty() { clash["secret"] = json!(clash_secret); }
-        json!({"log": {"level": "info"}, "inbounds": inbounds,
+        json!({"log": {"level": "warning"}, "inbounds": inbounds,
             "endpoints": endpoints,
             "outbounds": [{"type": "direct", "tag": "direct"}],
             "route": {"final": "direct"},
@@ -1722,7 +1905,7 @@ mod tests {
 
     #[test]
     fn nginx_merge_preserves_manual_locations() {
-        let existing = "# Generated by ADRAKHSH - do not edit.\n\
+        let existing = "# Generated by AZARAKHSH - do not edit.\n\
             # old-tag vless ws -> 127.0.0.1:11001\n\
             location = /old-generated { proxy_pass http://127.0.0.1:11001; }\n\
             location = /manual-route {\n    proxy_pass http://127.0.0.1:11012;\n}\n\
@@ -1845,5 +2028,65 @@ mod tests {
         assert_eq!(v["available"][1]["source"], "allocated");
         assert_eq!(v["available"][0]["source"], "free");
         assert_eq!(v["used_by_inbounds"][0]["tag"], "ss");
+    }
+
+    #[test]
+    fn ip_mode_links_share_one_entry_port() {
+        let geo = geo::GeoInfo::default();
+        for (proto, tr) in [("vless","ws"),("vless","xhttp"),("vless","httpupgrade"),
+                            ("vless","grpc"),("vmess","ws"),("trojan","ws"),
+                            ("shadowsocks","ws")] {
+            let mut v = ib(proto, tr, "none");
+            v.port = 11001; v.host = "203.0.113.10".into(); v.sni = String::new();
+            v.path = if tr == "grpc" { "/api-abc123".into() } else { "/api/v1/abc123".into() };
+            let mut extra = json!({});
+            normalize_ip_extra(&mut extra, proto, tr, "203.0.113.10", 443);
+            v.extra = extra;
+            assert!(is_ip_inbound(&v) && is_front_inbound(&v));
+            assert!(!is_domain_inbound(&v));
+            // Env front port must never override the IP entry port.
+            assert_eq!(public_port_with(&v, 25235), 443);
+            let cred = if proto == "vless" || proto == "vmess" {
+                uuid::Uuid::new_v4().to_string() } else { "pw123".into() };
+            let link = inbound_link(&v, &cred, &json!({}), "example.com", &geo).unwrap();
+            if proto != "vmess" { assert!(link.contains("203.0.113.10:443"), "{link}"); }
+            assert!(!link.contains("sni=") && !link.contains("security=tls"), "{link}");
+            if tr == "xhttp" { assert!(link.contains("mode=auto"), "{link}"); }
+            // Routes generated for the plain entry listener.
+            assert!(nginx_routes_conf(&[v.clone()]).contains(&v.path));
+        }
+        // Port Manager view: shared entry + conflicts + protected.
+        let mut a = ib("vless", "ws", "none"); a.port = 11001;
+        a.extra = json!({"mode":"ip","public_host":"203.0.113.10","public_port":443});
+        let v = classify_ports(&BTreeSet::new(), &BTreeSet::new(), &[a], |_| false);
+        assert_eq!(v["port_manager"]["entry_ports"][0], 443);
+        assert_eq!(v["port_manager"]["protected"][0]["port"], 22);
+        assert_eq!(v["port_manager"]["shared_entry_inbounds"][0]["mode"], "ip");
+    }
+    #[test]
+    fn hundred_user_link_generation_simulation() {
+        // Mock 100 users x 4 entry inbounds: pure link generation,
+        // no core/proxy run. Must stay fast on a weak VPS.
+        let geo = geo::GeoInfo::default();
+        let mut inbounds = vec![];
+        for (i, tr) in ["ws","xhttp","httpupgrade","grpc"].iter().enumerate() {
+            let mut v = ib("vless", tr, "none");
+            v.id = i as i64; v.port = 11001 + i as i64;
+            v.host = "203.0.113.10".into(); v.sni = String::new();
+            v.path = format!("/api/v1/u{i}");
+            v.extra = json!({"mode":"ip","public_host":"203.0.113.10","public_port":443});
+            inbounds.push(v);
+        }
+        let t0 = std::time::Instant::now();
+        let mut n = 0;
+        for _ in 0..100 {
+            let cred = uuid::Uuid::new_v4().to_string();
+            for v in &inbounds {
+                inbound_link(v, &cred, &json!({}), "example.com", &geo).unwrap();
+                n += 1;
+            }
+        }
+        assert_eq!(n, 400);
+        assert!(t0.elapsed().as_secs() < 5, "too slow: {:?}", t0.elapsed());
     }
 }

@@ -1,7 +1,7 @@
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
-/* ADRAKHSH (آدرخش = lightning) identity: deep violet-black surfaces,
+/* AZARAKHSH (آذرخش = lightning) identity: deep violet-black surfaces,
    electric-amber primary (#FFB224, the bolt), violet accent (#8B5CF6),
    success decoupled to #34D399, rounded corners, clean Iranian brand. */
 html { color-scheme: dark; }

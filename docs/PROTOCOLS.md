@@ -1,4 +1,4 @@
-# ADRAKHSH Protocols — Honest Status
+# AZARAKHSH Protocols — Honest Status
 
 This document states exactly what is and is not proven for each protocol.
 It must be updated whenever real testing happens; until then, nothing here
@@ -428,7 +428,7 @@ Sudoku is an independent protocol served **only** by the official
 [SUDOKU-ASCII/sudoku](https://github.com/SUDOKU-ASCII/sudoku) sidecar.
 It is **not** sing-box Sudoku and **not** Xray's incompatible
 Sudoku/finalmask. The upstream binary is GPL-3.0 and stays a separate
-executable; no Sudoku code or binary is vendored into ADRAKHSH.
+executable; no Sudoku code or binary is vendored into AZARAKHSH.
 
 - **Install:** `scripts/install_sudoku.sh [dest]` downloads the pinned
   official release **v0.5.2-1** (commit

@@ -113,7 +113,7 @@ pub fn random_bytes(bytes: usize) -> Vec<u8> {
 pub fn db_pool_size() -> u32 {
     std::env::var("VIREON_DB_POOL_SIZE").ok()
         .and_then(|v| v.trim().parse::<u32>().ok())
-        .map(|v| v.clamp(1, 20)).unwrap_or(5)
+        .map(|v| v.clamp(1, 20)).unwrap_or(3)  // weak VPS: SQLite writers serialize anyway
 }
 
 /// Before applying pending migrations to an existing database, take a

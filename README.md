@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="frontend/public/logo.svg" alt="ADRAKHSH logo" width="120" height="120">
+  <img src="frontend/public/logo.svg" alt="AZARAKHSH logo" width="120" height="120">
 </p>
 
-<h1 align="center">ADRAKHSH</h1>
+<h1 align="center">AZARAKHSH</h1>
 
 <p align="center">
   پنل مستقل مدیریت VPN و Proxy — سبک، فارسی، بدون آمار ساختگی<br>
@@ -12,14 +12,14 @@
   <a href="#english">English</a>
 </p>
 
-## ADRAKHSH چیست؟
+## AZARAKHSH چیست؟
 
-ADRAKHSH یک پنل مدیریت مستقل و از صفر ساخته‌شده برای VPN/Proxy است:
+AZARAKHSH یک پنل مدیریت مستقل و از صفر ساخته‌شده برای VPN/Proxy است:
 بک‌اند **Rust + Axum + Tokio + SQLx + SQLite (WAL)**، فرانت‌اند
 **React + TypeScript + Tailwind** با طراحی Premium Dark (مشکی و سبز نئونی)،
 فارسی راست‌چین به‌صورت پیش‌فرض و English چپ‌چین با یک کلیک.
 
-هدف ADRAKHSH یک داشبورد قشنگِ نمایشی نیست؛ هر دکمه و هر عدد باید به
+هدف AZARAKHSH یک داشبورد قشنگِ نمایشی نیست؛ هر دکمه و هر عدد باید به
 بک‌اند واقعی وصل باشد: مدیریت کاربر، لینک اشتراک، صفحه اختصاصی هر کاربر،
 تولید کانفیگ پروتکل‌ها و اینباندها، تشخیص کشور سرور، بررسی سلامت، بکاپ/بازیابی و
 اعلان تلگرام — همه با داده واقعی دیتابیس و سرور، بدون آمار ساختگی.
@@ -119,7 +119,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 ### قدم ۱ — بیلد
 
 ```bash
-git clone https://github.com/arshia8058/Vireon.git
+git clone https://github.com/arshia8058/Azarakhsh.git
 cd Vireon
 git checkout clean
 
@@ -538,7 +538,7 @@ sudo vireonctl restore <file>         # تایپ RESTORE لازم است
 - اگر مرورگر به‌جای صفحه، متن base64 نشان می‌دهد با `?format=html`
   باز کنید؛ اگر کلاینت صفحه HTML می‌گیرد `?format=raw` را امتحان کنید.
 - اگر مسیر `/sub/` در ریورس‌پروکسی به جای دیگری (مثلاً فایل استاتیک
-  پنل دیگری) اشاره کند، صفحه پنل نمی‌رسد؛ مسیر باید به خود ADRAKHSH
+  پنل دیگری) اشاره کند، صفحه پنل نمی‌رسد؛ مسیر باید به خود AZARAKHSH
   پروکسی شود.
 
 ### پنل بالا نمی‌آید
@@ -556,7 +556,7 @@ curl http://127.0.0.1:8080/healthz
 
 ## پرسش‌های متداول
 
-**آیا ADRAKHSH خودش VPN است؟**
+**آیا AZARAKHSH خودش VPN است؟**
 نه؛ پنل مدیریت است. کانفیگ سرور و کلاینت تولید می‌کند و کاربران و
 اشتراک‌ها را مدیریت می‌کند؛ هسته عبور ترافیک (sing-box و…) جدا اجرا
 می‌شود و نصب‌کننده آن را نصب نمی‌کند.
@@ -629,7 +629,7 @@ bash tests/installer_static_test.sh
 
 ## English
 
-**ADRAKHSH** is an independent, from-scratch VPN/Proxy management panel:
+**AZARAKHSH** is an independent, from-scratch VPN/Proxy management panel:
 **Rust + Axum + Tokio + SQLx + SQLite (WAL)** backend and a
 **React + TypeScript + Tailwind** Premium Dark frontend, Persian RTL by
 default with an English LTR switch. Every button and number is wired to
@@ -667,7 +667,7 @@ a real backend — no fake stats.
 ### Install (Ubuntu 22.04 / 24.04)
 
 ```bash
-git clone https://github.com/arshia8058/Vireon.git
+git clone https://github.com/arshia8058/Azarakhsh.git
 cd Vireon && git checkout clean
 cd backend && cargo build --release && cd ..
 cd frontend && npm install && npm run build && cd ..

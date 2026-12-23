@@ -1,11 +1,11 @@
 import { useId } from 'react';
 
-/** ADRAKHSH mark: one bold lightning bolt (amber gradient) heroed on a
+/** AZARAKHSH mark: one bold lightning bolt (amber gradient) heroed on a
  * violet squircle — the bolt alone is the brand. */
 export default function Logo({ size = 40 }: { size?: number }) {
   const uid = useId().replace(/[^a-zA-Z0-9]/g, '');
-  const bg = `adrakhsh-bg-${uid}`, boltGrad = `adrakhsh-bolt-${uid}`;
-  return <svg width={size} height={size} viewBox="0 0 64 64" role="img" aria-label="ADRAKHSH آدرخش" className="shrink-0">
+  const bg = `azarakhsh-bg-${uid}`, boltGrad = `azarakhsh-bolt-${uid}`;
+  return <svg width={size} height={size} viewBox="0 0 64 64" role="img" aria-label="AZARAKHSH آذرخش" className="shrink-0">
     <defs>
       <linearGradient id={bg} x1="0" y1="0" x2="1" y2="1">
         <stop offset="0" stopColor="#2B2450" />

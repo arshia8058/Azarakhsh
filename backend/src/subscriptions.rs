@@ -313,7 +313,7 @@ fn userinfo_header(user: &Value) -> String {
 fn add_sub_headers(resp: &mut Response, user: &Value, token: &str, host: Option<&str>) {
     let h = resp.headers_mut();
     h.insert("subscription-userinfo", userinfo_header(user).parse().unwrap());
-    let title = format!("ADRAKHSH · {}", user["username"].as_str().unwrap_or(""));
+    let title = format!("AZARAKHSH · {}", user["username"].as_str().unwrap_or(""));
     h.insert("profile-title",
         format!("base64:{}", B64.encode(title)).parse().unwrap());
     h.insert("profile-update-interval", "12".parse().unwrap());
@@ -476,7 +476,7 @@ pub fn render_sub_page(user: &Value, links: &[(String, String)], geo: &geo::GeoI
 <html lang="fa" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex,nofollow">
-<title>ADRAKHSH — اشتراک {username}</title>
+<title>AZARAKHSH — اشتراک {username}</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 64 64%27%3E%3Crect width=%2764%27 height=%2764%27 rx=%2716%27 fill=%27%230B0918%27/%3E%3Cpath d=%27M39 4L16 39h12l-3 21 25-35H37z%27 fill=%27%23FFB224%27 stroke=%27%23FFB224%27 stroke-width=%273%27 stroke-linejoin=%27round%27/%3E%3C/svg%3E">
 <style>
 *{{box-sizing:border-box}}body{{margin:0;background:#080711;color:#F5F3FF;
@@ -520,11 +520,11 @@ display:flex;flex-direction:column;gap:3px;align-items:center}}
 .cfg-actions{{flex-wrap:wrap}}body{{padding:14px 10px}}}}
 </style></head><body><div class="wrap">
 <div style="display:flex;align-items:center;gap:12px;margin-bottom:16px">
-<svg width='48' height='48' viewBox='0 0 64 64' role='img' aria-label='ADRAKHSH'><defs><linearGradient id='adrakhsh-bg' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='#2B2450'/><stop offset='.55' stop-color='#1A1633'/><stop offset='1' stop-color='#0B0918'/></linearGradient><linearGradient id='adrakhsh-bolt' x1='0' y1='0' x2='.6' y2='1'><stop offset='0' stop-color='#FFCF6B'/><stop offset='.55' stop-color='#FFB224'/><stop offset='1' stop-color='#FF8A3D'/></linearGradient></defs><rect x='.75' y='.75' width='62.5' height='62.5' rx='17.5' fill='url(#adrakhsh-bg)' stroke='#8B5CF6' stroke-opacity='.45' stroke-width='1.5'/><path d='M38 6L18 38h11l-3 20 22-32H36z' fill='url(#adrakhsh-bolt)' stroke='url(#adrakhsh-bolt)' stroke-width='3' stroke-linejoin='round'/></svg>
-<div><div style="font-weight:800;font-size:20px" dir="ltr">ADRAKHSH</div><div class="muted">پنل مدیریت اشتراک</div></div></div>
+<svg width='48' height='48' viewBox='0 0 64 64' role='img' aria-label='AZARAKHSH'><defs><linearGradient id='azarakhsh-bg' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='#2B2450'/><stop offset='.55' stop-color='#1A1633'/><stop offset='1' stop-color='#0B0918'/></linearGradient><linearGradient id='azarakhsh-bolt' x1='0' y1='0' x2='.6' y2='1'><stop offset='0' stop-color='#FFCF6B'/><stop offset='.55' stop-color='#FFB224'/><stop offset='1' stop-color='#FF8A3D'/></linearGradient></defs><rect x='.75' y='.75' width='62.5' height='62.5' rx='17.5' fill='url(#azarakhsh-bg)' stroke='#8B5CF6' stroke-opacity='.45' stroke-width='1.5'/><path d='M38 6L18 38h11l-3 20 22-32H36z' fill='url(#azarakhsh-bolt)' stroke='url(#azarakhsh-bolt)' stroke-width='3' stroke-linejoin='round'/></svg>
+<div><div style="font-weight:800;font-size:20px" dir="ltr">AZARAKHSH</div><div class="muted">پنل مدیریت اشتراک</div></div></div>
 <div class="card">
 <h1 dir="ltr">{username}</h1>
-<p class="muted">اشتراک ADRAKHSH</p>
+<p class="muted">اشتراک AZARAKHSH</p>
 <span class="badge {status_cls}">{status_fa}</span>
 {expiry_block}
 <div class="bar"><div class="fill"></div></div>
@@ -584,7 +584,7 @@ if(el)el.hidden=!el.hidden}}
 function importApp(app,btn){{
 var base=location.origin+location.pathname;
 var enc=encodeURIComponent;
-var name=enc('ADRAKHSH');
+var name=enc('AZARAKHSH');
 var url={{
 v2rayng:'v2rayng://install-sub?url='+enc(base),
 hiddify:'hiddify://import/'+base+'#'+name,
@@ -725,7 +725,7 @@ async fn public_wg_conf(
     resp.headers_mut().insert(header::CONTENT_TYPE,
         "text/plain; charset=utf-8".parse().unwrap());
     resp.headers_mut().insert(header::CONTENT_DISPOSITION,
-        format!("attachment; filename=\"adrakhsh-{safe_name}.conf\"").parse().unwrap());
+        format!("attachment; filename=\"azarakhsh-{safe_name}.conf\"").parse().unwrap());
     resp.headers_mut().insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
     Ok(resp)
 }

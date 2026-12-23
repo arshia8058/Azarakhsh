@@ -206,7 +206,7 @@ export default function Users({ openUser, role = 'owner' }: { openUser: (id: str
           const res = await fetch('/api/users/export.csv', { credentials: 'include' });
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const url = URL.createObjectURL(await res.blob());
-          const a = document.createElement('a'); a.href = url; a.download = 'adrakhsh-users.csv'; a.click();
+          const a = document.createElement('a'); a.href = url; a.download = 'azarakhsh-users.csv'; a.click();
           URL.revokeObjectURL(url);
         } catch (e) { setActionError(errMsg(e)); }
       }}>{t('exportCsv')}</button>

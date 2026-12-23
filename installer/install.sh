@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ADRAKHSH panel installer — Ubuntu 22.04 / 24.04, x86_64 or arm64.
+# AZARAKHSH panel installer — Ubuntu 22.04 / 24.04, x86_64 or arm64.
 #
 # Idempotent: re-running upgrades the binary/frontend in place and keeps the
 # existing config, database, secret key and admin account untouched.
@@ -28,6 +28,12 @@
 #   VIREON_ENABLED_PORTS    Extra firewall ports to open, space separated,
 #                           e.g. "443/tcp 8443/udp". Only these plus the panel
 #                           port are opened, and only if ufw is already active.
+#   VIREON_MODE             Entry mode: legacy (default) | ip | domain.
+#                           ip = single public IPv4 + one entry port, no
+#                           domain/DNS/Cloudflare (plain-HTTP entry).
+#   VIREON_PUBLIC_IP        Public IPv4 (required for ip mode).
+#   VIREON_ENTRY_PORT       Main entry TCP port (default 443; not 22/panel).
+#   VIREON_FRONT_DOMAIN     Front domain (domain mode).
 #   VIREON_ALLOW_UNSUPPORTED_OS=1   Bypass the Ubuntu version check (testing).
 #
 # Expected backend binary CLI (documented contract, see docs/INSTALL.md):
@@ -65,15 +71,18 @@ readonly UNIT_PATH="/etc/systemd/system/vireon.service"
 readonly CTL_DEST="/usr/local/bin/vireonctl"
 
 PANEL_PORT="${VIREON_PANEL_PORT:-8080}"
+ENTRY_MODE="${VIREON_MODE:-legacy}"
+ENTRY_PORT="${VIREON_ENTRY_PORT:-443}"
+PUBLIC_IP="${VIREON_PUBLIC_IP:-}"
 PANEL_BIND="${VIREON_PANEL_BIND:-0.0.0.0}"
 ADMIN_USERNAME="${VIREON_ADMIN_USERNAME:-admin}"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(dirname -- "${SCRIPT_DIR}")"
 TMP_WORK=""
 
-log()  { printf '[adrakhsh] %s\n' "$*"; }
-warn() { printf '[adrakhsh] WARNING: %s\n' "$*" >&2; }
-die()  { printf '[adrakhsh] ERROR: %s\n' "$*" >&2; exit 1; }
+log()  { printf '[azarakhsh] %s\n' "$*"; }
+warn() { printf '[azarakhsh] WARNING: %s\n' "$*" >&2; }
+die()  { printf '[azarakhsh] ERROR: %s\n' "$*" >&2; exit 1; }
 
 cleanup() {
     if [[ -n "${TMP_WORK}" && -d "${TMP_WORK}" ]]; then
@@ -96,6 +105,28 @@ validate_username() {
 
 validate_bind() {
     [[ "$1" =~ ^[0-9A-Za-z.:_-]+$ ]] || die "Invalid bind address: $1"
+}
+
+validate_entry() {
+    case "${ENTRY_MODE}" in legacy|ip|domain) ;; *) die "VIREON_MODE must be legacy, ip or domain";; esac
+    validate_port "${ENTRY_PORT}"
+    if [[ "${ENTRY_MODE}" != "legacy" ]]; then
+        [[ "${ENTRY_PORT}" != "22" && "${ENTRY_PORT}" != "${PANEL_PORT}" ]] \
+            || die "Entry port ${ENTRY_PORT} collides with SSH/panel port; choose another"
+    fi
+    if [[ "${ENTRY_MODE}" == "ip" ]]; then
+        [[ "${PUBLIC_IP}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] \
+            || die "IP mode needs VIREON_PUBLIC_IP=<public IPv4>"
+    fi
+    if [[ "${ENTRY_MODE}" == "domain" && -z "${VIREON_FRONT_DOMAIN:-}${VIREON_DOMAIN:-}" ]]; then
+        die "Domain mode needs VIREON_FRONT_DOMAIN=<domain>"
+    fi
+    # Port Manager install-time check: entry port already listening?
+    if [[ "${ENTRY_MODE}" != "legacy" ]] && command -v ss >/dev/null 2>&1; then
+        if ss -ltn "( sport = :${ENTRY_PORT} )" 2>/dev/null | grep -q LISTEN; then
+            warn "Entry port ${ENTRY_PORT}/tcp is already listening; the entry listener (nginx) will fail to bind until it is free."
+        fi
+    fi
 }
 
 validate_enabled_ports() {
@@ -131,7 +162,7 @@ check_os() {
         if [[ "${VIREON_ALLOW_UNSUPPORTED_OS:-0}" == "1" ]]; then
             warn "Unsupported OS '${os_id} ${os_version}' — continuing because VIREON_ALLOW_UNSUPPORTED_OS=1."
         else
-            die "Unsupported OS '${os_id} ${os_version}'. ADRAKHSH supports Ubuntu 22.04 and 24.04."
+            die "Unsupported OS '${os_id} ${os_version}'. AZARAKHSH supports Ubuntu 22.04 and 24.04."
         fi
     fi
     log "OS check passed: Ubuntu ${os_version}."
@@ -316,7 +347,7 @@ write_config_if_absent() {
     else
         umask 027
         cat > "${CONFIG_FILE}" <<EOF
-# ADRAKHSH panel configuration. Created by installer/install.sh.
+# AZARAKHSH panel configuration. Created by installer/install.sh.
 # Re-running the installer never overwrites this file.
 [panel]
 bind = "${PANEL_BIND}"
@@ -352,6 +383,20 @@ EOF
         log "Wrote environment file: ${ENV_FILE}"
     fi
 
+    # Append entry settings to existing env files too (migration-safe:
+    # only keys that are absent are added; nothing is overwritten).
+    if [[ "${ENTRY_MODE}" != "legacy" ]]; then
+        grep -q '^VIREON_ENTRY_MODE=' "${ENV_FILE}" 2>/dev/null || printf 'VIREON_ENTRY_MODE=%s\n' "${ENTRY_MODE}" >> "${ENV_FILE}"
+        grep -q '^VIREON_ENTRY_PORT=' "${ENV_FILE}" 2>/dev/null || printf 'VIREON_ENTRY_PORT=%s\n' "${ENTRY_PORT}" >> "${ENV_FILE}"
+        if [[ -n "${PUBLIC_IP}" ]]; then
+            grep -q '^VIREON_PUBLIC_IP=' "${ENV_FILE}" 2>/dev/null || printf 'VIREON_PUBLIC_IP=%s\n' "${PUBLIC_IP}" >> "${ENV_FILE}"
+        fi
+        if [[ -n "${VIREON_FRONT_DOMAIN:-}" ]]; then
+            grep -q '^VIREON_FRONT_DOMAIN=' "${ENV_FILE}" 2>/dev/null || printf 'VIREON_FRONT_DOMAIN=%s\n' "${VIREON_FRONT_DOMAIN}" >> "${ENV_FILE}"
+            grep -q '^VIREON_FRONT_PORT=' "${ENV_FILE}" 2>/dev/null || printf 'VIREON_FRONT_PORT=%s\n' "${ENTRY_PORT}" >> "${ENV_FILE}"
+        fi
+    fi
+
     if [[ -f "${SECRET_FILE}" ]]; then
         log "Keeping existing secret key."
     else
@@ -372,7 +417,7 @@ write_systemd_unit() {
     else
         cat > "${UNIT_PATH}" <<'UNIT'
 [Unit]
-Description=ADRAKHSH panel
+Description=AZARAKHSH panel
 After=network-online.target
 Wants=network-online.target
 
@@ -552,11 +597,15 @@ configure_firewall() {
     fi
     # Only ports that are actually enabled get a rule: the panel port plus
     # whatever the operator listed in VIREON_ENABLED_PORTS.
-    ufw allow "${PANEL_PORT}/tcp" comment 'ADRAKHSH panel' >/dev/null
+    ufw allow "${PANEL_PORT}/tcp" comment 'AZARAKHSH panel' >/dev/null
     log "ufw: allowed ${PANEL_PORT}/tcp (panel)."
     local entry
+    if [[ "${ENTRY_MODE}" != "legacy" ]]; then
+        ufw allow "${ENTRY_PORT}/tcp" comment 'AZARAKHSH entry' >/dev/null
+        log "ufw: allowed ${ENTRY_PORT}/tcp (entry)."
+    fi
     for entry in ${VIREON_ENABLED_PORTS:-}; do
-        ufw allow "${entry}" comment 'ADRAKHSH enabled port' >/dev/null
+        ufw allow "${entry}" comment 'AZARAKHSH enabled port' >/dev/null
         log "ufw: allowed ${entry}."
     done
 }
@@ -579,7 +628,7 @@ health_check() {
     done
     warn "Health check failed after 30s. Recent logs:"
     journalctl -u vireon.service -n 50 --no-pager >&2 || true
-    die "ADRAKHSH did not become healthy. Fix the error above, then re-run the installer (it is idempotent)."
+    die "AZARAKHSH did not become healthy. Fix the error above, then re-run the installer (it is idempotent)."
 }
 
 print_login_info() {
@@ -591,7 +640,7 @@ print_login_info() {
         [[ -n "${host}" ]] || host="<server-ip>"
     fi
     printf '\n============================================================\n'
-    printf ' ADRAKHSH panel is installed and healthy.\n'
+    printf ' AZARAKHSH panel is installed and healthy.\n'
     printf ' URL:      http://%s:%s/\n' "${host}" "${PANEL_PORT}"
     if [[ "${ADMIN_CREATED}" == "yes" ]]; then
         printf ' Username: %s\n' "${ADMIN_USERNAME}"
@@ -605,6 +654,13 @@ print_login_info() {
         printf ' Username: %s (existing account, password unchanged)\n' "${ADMIN_USERNAME}"
     fi
     printf ' Manage:   vireonctl status | logs | backup | update | repair\n'
+    if [[ "${ENTRY_MODE}" == "ip" ]]; then
+        printf ' Entry:    IP mode %s:%s (no domain needed). Create IP-mode\n' "${PUBLIC_IP}" "${ENTRY_PORT}"
+        printf '           inbounds in the panel; entry listener template:\n'
+        printf '           installer/nginx-entry-ip.conf.example\n'
+    elif [[ "${ENTRY_MODE}" == "domain" ]]; then
+        printf ' Entry:    Domain mode %s:%s\n' "${VIREON_FRONT_DOMAIN:-${VIREON_DOMAIN:-}}" "${ENTRY_PORT}"
+    fi
     printf ' Note:     put the panel behind HTTPS (reverse proxy) before\n'
     printf '           exposing it to the internet. See docs/SECURITY.md.\n'
     printf '============================================================\n\n'
@@ -615,6 +671,7 @@ main() {
     validate_username "${ADMIN_USERNAME}"
     validate_bind "${PANEL_BIND}"
     validate_enabled_ports
+    validate_entry
 
     check_root
     check_os

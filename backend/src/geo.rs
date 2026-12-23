@@ -112,7 +112,7 @@ pub fn parse_ipapi(v: &Value) -> Option<(String, String, String)> {
 async fn lookup_ip(ip: &str) -> Result<(String, String, String), String> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
-        .user_agent("adrakhsh-panel")
+        .user_agent("azarakhsh-panel")
         .build().map_err(|e| e.to_string())?;
     // Primary: ipwho.is; fallback: ipapi.co. Both HTTPS, 5s timeout each.
     let attempts: [(&str, fn(&Value) -> Option<(String, String, String)>); 2] = [

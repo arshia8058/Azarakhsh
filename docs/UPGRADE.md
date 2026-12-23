@@ -1,4 +1,4 @@
-# ارتقا و به‌روزرسانی ADRAKHSH — Upgrade Guide
+# ارتقا و به‌روزرسانی AZARAKHSH — Upgrade Guide
 
 ## فارسی
 
@@ -112,7 +112,7 @@ encrypted backups cannot be restored.
 
 Owner-only **Update** section in the panel. It checks
 `github.com/<repo>` (env `VIREON_UPDATE_REPO`, default
-`arshia8058/Vireon`; branch fallback `VIREON_UPDATE_BRANCH`, default
+`arshia8058/Azarakhsh` (fallback `arshia8058/Vireon` until repo rename); branch fallback `VIREON_UPDATE_BRANCH`, default
 `clean`) for the latest **release**. One-click update is enabled only
 when that release carries both assets below; otherwise the panel says
 so honestly and shows the branch head instead. Applying an update:
@@ -129,9 +129,9 @@ shows the build commit in the UI.
 
 1. Bump `backend/Cargo.toml` version (tag must be `v<version>`).
 2. Build release binary + frontend; package exactly:
-   `adrakhsh-v<version>.tar.gz` containing `app/vireon` (binary) and
+   `azarakhsh-v<version>.tar.gz` containing `app/vireon` (binary) and
    `app/frontend/` (built assets); scripts/agent may ride along.
-3. `sha256sum adrakhsh-v<version>.tar.gz > SHA256SUMS`
+3. `sha256sum azarakhsh-v<version>.tar.gz > SHA256SUMS`
 4. Create the GitHub release with tag `v<version>`, release notes
    (shown as changelog in the panel), and upload **both**
-   `adrakhsh-v<version>.tar.gz` and `SHA256SUMS` as assets.
+   `azarakhsh-v<version>.tar.gz` and `SHA256SUMS` as assets.

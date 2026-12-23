@@ -390,6 +390,11 @@ pub fn public_view(map: &HashMap<String, String>, fallback_panel_port: u16) -> s
         "host": host,
         "server_host": host,
         "panel_port": panel_port,
+        "entry_mode": map.get("entry_mode").cloned().unwrap_or_else(|| "legacy".into()),
+        "entry_public_ip": map.get("entry_public_ip").cloned().unwrap_or_default(),
+        "entry_domain": map.get("entry_domain").cloned().unwrap_or_default(),
+        "entry_port": map.get("entry_port").and_then(|v| v.parse::<i64>().ok()).filter(|p| (1..=65535).contains(p)).unwrap_or(443),
+        "allocated_ports": map.get("allocated_ports").cloned().unwrap_or_default(),
         "language": map.get("language").cloned().unwrap_or_else(|| "fa".into()),
         "ports": ports,
         "telegram_token": mask(&plain_token),
@@ -475,6 +480,15 @@ pub struct UpdateSettings {
     pub update_url: Option<String>,
     /// Notification toggles by event name (see NOTIFY_EVENTS).
     pub notifications: Option<HashMap<String, bool>>,
+    /// Entry architecture: "legacy" (unchanged), "ip" (single IPv4 +
+    /// entry port, no domain), "domain" (front domain + TLS).
+    /// Switching only changes creation defaults/new inbounds;
+    /// existing inbound rows/configs are never rewritten.
+    pub entry_mode: Option<String>,
+    pub entry_public_ip: Option<String>,
+    pub entry_domain: Option<String>,
+    pub entry_port: Option<i64>,
+    pub allocated_ports: Option<String>,
 }
 
 pub async fn update_settings(
@@ -528,7 +542,7 @@ pub async fn update_settings(
     for (proto, port) in port_updates {
         if !(1..=65535).contains(&port) { return Err(ApiError::bad("port out of range")); }
         set(&pool, &format!("port_{proto}"), &port.to_string()).await?;
-        let _ = sqlx::query("UPDATE inbounds SET port=?,updated_at=? WHERE id=(SELECT MIN(id) FROM inbounds WHERE protocol=?)")
+        let _ = sqlx::query("UPDATE inbounds SET port=?,updated_at=? WHERE id=(SELECT MIN(id) FROM inbounds WHERE protocol=? AND extra_json NOT LIKE '%\"mode\":\"ip\"%' AND extra_json NOT LIKE '%\"mode\": \"ip\"%' AND extra_json NOT LIKE '%\"mode\":\"domain\"%' AND extra_json NOT LIKE '%\"mode\": \"domain\"%')")
             .bind(port).bind(crate::now()).bind(proto).execute(&pool).await;
     }
     if let Some(t) = body.telegram_bot_token.as_ref().or(body.telegram_token.as_ref()) {
@@ -613,6 +627,44 @@ pub async fn update_settings(
             return Err(ApiError::bad("update_url must be an https:// URL or empty"));
         }
         set(&pool, "update_url", url).await?;
+    }
+    if let Some(m) = &body.entry_mode {
+        let m = m.trim().to_ascii_lowercase();
+        if !matches!(m.as_str(), "legacy" | "ip" | "domain") {
+            return Err(ApiError::bad("entry_mode must be legacy, ip or domain"));
+        }
+        set(&pool, "entry_mode", &m).await?;
+    }
+    if let Some(ip) = &body.entry_public_ip {
+        let ip = ip.trim();
+        if !ip.is_empty() && ip.parse::<std::net::Ipv4Addr>().is_err() {
+            return Err(ApiError::bad("entry_public_ip must be a public IPv4 or empty"));
+        }
+        set(&pool, "entry_public_ip", ip).await?;
+        if !ip.is_empty() { set(&pool, "host", ip).await?; }
+    }
+    if let Some(d) = &body.entry_domain {
+        let d = d.trim().trim_start_matches("https://").trim_end_matches('/');
+        if !d.is_empty() && (!valid_host(d) || d.parse::<std::net::IpAddr>().is_ok()) {
+            return Err(ApiError::bad("entry_domain must be a domain name or empty"));
+        }
+        set(&pool, "entry_domain", d).await?;
+    }
+    if let Some(port) = body.entry_port {
+        if !(1..=65535).contains(&port) {
+            return Err(ApiError::bad("entry_port out of range"));
+        }
+        let panel_port = get_all(&pool).await.get("panel_port")
+            .and_then(|v| v.parse::<i64>().ok()).unwrap_or(8080);
+        if port == 22 || port == panel_port {
+            return Err(ApiError::bad(format!(
+                "entry port {port} collides with SSH/panel port; choose another")));
+        }
+        set(&pool, "entry_port", &port.to_string()).await?;
+    }
+    if let Some(ap) = &body.allocated_ports {
+        if ap.len() > 512 { return Err(ApiError::bad("allocated_ports too long")); }
+        set(&pool, "allocated_ports", ap.trim()).await?;
     }
     if let Some(notifications) = &body.notifications {
         for (event, enabled) in notifications {

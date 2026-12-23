@@ -1371,7 +1371,7 @@ pub async fn export_csv(State(state): State<AppState>, Extension(ctx): Extension
     let mut resp = users_csv(&users).into_response();
     resp.headers_mut().insert(header::CONTENT_TYPE, "text/csv; charset=utf-8".parse().unwrap());
     resp.headers_mut().insert(header::CONTENT_DISPOSITION,
-        "attachment; filename=\"adrakhsh-users.csv\"".parse().unwrap());
+        "attachment; filename=\"azarakhsh-users.csv\"".parse().unwrap());
     Ok(resp)
 }
 

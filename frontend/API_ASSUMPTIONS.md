@@ -1,4 +1,4 @@
-# ADRAKHSH Frontend — API assumptions
+# AZARAKHSH Frontend — API assumptions
 
 Base `/api`, cookie auth (`credentials: include`). CSRF: token captured from
 `csrf_token`/`csrfToken` in `/auth/me`, `/auth/login`, `/auth/setup` responses

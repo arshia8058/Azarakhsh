@@ -1,5 +1,5 @@
 /** @type {import('tailwindcss').Config} */
-// ADRAKHSH (آدرخش = lightning) identity: deep violet-black surfaces,
+// AZARAKHSH (آذرخش = lightning) identity: deep violet-black surfaces,
 // electric-amber primary (the bolt), violet accent, decoupled success.
 export default {
   content: ['./index.html', './src/**/*.{ts,tsx}'],

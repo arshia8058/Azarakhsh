@@ -1,4 +1,4 @@
-# ADRAKHSH Architecture
+# AZARAKHSH Architecture
 
 Independent VPN/Proxy management panel, built from scratch. No code or database copied from Arshia-Panel or any other panel.
 
@@ -18,6 +18,13 @@ Independent VPN/Proxy management panel, built from scratch. No code or database 
 - `telegram/` Bot API notifications (user created, expiry, volume end, service failure, backup) + limited commands; token stored hashed/encrypted at rest in settings with restricted file perms
 - `database/` pool, migrations; `middleware/` auth, CSRF, rate limit, audit log, security headers
 - `services/` background jobs: expiry/volume enforcement, traffic accounting ingestion, health checks
+
+## Entry architecture (IP Mode / Domain Mode)
+See docs/ENTRY.md. IP Mode: one public IPv4 + one entry port, path-routed
+ws/xhttp/httpupgrade/grpc + SS-ws, no domain/DNS/Cloudflare. Domain Mode:
+front domain + TLS. Switching never rewrites existing inbound rows.
+Port Manager: GET /api/inbounds/ports -> port_manager (protected SSH/panel,
+shared entry inbounds, own-port inbounds, conflicts, sharing verdicts).
 
 ## Security rules
 - Argon2id password hashing; session cookies HttpOnly+SameSite, CSRF token on mutations.

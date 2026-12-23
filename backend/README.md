@@ -1,4 +1,4 @@
-# ADRAKHSH Backend
+# AZARAKHSH Backend
 
 Rust single binary: Axum + Tokio + SQLx (SQLite, WAL) + Serde + Tracing.
 Migrations live in `../migrations` and are embedded via `sqlx::migrate!`.
