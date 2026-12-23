@@ -1398,7 +1398,12 @@ pub async fn get_server_config(
     let map = settings::get_all(&pool).await;
     let ps = settings::protocol_settings(&map, &protocol);
     let port = ps.port;
-    let users = active_server_users(&pool, &protocol, None).await?;
+    let mut users = active_server_users(&pool, &protocol, None).await?;
+    if protocol == "sudoku" {
+        // Separate Sudoku-section users join the same sidecar
+        // whitelist; main users with sudoku enabled keep working.
+        users.extend(crate::sudoku_users::active_server_users(&pool).await?);
+    }
     let wg_priv = if protocol == "wireguard" {
         settings::wg_server_private(&pool).await.map_err(ApiError::internal)?
     } else { String::new() };

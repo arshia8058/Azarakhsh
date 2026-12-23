@@ -15,6 +15,7 @@ pub mod settings;
 pub mod speedtest;
 pub mod subformats;
 pub mod subscriptions;
+pub mod sudoku_users;
 pub mod telemetry;
 pub mod telegram;
 pub mod users;

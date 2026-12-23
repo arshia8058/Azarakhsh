@@ -4,8 +4,12 @@
 //! Only protocols these clients terminate are emitted (vless, vmess,
 //! trojan, shadowsocks incl. SS-WS plugin, and Sudoku for Mihomo);
 //! WireGuard/MTProto stay in the base64 subscription and on the page.
-//! Sudoku is NOT a sing-box outbound here (independent sidecar), so
-//! the sing-box profile excludes it.
+//! Sudoku appears in Clash YAML (Mihomo) and sing-box JSON
+//! (Hiddify/sing-box-extended `type: sudoku`, fields verified from
+//! Hiddify docs 2026-12-23; Hiddify notes it was tested only
+//! Hiddify-to-Hiddify, not against the original sidecar — the
+//! verified gate covers that). It is NEVER in the base64 v2ray
+//! subscription.
 
 use base64::{engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD}, Engine};
 use serde_json::{json, Value};
@@ -192,14 +196,14 @@ pub fn clash_yaml(proxies: &[Proxy]) -> String {
             "sudoku" => {
                 // Mihomo Sudoku outbound; fields must match the
                 // sidecar server config exactly (table/padding/aead).
+                // Mihomo fields (clash.md Sudoku): httpmask is a
+                // nested object {disable, mode}, not flat keys.
                 out.push_str(&format!(
-                    "    key: {}\n    aead-method: {}\n    table-type: prefer_entropy\n    padding-min: 5\n    padding-max: 15\n    enable-pure-downlink: true\n    http-mask: {}\n",
+                    "    key: {}\n    aead-method: {}\n    table-type: prefer_entropy\n    padding-min: 5\n    padding-max: 15\n    enable-pure-downlink: true\n    httpmask:\n      disable: {}\n      mode: {}\n",
                     yaml_str(&p.credential), yaml_str(&p.method),
-                    p.sudoku_httpmask_mode != "off"));
-                if p.sudoku_httpmask_mode != "off" {
-                    out.push_str(&format!("    http-mask-mode: {}\n",
-                        yaml_str(&p.sudoku_httpmask_mode)));
-                }
+                    p.sudoku_httpmask_mode == "off",
+                    yaml_str(if p.sudoku_httpmask_mode == "off" { "legacy" }
+                             else { &p.sudoku_httpmask_mode })));
             }
             _ => {}
         }
@@ -263,9 +267,28 @@ pub fn singbox_outbound(p: &Proxy) -> Value {
                         if p.security == "tls" { ";tls" } else { "" }));
                 }
             }
+            "sudoku" => {
+                // sing-box-extended/Hiddify outbound (docs verified
+                // 2026-12-23): key/aead_method/table_type/padding_*/
+                // enable_pure_downlink + http_mask{enabled,mode}.
+                // Without http_mask the mask defaults on (legacy);
+                // explicit enabled:false turns it off.
+                o["type"] = json!("sudoku");
+                o["key"] = json!(p.credential);
+                o["aead_method"] = json!(p.method);
+                o["table_type"] = json!("prefer_entropy");
+                o["padding_min"] = json!(5);
+                o["padding_max"] = json!(15);
+                o["enable_pure_downlink"] = json!(true);
+                o["http_mask"] = if p.sudoku_httpmask_mode == "off" {
+                    json!({"enabled": false})
+                } else {
+                    json!({"enabled": true, "mode": p.sudoku_httpmask_mode})
+                };
+            }
             _ => { o["type"] = json!(p.kind); }
         }
-        if p.kind != "ss" {
+        if p.kind != "ss" && p.kind != "sudoku" {
             if p.security == "tls" || p.security == "reality" {
                 let mut tls = json!({"enabled": true,
                     "server_name": if p.sni.is_empty() { &p.server } else { &p.sni },
@@ -301,7 +324,8 @@ pub fn singbox_outbound(p: &Proxy) -> Value {
 /// sing-box remote profile (client config with selector outbound).
 pub fn singbox_json(proxies: &[Proxy]) -> Value {
     let usable: Vec<&Proxy> = proxies.iter()
-        .filter(|p| matches!(p.kind.as_str(), "vless" | "vmess" | "trojan" | "ss")
+        .filter(|p| matches!(p.kind.as_str(),
+                "vless" | "vmess" | "trojan" | "ss" | "sudoku")
             && p.transport != "xhttp")
         .collect();
     let mut outbounds: Vec<Value> = vec![json!({
@@ -310,7 +334,8 @@ pub fn singbox_json(proxies: &[Proxy]) -> Value {
         "default": usable.first().map(|p| p.name.clone()).unwrap_or_default(),
     })];
     for p in proxies {
-        if !matches!(p.kind.as_str(), "vless" | "vmess" | "trojan" | "ss") { continue; }
+        if !matches!(p.kind.as_str(),
+            "vless" | "vmess" | "trojan" | "ss" | "sudoku") { continue; }
         // sing-box has no xhttp transport; a tcp-shaped entry
         // would be a dead config. xhttp stays in base64/clash-less
         // clients (v2rayNG/Xray).
@@ -358,6 +383,29 @@ mod tests {
         assert_eq!(ps[3].transport, "ws");
         assert_eq!(ps[3].security, "tls");
         assert_eq!(ps[3].host, "panel.example.com");
+    }
+
+    #[test]
+    fn sudoku_in_clash_and_singbox_with_verified_fields() {
+        let key = "ab".repeat(64);
+        let payload = URL_SAFE_NO_PAD.encode(format!(
+            r#"{{"n":"S1","h":"example.com","p":8447,"k":"{key}","a":"entropy","e":"chacha20-poly1305","m":1080}}"#));
+        let ps = parse_links(&[("sudoku".into(), format!("sudoku://{payload}"))]);
+        assert_eq!(ps.len(), 1);
+        let yaml = clash_yaml(&ps);
+        for needle in ["type: sudoku", "aead-method:", "table-type: prefer_entropy",
+                       "httpmask:", "disable: false", "mode: \"legacy\""] {
+            assert!(yaml.contains(needle), "clash sudoku missing {needle}:\n{yaml}");
+        }
+        assert!(!yaml.contains("http-mask"), "flat http-mask keys are wrong:\n{yaml}");
+        let cfg = singbox_json(&ps);
+        let ob = &cfg["outbounds"][1];
+        assert_eq!(ob["type"], "sudoku");
+        assert_eq!(ob["key"], key);
+        assert_eq!(ob["aead_method"], "chacha20-poly1305");
+        assert_eq!(ob["table_type"], "prefer_entropy");
+        assert_eq!(ob["http_mask"]["enabled"], true);
+        assert_eq!(ob["http_mask"]["mode"], "legacy");
     }
 
     #[test]

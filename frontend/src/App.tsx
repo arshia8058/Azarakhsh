@@ -18,8 +18,9 @@ import Operators from './pages/Operators';
 import Connections from './pages/Connections';
 import SpeedTest from './pages/SpeedTest';
 import Update from './pages/Update';
+import Sudoku from './pages/Sudoku';
 
-type Route = 'dashboard' | 'users' | 'user' | 'connections' | 'protocols' | 'inbounds' | 'subscriptions' | 'server' | 'speedtest' | 'update' | 'backup' | 'settings' | 'audit' | 'operators';
+type Route = 'dashboard' | 'users' | 'user' | 'connections' | 'protocols' | 'inbounds' | 'subscriptions' | 'sudoku' | 'server' | 'speedtest' | 'update' | 'backup' | 'settings' | 'audit' | 'operators';
 export type Role = 'owner' | 'admin' | 'operator' | 'viewer';
 const FULL: Role[] = ['owner', 'admin'];
 
@@ -37,6 +38,7 @@ const ICON_PATHS: Record<string, ReactNode> = {
   update: <><path d="M20 12a8 8 0 11-2.3-5.7" /><path d="M20.5 3.5v4h-4" /><path d="M12 16.5v-8M8.8 11.5L12 8.3l3.2 3.2" /></>,
   backup: <><ellipse cx="12" cy="5.8" rx="7.5" ry="2.8" /><path d="M4.5 5.8v12.4c0 1.5 3.4 2.8 7.5 2.8s7.5-1.3 7.5-2.8V5.8" /><path d="M4.5 12c0 1.5 3.4 2.8 7.5 2.8s7.5-1.3 7.5-2.8" /></>,
   audit: <><path d="M7 3.5h10a1 1 0 011 1V21l-3-2-3 2-3-2-3 2V4.5a1 1 0 011-1z" /><path d="M9.5 8.5h5M9.5 12h5M9.5 15.5h3" /></>,
+  sudoku: <><rect x="4" y="4" width="16" height="16" rx="2" /><path d="M9.3 4v16M14.7 4v16M4 9.3h16M4 14.7h16" /></>,
   settings: <><path d="M4 7h9M17 7h3M4 12h3M11 12h9M4 17h11M19 17h1" /><circle cx="15" cy="7" r="2" /><circle cx="9" cy="12" r="2" /><circle cx="17" cy="17" r="2" /></>,
 };
 function NavIcon({ route, active }: { route: Route; active: boolean }) {
@@ -56,6 +58,7 @@ const NAV: { route: Route; key: Key; roles: Role[]; group: Key }[] = [
   { route: 'protocols', group: 'groupNetwork', key: 'protocols', roles: FULL },
   { route: 'inbounds', group: 'groupNetwork', key: 'inbounds', roles: FULL },
   { route: 'subscriptions', group: 'groupNetwork', key: 'subscriptions', roles: ['owner', 'admin', 'operator'] },
+  { route: 'sudoku', group: 'groupNetwork', key: 'sudoku', roles: FULL },
   { route: 'server', group: 'groupSystem', key: 'server', roles: ['owner', 'admin', 'viewer'] },
   { route: 'speedtest', group: 'groupSystem', key: 'speedtest', roles: FULL },
   { route: 'update', group: 'groupSystem', key: 'update', roles: ['owner'] },
@@ -230,6 +233,7 @@ export default function App() {
         {shownRoute === 'protocols' && <Protocols />}
         {shownRoute === 'inbounds' && <Inbounds />}
         {shownRoute === 'subscriptions' && <Subscriptions />}
+        {shownRoute === 'sudoku' && <Sudoku />}
         {shownRoute === 'server' && <Server />}
         {shownRoute === 'speedtest' && <SpeedTest />}
         {shownRoute === 'update' && <Update />}

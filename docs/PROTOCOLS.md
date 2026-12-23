@@ -464,6 +464,23 @@ executable; no Sudoku code or binary is vendored into AZARAKHSH.
   `sudoku://` link and no Clash entry is issued — never a fake link.
   The user create/edit form has an independent Sudoku checkbox
   (never pre-checked for new users).
+- **Separate section & users:** Sudoku has its own hamburger-menu
+  section with its OWN users (`sudoku_users` table: name, split key,
+  volume, expiry, enabled, own subscription token) — independent of
+  main panel users. Each Sudoku user gets a dedicated
+  `/sudoku-sub/<token>` page/link. Sudoku configs are issued ONLY
+  where Sudoku clients read them: Clash/Mihomo YAML
+  (`?format=clash`, nested `httpmask: {disable, mode}`), sing-box
+  JSON (`?format=singbox`, Hiddify/sing-box-extended `type: sudoku`
+  with `aead_method`/`table_type`/`padding_*`/`http_mask` — Hiddify
+  notes testing only Hiddify-to-Hiddify, so the verified gate
+  stands), and the official `sudoku://` link. It is NEVER in the
+  base64 v2ray subscription or the main subscription page
+  (v2rayNG/Xray Sudoku is incompatible). Supporting clients:
+  ClashMetaForAndroid, Hiddify, Sudodroid, ZedSecure, Anywhere
+  (iOS), Sudoku Desktop. **FlClash is unconfirmed** (core switched
+  to Concord in 0.9.6, Sudoku not in its listed protocols; older
+  mihomo builds may work via Clash YAML — needs a real test).
 - **Fixed parameters** (client/server must match exactly):
   AEAD `chacha20-poly1305`, table/ascii `prefer_entropy`, padding
   5/15 (the official short-link parser hard-codes it), pure

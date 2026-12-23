@@ -59,6 +59,9 @@ pub fn authorize(role: &str, method: &str, path: &str) -> bool {
     if path == "/api/version" { return role == "owner" || role == "admin"; }
     // Speed test spawns a client core with a real user config and
     // consumes server bandwidth: owner/admin only, even for reads.
+    if path.starts_with("/api/sudoku-users") {
+        return role == "owner" || role == "admin";
+    }
     if path.starts_with("/api/speedtest") {
         return role == "owner" || role == "admin";
     }

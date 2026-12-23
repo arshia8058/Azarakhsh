@@ -75,15 +75,20 @@ async fn sudoku_verified_gate_and_no_master_leak() {
     let clash = vireon::subformats::clash_yaml(&vireon::subformats::parse_links(&links));
     assert!(clash.contains("type: sudoku"), "{clash}");
     assert!(clash.contains(&split), "{clash}");
-    assert!(clash.contains("http-mask-mode: \"ws\""), "{clash}");
+    assert!(clash.contains("httpmask:"), "{clash}");
+    assert!(clash.contains("mode: \"ws\""), "{clash}");
+    assert!(!clash.contains("http-mask"), "flat http-mask is not Mihomo format:\n{clash}");
     assert!(clash.contains("table-type: prefer_entropy"), "{clash}");
     assert!(!clash.contains(&master_private));
     assert!(!clash.contains(&master_public));
 
     // Sudoku is not a sing-box outbound here: excluded, not faked.
+    // sing-box JSON (Hiddify/sing-box-extended) DOES carry sudoku.
     let singbox = vireon::subformats::singbox_json(&vireon::subformats::parse_links(&links)).to_string();
-    assert!(!singbox.contains("sudoku"), "{singbox}");
-    assert!(!singbox.contains(&split), "{singbox}");
+    assert!(singbox.contains("\"type\":\"sudoku\""), "{singbox}");
+    assert!(singbox.contains(&split), "{singbox}");
+    assert!(singbox.contains("\"http_mask\""), "{singbox}");
+    assert!(!singbox.contains(&master_private));
 
     // Disabling the protocol again withholds the link.
     sqlx::query("UPDATE settings SET value='0' WHERE key='proto_sudoku_enabled'")

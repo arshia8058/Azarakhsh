@@ -1,5 +1,5 @@
 use crate::{audit, auth, backup, dashboard, geo, inbounds, maintenance, now, operators,
-            protocols, servers, settings, speedtest, subscriptions, telegram, telemetry, updater, users, AppState};
+            protocols, servers, settings, speedtest, subscriptions, sudoku_users, telegram, telemetry, updater, users, AppState};
 use axum::{extract::{Request, State}, http::{header, StatusCode},
            middleware::{self, Next}, response::{IntoResponse, Response},
            routing::{delete, get, post, put}, Json, Router};
@@ -108,6 +108,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/subscriptions", get(subscriptions::list_subscriptions))
         .route("/api/subscriptions/{id}/rotate", post(subscriptions::rotate_by_id))
         .route("/api/subscriptions/{id}/revoke", post(subscriptions::revoke_by_id))
+        .route("/api/sudoku-users", get(sudoku_users::list).post(sudoku_users::create))
+        .route("/api/sudoku-users/{id}", put(sudoku_users::update).patch(sudoku_users::update).delete(sudoku_users::delete))
+        .route("/api/sudoku-users/{id}/rotate-token", post(sudoku_users::rotate_token))
         .route("/api/protocols", get(protocols::list_protocols))
         .route("/api/protocols/validate", post(protocols::validate))
         .route("/api/protocols/diagnostics", get(protocols::diagnostics))
@@ -169,6 +172,7 @@ pub fn router(state: AppState) -> Router {
         .route("/sub/{token}/wireguard.conf", get(subscriptions::public_wireguard_conf))
         .route("/sub/{token}/amneziawg.conf", get(subscriptions::public_amneziawg_conf))
         .route("/api/sub/{token}/info", get(subscriptions::public_info))
+        .route("/sudoku-sub/{token}", get(sudoku_users::public_sub))
         // Core-agent telemetry: token-header auth inside the handlers,
         // deliberately outside the session/CSRF middleware.
         .route("/api/telemetry/ingest", post(telemetry::ingest))

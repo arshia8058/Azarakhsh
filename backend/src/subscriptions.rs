@@ -670,8 +670,11 @@ pub async fn public_sub(
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
     if wants_html(accept, q.format.as_deref()) {
         // The page renders for every status so the user sees why.
+        // Sudoku has its own section/users/subscription; it is not
+        // shown on the main subscription page.
         let links = if status == "active" {
-            build_links(&pool, &user).await?
+            build_links(&pool, &user).await?.into_iter()
+                .filter(|(proto, _)| proto != "sudoku").collect()
         } else { vec![] };
         let map = settings::get_all(&pool).await;
         let geo = geo::from_map(&map);
@@ -700,7 +703,10 @@ pub async fn public_sub(
             &crate::subformats::singbox_json(
                 &crate::subformats::parse_links(&links))).unwrap_or_default(),
             "application/json; charset=utf-8"),
-        _ => (B64.encode(links.iter().map(|(_, l)| l.as_str())
+        // Base64 v2ray format NEVER carries Sudoku (v2rayNG/Xray
+        // sudoku is an incompatible finalmask); clash/singbox above do.
+        _ => (B64.encode(links.iter().filter(|(proto, _)| proto != "sudoku")
+            .map(|(_, l)| l.as_str())
             .collect::<Vec<_>>().join("\n")), "text/plain; charset=utf-8"),
     };
     let mut resp = body.into_response();
