@@ -133,6 +133,9 @@ export default function Sponsor() {
           {data?.system_enabled ? t('disable') : t('enable')}</button>
       </div>
       <p className="text-sm text-muted leading-relaxed mt-2">{t('sponsorTruth')}</p>
+      <p className="text-sm leading-relaxed mt-2">
+        {mt.mode === 'middle' ? t('sponsorModeMiddle') : t('sponsorModeDirect')}
+      </p>
       <p className="text-xs text-muted mt-2" dir="ltr">
         {t('sponsorCore')} · {mt.host || '—'}:{mt.port} · SNI {mt.sni || '—'}
       </p>

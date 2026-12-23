@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
 """Sync the telemt MTProto config from the panel API.
 
-MTProto in AZARAKHSH is served by telemt (middle-proxy mode), not
-mtg: mtg v2 removed sponsored-channel (adtag) support. The panel is
+MTProto in AZARAKHSH is served by telemt, not mtg: mtg v2 removed
+sponsored-channel (adtag) support. Transport mode is automatic:
+middle-proxy only while a sponsor adtag is active (the ME hop is
+required to present it but costs latency/throughput), direct-DC
+otherwise for speed. The panel is
 the single source of truth:
 
   GET /api/protocols/mtproto/server-config
       -> {mtproto_enabled, telemt_config_toml, config{...}}
 
 Rules (same as sync_sudoku.py): config only from the panel API (never
-the DB); abort on any `enc:` ciphertext; validate shape (middle-proxy
-on, [access.users] secrets exactly 32 hex, ad tags exactly 32 hex —
+the DB); abort on any `enc:` ciphertext; validate shape (mode line
+present and consistent with any ad tags, [access.users] secrets
+exactly 32 hex, ad tags exactly 32 hex —
 telemt silently disables an invalid global ad_tag, so we refuse it
 here instead); atomic write mode 600 (carries proxy secrets), only
 when changed; restart via VIREON_MTPROTO_RESTART_CMD after a change,
@@ -66,9 +70,11 @@ def _section_lines(text, section):
 
 def validate_mtproto_config(text):
     """Shape-check the telemt TOML; return the secret-group count."""
-    if "use_middle_proxy = true" not in text:
-        raise ValueError("telemt use_middle_proxy must be true "
-                         "(sponsored channels need middle-proxy mode)")
+    middle = "use_middle_proxy = true" in text
+    direct = "use_middle_proxy = false" in text
+    if middle == direct:
+        raise ValueError("telemt config must set use_middle_proxy "
+                         "exactly once (true or false)")
     users = {}
     for line in _section_lines(text, "access.users"):
         m = _USER_LINE.match(line)
@@ -87,6 +93,10 @@ def validate_mtproto_config(text):
     m = re.search(r'(?m)^ad_tag\s*=\s*"([^"]*)"', text)
     if m and not _HEX32.match(m.group(1)):
         raise ValueError("telemt global ad_tag must be 32 hex")
+    # An adtag can only be presented in middle-proxy mode; a direct
+    # config carrying tags would silently never show the channel.
+    if direct and (m or _section_lines(text, "access.user_ad_tags")):
+        raise ValueError("telemt ad tags require use_middle_proxy = true")
     m = re.search(r'(?m)^port\s*=\s*(\d+)\s*$', text)
     if not m or not (1 <= int(m.group(1)) <= 65535):
         raise ValueError("telemt server port out of range")

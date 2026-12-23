@@ -1005,16 +1005,23 @@ pub fn validate_server_config(protocol: &str, cfg: &Value) -> Result<(), String>
     let port = cfg.get("listen_port").and_then(|v| v.as_i64()).ok_or("missing listen_port")?;
     if !(1..=65535).contains(&port) { return Err("port out of range".into()); }
     if protocol == "mtproto" {
-        // telemt: middle-proxy mode is required for sponsored
-        // channels; users are secret groups in [access.users].
+        // telemt: users are secret groups in [access.users].
+        // Middle-proxy mode is required ONLY when an adtag is
+        // present (sponsored channel); without one the panel emits
+        // direct-DC mode for speed. Either way the mode line must
+        // exist and must not contradict the tags.
         if cfg.get("engine").and_then(|v| v.as_str()) != Some("telemt") {
             return Err("mtproto engine must be telemt".into());
         }
         let toml = cfg.get("telemt_config_toml").and_then(|v| v.as_str())
             .unwrap_or("");
-        if !toml.contains("use_middle_proxy = true")
-            || !toml.contains("[access.users]") {
-            return Err("mtproto telemt_config_toml missing middle-proxy/users".into());
+        let middle = toml.contains("use_middle_proxy = true");
+        let direct = toml.contains("use_middle_proxy = false");
+        let has_tag = toml.contains("ad_tag =")
+            || toml.contains("[access.user_ad_tags]");
+        if middle == direct || !toml.contains("[access.users]")
+            || (has_tag && !middle) {
+            return Err("mtproto telemt_config_toml mode/users inconsistent".into());
         }
         if cfg.get("users").is_some() {
             return Err("mtproto config must not carry per-user entries".into());
@@ -1941,7 +1948,8 @@ mod tests {
         assert!(full.starts_with("ee0123456789abcdef0123456789abcdef"));
         let no = mtg_config_toml(25167, &full, "");
         assert!(no.contains("port = 25167") && no.contains("[access.users]")
-            && !no.contains("ad_tag"), "{no}");
+            && !no.contains("ad_tag")
+            && no.contains("use_middle_proxy = false"), "{no}");
         let yes = mtg_config_toml(25167, &full, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
         assert!(yes.contains("ad_tag = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")
             && yes.contains("use_middle_proxy = true"), "{yes}");

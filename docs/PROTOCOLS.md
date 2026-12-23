@@ -282,10 +282,23 @@ working. `GET /api/protocols/mtproto/server-config` returns the
 telemt shape plus ready `telemt_config_toml` (legacy field name
 `mtg_config_toml` carries the same text for older tooling).
 
+Transport mode is automatic: middle-proxy (ME) mode costs an extra
+hop through Telegram middle-end servers, so it is enabled ONLY
+while a sponsor adtag is actually active (system on + enabled
+channel + valid adtag). With no active sponsor the generated
+config uses direct-DC mode (`use_middle_proxy = false`, telemt
+docs: straight TCP to Telegram DCs, simple and fast; no ad_tag or
+CDN-DC support) plus `fast_mode = true`. Saving the first valid
+adtag flips the config to middle mode; disabling/removing the
+last one flips back. Secrets, tg:// links and the @MTProxybot
+registration are unaffected by the flip; the sync script restarts
+the core only when the config file actually changed, and refuses a
+direct config that carries ad tags (the channel could never show).
+
 Deploy: `scripts/install_telemt.sh [dest]` installs pinned telemt
 3.5.17 (musl, release .sha256 verified). `scripts/sync_mtproto.py`
 fetches the server-config (owner/admin only), rejects `enc:`
-ciphertext, validates middle-proxy mode + 32-hex secrets/tags,
+ciphertext, validates mode/tag consistency + 32-hex secrets/tags,
 writes atomically mode 600 (`VIREON_MTPROTO_CONFIG`), restarts via
 `VIREON_MTPROTO_RESTART_CMD` only on change and rolls back on
 failure; MTProto disabled removes the config and stops the core.
