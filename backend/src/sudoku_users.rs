@@ -185,10 +185,21 @@ fn html_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// GET /sudoku-sub/{token}[?format=clash|singbox|link]
-/// Dedicated Sudoku subscription: HTML page with import buttons ONLY
-/// for clients that support Sudoku, or the raw Clash YAML / sing-box
-/// JSON / official sudoku:// link. No base64 v2ray format exists here.
+fn qr_svg(link: &str) -> String {
+    use qrcode::render::svg;
+    match qrcode::QrCode::new(link.as_bytes()) {
+        Ok(code) => code.render::<svg::Color>().min_dimensions(180,180)
+            .dark_color(svg::Color("#080711")).light_color(svg::Color("#ffffff")).build(),
+        Err(_) => String::new(),
+    }
+}
+fn fmt_bytes(n:i64)->String{const U:[&str;5]=["B","KB","MB","GB","TB"];let mut v=n.max(0) as f64;let mut i=0;while v>=1024.0&&i<4{v/=1024.0;i+=1}if i==0{format!("{} B",n.max(0))}else{format!("{v:.2} {}",U[i])}}
+fn fmt_date(e:Option<i64>)->String{match e{Some(v) if v>0=>crate::dashboard::date_string(v),_=>"بدون انقضا".into()}}
+
+/// GET /sudoku-sub/{token}[?format=clash|singbox|link|html]
+/// Browsers always get the full storm-design page (even when Sudoku is
+/// disabled/unverified or the account is inactive, with the Persian
+/// reason); clients keep raw clash/singbox/link formats unchanged.
 pub async fn public_sub(State(state): State<AppState>, Path(token): Path<String>,
                         Query(q): Query<SubQuery>, headers: HeaderMap)
     -> Result<Response, ApiError>
@@ -202,36 +213,46 @@ pub async fn public_sub(State(state): State<AppState>, Path(token): Path<String>
     let user = row_json(&row);
     let map = settings::get_all(&pool).await;
     let ps = settings::protocol_settings(&map, "sudoku");
-    // Verified gate + enabled + account status: no config otherwise.
-    if !ps.enabled || !ps.sudoku_verified || user["status"] != "active" {
-        let mut resp = (StatusCode::FORBIDDEN,
-            "sudoku subscription unavailable").into_response();
+    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let wants_html = crate::subscriptions::wants_html(Some(accept), q.format.as_deref());
+    let reason: Option<&str> = if !ps.enabled {
+        Some("سرویس Sudoku هنوز فعال نشده است؛ مدیر پنل باید آن را روشن کند.")
+    } else if !ps.sudoku_verified {
+        Some("Sudoku هنوز روی گوشی تست و تأیید نشده است؛ تا تأیید نهایی، کانفیگ صادر نمی‌شود.")
+    } else if user["status"] == "expired" {
+        Some("اشتراک Sudoku شما منقضی شده است. برای تمدید با پشتیبانی در تماس باشید.")
+    } else if user["status"] == "volume_exceeded" {
+        Some("حجم اشتراک Sudoku شما تمام شده است. برای افزایش حجم با پشتیبانی در تماس باشید.")
+    } else if user["status"] != "active" {
+        Some("حساب Sudoku شما غیرفعال است. برای فعال‌سازی با پشتیبانی در تماس باشید.")
+    } else { None };
+    if let Some(reason) = reason {
+        if wants_html {
+            let mut resp = render_page(&user, &token, None, Some(reason)).into_response();
+            resp.headers_mut().insert(header::CONTENT_TYPE, "text/html; charset=utf-8".parse().unwrap());
+            resp.headers_mut().insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+            return Ok(resp);
+        }
+        let mut resp = (StatusCode::FORBIDDEN, "sudoku subscription unavailable").into_response();
         resp.headers_mut().insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
         return Ok(resp);
     }
     let host = if !ps.host.is_empty() { ps.host.clone() }
-        else if !crate::inbounds::front_domain().is_empty() {
-            crate::inbounds::front_domain()
-        } else { map.get("host").cloned().unwrap_or_default() };
+        else if !crate::inbounds::front_domain().is_empty() { crate::inbounds::front_domain() }
+        else { map.get("host").cloned().unwrap_or_default() };
     let key = secrets::decrypt_secret(&row.get::<String, _>("key_encrypted"))
         .map_err(|e| ApiError::internal(format!("sudoku key: {e}")))?;
     let name = format!("AZARAKHSH Sudoku · {}", user["name"].as_str().unwrap_or(""));
     let link = protocols::sudoku_link(&key, &host, ps.port, &name,
         &ps.sudoku_httpmask_mode).map_err(ApiError::internal)?;
     let proxies = subformats::parse_links(&[("sudoku".into(), link.clone())]);
-    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok())
-        .unwrap_or("");
     let (body, ctype) = match q.format.as_deref() {
-        Some("clash") => (subformats::clash_yaml(&proxies),
-                          "text/yaml; charset=utf-8"),
+        Some("clash") => (subformats::clash_yaml(&proxies), "text/yaml; charset=utf-8"),
         Some("singbox") | Some("sing-box") => (
-            serde_json::to_string(&subformats::singbox_json(&proxies))
-                .unwrap_or_default(), "application/json; charset=utf-8"),
+            serde_json::to_string(&subformats::singbox_json(&proxies)).unwrap_or_default(),
+            "application/json; charset=utf-8"),
         Some("link") => (link.clone(), "text/plain; charset=utf-8"),
-        _ if accept.contains("text/html") => (
-            render_page(&user, &token, &link), "text/html; charset=utf-8"),
-        // Default for clients fetching the URL: Clash YAML (CMFA and
-        // other Mihomo clients import subscription URLs directly).
+        _ if wants_html => (render_page(&user, &token, Some(&link), None), "text/html; charset=utf-8"),
         _ => (subformats::clash_yaml(&proxies), "text/yaml; charset=utf-8"),
     };
     let mut resp = body.into_response();
@@ -240,42 +261,184 @@ pub async fn public_sub(State(state): State<AppState>, Path(token): Path<String>
     let volume = user["volume_limit_bytes"].as_i64().unwrap_or(0);
     let used = user["used_bytes"].as_i64().unwrap_or(0);
     let expire = user["expires_at"].as_i64().unwrap_or(0);
-    if let Ok(v) = format!("upload=0; download={used}; total={volume}; expire={expire}")
-        .parse() {
+    if let Ok(v) = format!("upload=0; download={used}; total={volume}; expire={expire}").parse() {
         resp.headers_mut().insert("subscription-userinfo", v);
     }
     Ok(resp)
 }
 
-fn render_page(user: &Value, token: &str, link: &str) -> String {
+fn render_page(user: &Value, token: &str, link: Option<&str>, reason: Option<&str>) -> String {
     let name = html_escape(user["name"].as_str().unwrap_or(""));
-    // Import buttons ONLY for Sudoku-capable clients. FlClash is
-    // listed as unconfirmed (core switched to Concord in 0.9.6,
-    // Sudoku not in its listed protocols; older mihomo builds may
-    // work via Clash YAML — needs a real test, not guaranteed).
-    format!(r##"<!DOCTYPE html><html lang="fa" dir="rtl"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>AZARAKHSH Sudoku · {name}</title>
-<style>body{{font-family:system-ui,sans-serif;background:#05070c;color:#f5f0e6;margin:0;padding:20px}}
-.card{{max-width:560px;margin:auto;background:#10141f;border:1px solid #2a3040;border-radius:18px;padding:20px}}
-a.btn,button{{display:block;width:100%;box-sizing:border-box;margin:8px 0;padding:12px;border-radius:12px;
-background:#ffb224;color:#111;font-weight:700;text-align:center;text-decoration:none;border:0;font-size:15px}}
-a.ghost{{background:#1a2030;color:#f5f0e6}}code{{word-break:break-all;font-size:11px;color:#9aa3b5}}
-.muted{{color:#9aa3b5;font-size:13px;line-height:1.8}}</style></head><body>
-<div class="card"><h2>⚡ Sudoku · {name}</h2>
-<p class="muted">این اشتراک فقط Sudoku است و فقط در برنامه‌های زیر کار می‌کند؛
-در v2rayNG و Xray کار نمی‌کند.</p>
-<a class="btn" id="cmfa" href="#">افزودن به ClashMetaForAndroid</a>
-<a class="btn" id="hiddify" href="#">افزودن به Hiddify</a>
-<a class="btn ghost" href="{link}">افزودن با لینک Sudoku (Sudodroid / ZedSecure / Anywhere / دسکتاپ)</a>
-<button onclick="navigator.clipboard.writeText(document.getElementById('lnk').textContent)">کپی لینک Sudoku</button>
-<code id="lnk">{link}</code>
-<p class="muted">FlClash: تأیید نشده — از نسخه 0.9.6 هسته‌اش عوض شده و Sudoku در
-فهرست پروتکل‌هایش نیست؛ نسخه‌های قدیمی‌تر شاید با Clash YAML کار کنند. نیاز به تست واقعی دارد.</p>
-</div><script>
-var base=location.origin+'/sudoku-sub/{token}';
-var enc=encodeURIComponent;
-document.getElementById('cmfa').href='clashmeta://install-config?url='+enc(base+'?format=clash')+'&name='+enc('AZARAKHSH Sudoku');
-document.getElementById('hiddify').href='hiddify://import/'+enc(base+'?format=singbox')+'#AZARAKHSH-Sudoku';
-</script></body></html>"##)
+    let status = user["status"].as_str().unwrap_or("active");
+    let (status_fa, status_cls) = if reason.is_some() && status == "active" {
+        ("در انتظار فعال‌سازی", "bad")
+    } else { match status {
+        "active" => ("فعال", "ok"), "expired" => ("منقضی", "bad"),
+        "volume_exceeded" => ("اتمام حجم", "bad"), _ => ("غیرفعال", "bad"),
+    }};
+    let used = user["used_bytes"].as_i64().unwrap_or(0);
+    let total = user["volume_limit_bytes"].as_i64().unwrap_or(0);
+    let unlimited = total == 0;
+    let remaining = if unlimited { 0 } else { (total - used).max(0) };
+    let percent = if unlimited { 0.0 } else { (used as f64 / total as f64 * 100.0).clamp(0.0, 100.0) };
+    let total_s = if unlimited { "نامحدود".into() } else { fmt_bytes(total) };
+    let remaining_s = if unlimited { "نامحدود".into() } else { fmt_bytes(remaining) };
+    let expires = user["expires_at"].as_i64();
+    let days_s = expires.filter(|e| *e > 0)
+        .map(|e| (((e - now()).max(0) as f64 / 86_400.0).ceil() as i64).to_string())
+        .unwrap_or_else(|| "—".into());
+    let reason_block = reason.map(|r| format!(
+        "<div class=\"notice\">{}</div>", html_escape(r))).unwrap_or_default();
+    // Add-to-app only for Sudoku-capable clients; FlClash unconfirmed.
+    let apps_block = if link.is_some() { r#"<div class="card"><h2>ورود خودکار به برنامه</h2>
+<p class="muted" style="margin:0 0 12px">این اشتراک فقط Sudoku است و فقط در برنامه‌های زیر کار می‌کند؛ در v2rayNG و Xray کار نمی‌کند. اگه برنامه باز نشد، «کپی لینک اشتراک» رو بزن و دستی واردش کن.</p>
+<div class="apps">
+<button type="button" class="app" onclick="importApp('cmfa',this)">Clash Meta<span>اندروید · CMFA</span></button>
+<button type="button" class="app" onclick="importApp('hiddify',this)">Hiddify<span>همه دستگاه‌ها</span></button>
+<button type="button" class="app" onclick="importApp('link',this)">Sudodroid<span>اندروید · رسمی Sudoku</span></button>
+<button type="button" class="app" onclick="importApp('link',this)">ZedSecure<span>اندروید</span></button>
+<button type="button" class="app" onclick="importApp('link',this)">Anywhere Proxy<span>آیفون</span></button>
+<button type="button" class="app" onclick="importApp('link',this)">Sudoku Desktop<span>ویندوز · مک · لینوکس</span></button>
+</div>
+<p class="muted" style="margin:12px 0 0">FlClash: تأیید نشده — از نسخه 0.9.6 هسته‌اش عوض شده و Sudoku در فهرست پروتکل‌هایش نیست؛ نسخه‌های قدیمی‌تر شاید با Clash YAML کار کنند. نیاز به تست واقعی دارد.</p>
+</div>"#.to_string() } else { String::new() };
+    let cfg_block = match link {
+        Some(l) => {
+            let qr = qr_svg(l);
+            let qr_block = if qr.is_empty() { String::new() } else {
+                format!("<button type=\"button\" class=\"ghost\" onclick=\"toggleQr()\">QR</button><div class=\"qr\" id=\"qr\" hidden>{qr}</div>") };
+            format!(r#"<div class="card"><h2>کانفیگ Sudoku</h2><div class="cfg">
+<div class="cfg-head"><span class="cfg-name">AZARAKHSH Sudoku</span><span class="muted" dir="ltr">sudoku</span></div>
+<textarea class="cfg-link" dir="ltr" readonly rows="2" id="cfg">{}</textarea>
+<div class="cfg-actions"><button type="button" class="copy" onclick="copyCfg(this)">کپی کانفیگ</button>{qr_block}</div>
+</div></div>"#, html_escape(l))
+        }
+        None => String::new(),
+    };
+    let sub_qr = qr_svg(&format!("/sudoku-sub/{token}"));
+    let sub_qr_block = if sub_qr.is_empty() { String::new() } else {
+        format!("<button type=\"button\" class=\"ghost\" onclick=\"toggleSubQr()\">QR لینک اشتراک</button><div class=\"qr\" id=\"qr-sub\" hidden>{sub_qr}</div>") };
+    format!(r#"<!DOCTYPE html>
+<html lang="fa" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>AZARAKHSH Sudoku — اشتراک {name}</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 64 64%27%3E%3Crect width=%2764%27 height=%2764%27 rx=%2716%27 fill=%27%2305070C%27/%3E%3Cpath d=%27M39 4L16 39h12l-3 21 25-35H37z%27 fill=%27%23FFB224%27 stroke=%27%23FFB224%27 stroke-width=%273%27 stroke-linejoin=%27round%27/%3E%3C/svg%3E">
+<style>
+*{{box-sizing:border-box}}
+body{{margin:0;color:#F4F7FC;min-height:100dvh;font-family:"Vazirmatn Variable",Vazirmatn,Tahoma,system-ui,-apple-system,"Segoe UI",sans-serif;padding:22px 14px 30px;background-color:#05070C;background-image:radial-gradient(760px 380px at 85% -8%,rgba(56,189,248,.16),transparent 62%),radial-gradient(640px 420px at 8% 108%,rgba(255,178,36,.12),transparent 60%),repeating-linear-gradient(115deg,rgba(125,211,252,.035) 0 1px,transparent 1px 16px),linear-gradient(180deg,#0A1120 0%,#05070C 46%,#030408 100%);background-attachment:fixed}}
+::selection{{background:rgba(255,178,36,.4)}}
+.wrap{{max-width:560px;margin:0 auto}}
+.brand{{display:flex;align-items:center;gap:12px;margin-bottom:16px}}
+.brand-name{{font-weight:800;font-size:21px;letter-spacing:.14em}}
+.brand-sub{{color:#A3B1C6;font-size:13px}}
+.card{{position:relative;background:linear-gradient(160deg,rgba(125,211,252,.06),transparent 45%),#0C101B;border:1px solid #26334C;padding:22px;margin-bottom:14px;clip-path:polygon(0 0,calc(100% - 20px) 0,100% 20px,100% 100%,20px 100%,0 calc(100% - 20px));box-shadow:0 14px 34px rgba(0,0,0,.45)}}
+.card::before{{content:"";position:absolute;top:0;inset-inline-start:20px;width:38px;height:2px;background:linear-gradient(-90deg,#FFB224,rgba(255,178,36,0));transform:skewX(-32deg)}}
+h1{{font-size:24px;margin:0 0 4px}}.muted{{color:#A3B1C6;font-size:13px;line-height:1.9}}
+.badge{{display:inline-block;padding:3px 14px;font-size:13px;font-weight:800;clip-path:polygon(0 0,calc(100% - 8px) 0,100% 8px,100% 100%,8px 100%,0 calc(100% - 8px))}}
+.ok{{background:rgba(52,211,153,.16);color:#34D399;border:1px solid rgba(52,211,153,.4)}}
+.bad{{background:rgba(255,80,80,.13);color:#ff8a8a;border:1px solid rgba(255,80,80,.4)}}
+.notice{{margin-top:14px;background:rgba(255,138,61,.1);border:1px solid rgba(255,138,61,.45);color:#FFCF9E;padding:12px 14px;line-height:1.9;font-size:14px;clip-path:polygon(0 0,calc(100% - 12px) 0,100% 12px,100% 100%,12px 100%,0 calc(100% - 12px))}}
+.bar{{height:12px;background:#070B13;border:1px solid #17202F;overflow:hidden;margin:14px 0 6px;clip-path:polygon(0 0,calc(100% - 7px) 0,100% 7px,100% 100%,7px 100%,0 calc(100% - 7px))}}
+.fill{{height:100%;width:{percent:.1}%;background:linear-gradient(90deg,#FF8A1E,#FFB224 55%,#FFE9B0);box-shadow:0 0 16px rgba(255,178,36,.55)}}
+.grid{{display:grid;grid-template-columns:1fr 1fr;gap:12px}}
+.kv{{background:linear-gradient(180deg,#121826,#0A0F1A);border:1px solid #17202F;padding:12px 14px;clip-path:polygon(0 0,calc(100% - 12px) 0,100% 12px,100% 100%,12px 100%,0 calc(100% - 12px))}}
+.kv .k{{color:#A3B1C6;font-size:12px;margin-bottom:4px}}.kv .v{{font-weight:800;font-size:16px}}
+button{{width:100%;padding:14px;border:none;color:#05070C;background:linear-gradient(120deg,#FFE9B0,#FFB224 45%,#FF8A1E);font-size:16px;font-weight:800;cursor:pointer;font-family:inherit;clip-path:polygon(0 0,calc(100% - 10px) 0,100% 10px,100% 100%,10px 100%,0 calc(100% - 10px));box-shadow:0 0 24px rgba(255,178,36,.25);-webkit-tap-highlight-color:transparent}}
+button:hover{{filter:brightness(1.07)}}button:active{{transform:scale(.985)}}
+button:focus-visible,textarea:focus-visible{{outline:2px solid #38BDF8;outline-offset:2px}}
+h2{{font-size:16px;margin:0 0 12px;font-weight:800}}
+h2::before{{content:"";display:inline-block;width:3px;height:16px;margin-inline-end:9px;vertical-align:-2px;background:linear-gradient(180deg,#FFB224,#38BDF8);clip-path:polygon(0 0,100% 0,100% 65%,0 100%)}}
+.cfg{{background:linear-gradient(180deg,#121826,#0A0F1A);border:1px solid #26334C;padding:14px;clip-path:polygon(0 0,calc(100% - 16px) 0,100% 16px,100% 100%,16px 100%,0 calc(100% - 16px))}}
+.cfg-head{{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px}}
+.cfg-name{{font-weight:800}}.cfg-head .muted{{color:#7DD3FC;font-weight:700}}
+.cfg-link{{width:100%;background:#05070C;color:#FFCF6B;border:1px solid #17202F;padding:10px;font-size:12px;resize:none;word-break:break-all;font-family:ui-monospace,monospace;clip-path:polygon(0 0,calc(100% - 9px) 0,100% 9px,100% 100%,9px 100%,0 calc(100% - 9px))}}
+.cfg-actions{{display:flex;gap:8px;margin-top:10px}}
+.cfg-actions .copy{{flex:1;padding:12px;font-size:15px}}
+.ghost{{background:rgba(56,189,248,.08)!important;color:#7DD3FC!important;border:1px solid rgba(56,189,248,.4)!important;box-shadow:none!important}}
+.cfg-actions .ghost{{width:auto;padding:12px 18px;font-size:15px}}
+.qr{{margin-top:12px;background:#fff;padding:12px;text-align:center;clip-path:polygon(0 0,calc(100% - 16px) 0,100% 16px,100% 100%,16px 100%,0 calc(100% - 16px))}}
+.qr svg{{max-width:200px;height:auto}}
+.actions{{display:grid;gap:10px;margin-bottom:14px}}
+.apps{{display:grid;grid-template-columns:1fr 1fr;gap:10px}}
+.app{{background:linear-gradient(180deg,#121826,#0A0F1A);color:#F4F7FC;border:1px solid #26334C;padding:14px 10px;box-shadow:none;display:flex;flex-direction:column;gap:3px;align-items:center}}
+.app:hover{{border-color:rgba(56,189,248,.6)}}
+.app span{{color:#A3B1C6;font-size:12px;font-weight:400}}
+@media (max-width:420px){{.grid{{gap:8px}}.card{{padding:18px 16px}}body{{padding:16px 10px 24px}}}}
+@media (prefers-reduced-motion:reduce){{*{{transition:none!important}}}}
+</style></head><body><div class="wrap">
+<div class="brand">
+<svg width='50' height='50' viewBox='0 0 64 64' role='img' aria-label='AZARAKHSH' style='filter:drop-shadow(0 0 14px rgba(255,178,36,.4))'><defs><linearGradient id='az-bg' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='#16233C'/><stop offset='.55' stop-color='#0C101B'/><stop offset='1' stop-color='#05070C'/></linearGradient><linearGradient id='az-bolt' x1='0' y1='0' x2='.6' y2='1'><stop offset='0' stop-color='#FFE9B0'/><stop offset='.55' stop-color='#FFB224'/><stop offset='1' stop-color='#FF8A1E'/></linearGradient></defs><rect x='.75' y='.75' width='62.5' height='62.5' rx='17.5' fill='url(#az-bg)' stroke='#38BDF8' stroke-opacity='.45' stroke-width='1.5'/><path d='M38 6L18 38h11l-3 20 22-32H36z' fill='url(#az-bolt)' stroke='url(#az-bolt)' stroke-width='3' stroke-linejoin='round'/></svg>
+<div><div class="brand-name" dir="ltr">AZARAKHSH</div><div class="brand-sub">اشتراک Sudoku</div></div></div>
+<div class="card">
+<h1 dir="ltr">{name}</h1>
+<p class="muted">اشتراک Sudoku آذرخش</p>
+<span class="badge {status_cls}">{status_fa}</span>
+{reason_block}
+<div class="bar"><div class="fill"></div></div>
+<p class="muted">{used_s} از {total_s} مصرف شده ({percent:.1}٪)</p>
+</div>
+<div class="card"><div class="grid">
+<div class="kv"><div class="k">حجم اولیه (کل)</div><div class="v">{total_s}</div></div>
+<div class="kv"><div class="k">مصرف‌شده</div><div class="v">{used_s}</div></div>
+<div class="kv"><div class="k">باقی‌مانده</div><div class="v">{remaining_s}</div></div>
+<div class="kv"><div class="k">وضعیت</div><div class="v">{status_fa}</div></div>
+<div class="kv"><div class="k">تاریخ انقضا</div><div class="v" dir="ltr">{expiry_date}</div></div>
+<div class="kv"><div class="k">روز باقی‌مانده</div><div class="v">{days_s}</div></div>
+</div></div>
+{apps_block}
+{cfg_block}
+<div class="actions">
+<button type="button" class="ghost" onclick="copyText(location.origin+location.pathname,this)">کپی لینک اشتراک</button>
+{sub_qr_block}
+</div>
+<p class="muted" style="text-align:center;margin-top:14px">لینک اشتراک را در یکی از برنامه‌های پشتیبانی‌کننده Sudoku وارد کنید تا کانفیگ خودکار دریافت شود.</p>
+</div>
+<script>
+function done(btn){{var o=btn.innerHTML;btn.textContent='کپی شد ✓';setTimeout(function(){{btn.innerHTML=o}},1600)}}
+function fallbackCopy(text){{var ta=document.createElement('textarea');ta.value=text;ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);ta.focus();ta.select();try{{document.execCommand('copy')}}catch(e){{}}document.body.removeChild(ta)}}
+function copyText(text,btn){{if(navigator.clipboard&&window.isSecureContext){{navigator.clipboard.writeText(text).then(function(){{done(btn)}},function(){{fallbackCopy(text);done(btn)}})}}else{{fallbackCopy(text);done(btn)}}}}
+function copyCfg(btn){{copyText(document.getElementById('cfg').value,btn)}}
+function toggleQr(){{var el=document.getElementById('qr');if(el)el.hidden=!el.hidden}}
+function toggleSubQr(){{var el=document.getElementById('qr-sub');if(el)el.hidden=!el.hidden}}
+function importApp(app,btn){{
+var base=location.origin+location.pathname;var enc=encodeURIComponent;
+var cfg=document.getElementById('cfg');
+var url={{cmfa:'clashmeta://install-config?url='+enc(base+'?format=clash')+'&name='+enc('AZARAKHSH Sudoku'),
+hiddify:'hiddify://import/'+enc(base+'?format=singbox')+'#AZARAKHSH-Sudoku',
+link:cfg?cfg.value:base}}[app];
+copyText(base,btn);
+setTimeout(function(){{location.href=url}},350)}}
+</script>
+</body></html>"#,
+        used_s = fmt_bytes(used), expiry_date = fmt_date(expires),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn unavailable_page_renders_full_ui_with_reason() {
+        let user = json!({"name":"ali","status":"active","used_bytes":0,
+            "volume_limit_bytes":1073741824,"expires_at":null});
+        let html = render_page(&user, "tok123", None,
+            Some("سرویس Sudoku هنوز فعال نشده است؛ مدیر پنل باید آن را روشن کند."));
+        assert!(html.contains("dir=\"rtl\"") && html.contains("AZARAKHSH"));
+        assert!(html.contains("هنوز فعال نشده"));
+        assert!(html.contains("کپی لینک اشتراک") && html.contains("QR لینک اشتراک"));
+        assert!(!html.contains("sudoku://"), "no config while unavailable");
+    }
+    #[test]
+    fn active_page_has_app_buttons_and_qr() {
+        let user = json!({"name":"ali","status":"active","used_bytes":0,
+            "volume_limit_bytes":0,"expires_at":null});
+        let html = render_page(&user, "tok123",
+            Some("sudoku://example"), None);
+        for app in ["Clash Meta","Hiddify","Sudodroid","ZedSecure",
+                    "Anywhere Proxy","Sudoku Desktop","FlClash"] {
+            assert!(html.contains(app), "missing {app}");
+        }
+        assert!(html.contains("تأیید نشده"));
+    }
 }
