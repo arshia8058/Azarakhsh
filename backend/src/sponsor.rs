@@ -27,6 +27,9 @@ use serde_json::{json, Value};
 use sqlx::{Row, SqlitePool};
 
 pub const SYSTEM_KEY: &str = "proto_sponsor_system_enabled";
+/// Encrypted dedicated non-sponsor secret, generated lazily only
+/// when a legacy channel reuses the shared secret (see below).
+pub const DIRECT_SECRET_KEY: &str = "proto_mtproto_direct_secret";
 
 #[derive(Debug, Clone)]
 pub struct Channel {
@@ -127,6 +130,11 @@ pub async fn effective_channel(pool: &SqlitePool, user_id: i64)
     -> ApiResult<Option<Channel>>
 {
     ensure_legacy_import(pool).await?;
+    // Per-user opt-out wins over assignment and apply-to-all.
+    let opted_in: Option<i64> = sqlx::query_scalar(
+        "SELECT sponsor_enabled FROM users WHERE id=?")
+        .bind(user_id).fetch_optional(pool).await?;
+    if opted_in == Some(0) { return Ok(None); }
     let map = settings::get_all(pool).await;
     if !system_enabled(&map) { return Ok(None); }
     let channels = load_channels(pool).await?;
@@ -146,14 +154,64 @@ pub async fn effective_channel(pool: &SqlitePool, user_id: i64)
     Ok(channels.into_iter().find(|c| c.apply_to_all && usable(c)))
 }
 
+/// True when an ACTIVE channel reuses the shared secret (legacy
+/// import): then the shared secret itself carries the adtag, so a
+/// non-sponsor user needs a different secret to truly opt out.
+fn legacy_shared_active(channels: &[Channel], system_on: bool, shared: &str) -> bool {
+    system_on && channels.iter().any(|c| c.enabled
+        && settings::valid_adtag(&c.adtag)
+        && c.secret.eq_ignore_ascii_case(shared))
+}
+
+/// Dedicated non-sponsor secret (telemt user "direct", no adtag),
+/// generated once and stored encrypted. Only needed for the legacy
+/// shared-secret channel; normal channels have their own secret and
+/// opted-out users simply keep the shared default.
+pub async fn ensure_direct_secret(pool: &SqlitePool, shared: &str,
+                                  channels: &[Channel]) -> ApiResult<String> {
+    let map = settings::get_all(pool).await;
+    if let Some(enc) = map.get(DIRECT_SECRET_KEY) {
+        if let Ok(secret) = secrets::decrypt_secret(enc) {
+            if settings::valid_mtproto_secret(&secret)
+                && !secret.eq_ignore_ascii_case(shared)
+                && !channels.iter().any(|c| c.secret.eq_ignore_ascii_case(&secret)) {
+                return Ok(secret);
+            }
+        }
+    }
+    let secret = random_hex(16);
+    sqlx::query("INSERT INTO settings(key,value) VALUES(?,?) \
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+        .bind(DIRECT_SECRET_KEY)
+        .bind(secrets::encrypt_secret(&secret).map_err(ApiError::internal)?)
+        .execute(pool).await?;
+    Ok(secret)
+}
+
+async fn stored_direct_secret(pool: &SqlitePool) -> String {
+    let map = settings::get_all(pool).await;
+    map.get(DIRECT_SECRET_KEY)
+        .and_then(|enc| secrets::decrypt_secret(enc).ok())
+        .filter(|s| settings::valid_mtproto_secret(s))
+        .unwrap_or_default()
+}
+
 /// Secret a user's tg:// link must carry.
 pub async fn effective_secret(pool: &SqlitePool, user_id: i64, shared: &str)
     -> ApiResult<String>
 {
-    match effective_channel(pool, user_id).await? {
-        Some(c) => Ok(c.secret),
-        None => Ok(shared.to_string()),
+    if let Some(c) = effective_channel(pool, user_id).await? {
+        return Ok(c.secret);
     }
+    // No sponsor for this user. Normally the shared default secret
+    // is sponsor-free; with a legacy shared-secret channel it is
+    // not, so hand out the dedicated direct secret instead.
+    let map = settings::get_all(pool).await;
+    let channels = load_channels(pool).await?;
+    if legacy_shared_active(&channels, system_enabled(&map), shared) {
+        return ensure_direct_secret(pool, shared, &channels).await;
+    }
+    Ok(shared.to_string())
 }
 
 /// True only when a sponsored channel can actually show: system on
@@ -185,6 +243,18 @@ pub fn sponsor_active(channels: &[Channel], system_on: bool) -> bool {
 pub fn telemt_config_toml(port: i64, shared_secret: &str, sni: &str,
                           host: &str, channels: &[Channel],
                           system_on: bool) -> String {
+    telemt_config_toml_direct(port, shared_secret, sni, host, channels,
+                              system_on, "")
+}
+
+/// Same, plus a dedicated non-sponsor "direct" secret (no adtag)
+/// for opted-out users when a legacy channel reuses the shared
+/// secret. In that case the legacy adtag is scoped to the default
+/// user via [access.user_ad_tags] instead of the global ad_tag,
+/// so direct users really see no sponsored channel.
+pub fn telemt_config_toml_direct(port: i64, shared_secret: &str, sni: &str,
+                          host: &str, channels: &[Channel],
+                          system_on: bool, direct_secret: &str) -> String {
     let middle = sponsor_active(channels, system_on);
     let mut out = format!(
         "# Azarakhsh MTProto (telemt) — generated by the panel, do not edit.\n\
@@ -209,6 +279,14 @@ pub fn telemt_config_toml(port: i64, shared_secret: &str, sni: &str,
         out.push_str(&format!("default = \"{}\"\n", shared_secret.to_ascii_lowercase()));
         seen.push(shared_secret.to_ascii_lowercase());
     }
+    let direct = direct_secret.to_ascii_lowercase();
+    let has_direct = settings::valid_mtproto_secret(&direct)
+        && !direct.eq_ignore_ascii_case(shared_secret)
+        && !channels.iter().any(|c| c.secret.eq_ignore_ascii_case(&direct));
+    if has_direct {
+        out.push_str(&format!("direct = \"{direct}\"\n"));
+        seen.push(direct);
+    }
     let mut tags = String::new();
     for c in channels {
         if !settings::valid_mtproto_secret(&c.secret) { continue; }
@@ -217,9 +295,16 @@ pub fn telemt_config_toml(port: i64, shared_secret: &str, sni: &str,
         // is the same telemt user; its adtag becomes the global tag.
         if seen.contains(&secret) {
             if system_on && c.enabled && settings::valid_adtag(&c.adtag) {
-                out = out.replacen("[general]\n",
-                    &format!("[general]\nad_tag = \"{}\"\n",
-                             c.adtag.to_ascii_lowercase()), 1);
+                if has_direct {
+                    // Scope the tag to the default user only; a
+                    // global ad_tag would hit direct users too.
+                    tags.push_str(&format!("default = \"{}\"\n",
+                                           c.adtag.to_ascii_lowercase()));
+                } else {
+                    out = out.replacen("[general]\n",
+                        &format!("[general]\nad_tag = \"{}\"\n",
+                                 c.adtag.to_ascii_lowercase()), 1);
+                }
             }
             continue;
         }
@@ -244,8 +329,18 @@ pub async fn server_config(pool: &SqlitePool) -> ApiResult<Value> {
         else { map.get("host").cloned().unwrap_or_default() };
     let channels = load_channels(pool).await?;
     let system_on = system_enabled(&map);
-    let toml = telemt_config_toml(ps.port, &ps.mtproto_secret, &ps.sni,
-                                  &host, &channels, system_on);
+    // Opted-out users + legacy shared-secret channel: the core must
+    // serve their direct secret before their links can use it.
+    let direct = if legacy_shared_active(&channels, system_on, &ps.mtproto_secret) {
+        let opted_out: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM users WHERE sponsor_enabled=0")
+            .fetch_one(pool).await.unwrap_or(0);
+        if opted_out > 0 {
+            ensure_direct_secret(pool, &ps.mtproto_secret, &channels).await?
+        } else { stored_direct_secret(pool).await }
+    } else { String::new() };
+    let toml = telemt_config_toml_direct(ps.port, &ps.mtproto_secret, &ps.sni,
+                                  &host, &channels, system_on, &direct);
     let active = sponsor_active(&channels, system_on);
     Ok(json!({
         "type": "mtproto", "tag": "mtproto-in", "listen": "::",
@@ -353,7 +448,7 @@ pub async fn list(State(state): State<AppState>) -> ApiResult<Json<Value>> {
         out.push(channel_json(&pool, c, system_on, &ps.sni, &host, ps.port).await?);
     }
     let users = sqlx::query(
-        "SELECT u.id,u.username,u.enabled,a.channel_id FROM users u \
+        "SELECT u.id,u.username,u.enabled,u.sponsor_enabled,a.channel_id FROM users u \
          LEFT JOIN sponsor_assignments a ON a.user_id=u.id ORDER BY u.id")
         .fetch_all(&pool).await?;
     Ok(Json(json!({
@@ -368,6 +463,7 @@ pub async fn list(State(state): State<AppState>) -> ApiResult<Json<Value>> {
         "users": users.iter().map(|r| json!({
             "id": r.get::<i64, _>("id"), "username": r.get::<String, _>("username"),
             "enabled": r.get::<i64, _>("enabled") != 0,
+            "sponsor_enabled": r.get::<i64, _>("sponsor_enabled") != 0,
             "channel_id": r.get::<Option<i64>, _>("channel_id"),
         })).collect::<Vec<_>>(),
     })))
@@ -584,5 +680,28 @@ mod tests {
                         enabled: true, apply_to_all: true }], false);
         assert!(!off.contains("user_ad_tags"));
         assert!(off.contains("use_middle_proxy = false"), "{off}");
+    }
+
+    #[test]
+    fn telemt_toml_direct_secret_scopes_legacy_tag() {
+        // Legacy channel reuses the shared secret; opted-out users
+        // get a direct secret and the adtag must scope to default.
+        let shared = "00".repeat(16);
+        let legacy = Channel { id: 1, name: "x".into(),
+            username: "mychannel".into(), secret: shared.clone(),
+            adtag: "ab".repeat(16), enabled: true, apply_to_all: true };
+        let direct = "22".repeat(16);
+        let toml = telemt_config_toml_direct(25235, &shared,
+            "dl.google.com", "", &[legacy.clone()], true, &direct);
+        assert!(toml.contains(&format!("direct = \"{direct}\"")), "{toml}");
+        assert!(!toml.contains("ad_tag ="), "global tag leaks: {toml}");
+        assert!(toml.contains("[access.user_ad_tags]"), "{toml}");
+        assert!(toml.contains(&format!("default = \"{}\"", "ab".repeat(16))),
+            "{toml}");
+        // No direct secret: legacy global ad_tag shape unchanged.
+        let plain = telemt_config_toml(25235, &shared, "dl.google.com",
+                                       "", &[legacy], true);
+        assert!(plain.contains(&format!("ad_tag = \"{}\"", "ab".repeat(16))));
+        assert!(!plain.contains("direct ="));
     }
 }

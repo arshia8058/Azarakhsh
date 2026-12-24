@@ -2532,6 +2532,117 @@ async fn sponsor_channels_multi_assign_rotate_delete() {
     assert_eq!(link_secret(&r.body), default_secret);
 }
 
+
+#[tokio::test]
+async fn sponsor_per_user_opt_in_checkbox() {
+    let t = test_app().await;
+    let (cookie, csrf) = setup_admin(&t.app).await;
+    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
+    let r = call(&t.app, "PUT", "/api/protocols/mtproto",
+        Some(json!({"settings": {"sni": "dl.google.com"}})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let link_secret = |body: &Value| body["links"]["mtproto"].as_str().unwrap()
+        .split("secret=").nth(1).unwrap().to_string();
+    // Apply-to-all active channel with its own secret.
+    let r = call(&t.app, "POST", "/api/sponsor-channels",
+        Some(json!({"name": "All", "username": "@allchannel",
+                    "adtag": "ef".repeat(16), "apply_to_all": true})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let ch = r.body["id"].as_i64().unwrap();
+    let ch_secret = r.body["secret"].as_str().unwrap().to_string();
+    // New user without the field: default checked -> sponsor secret.
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "spon"})), c, s).await;
+    assert_eq!(r.body["sponsor_enabled"], true, "{}", r.text);
+    let on_id = r.body["id"].as_i64().unwrap();
+    let r = call(&t.app, "GET", &format!("/api/users/{on_id}/links"),
+        None, c, None).await;
+    assert!(link_secret(&r.body).contains(&ch_secret), "{}", r.text);
+    // Created unchecked: default secret despite apply-to-all.
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "spoff", "sponsor_enabled": false})), c, s).await;
+    assert_eq!(r.body["sponsor_enabled"], false, "{}", r.text);
+    let off_id = r.body["id"].as_i64().unwrap();
+    let r = call(&t.app, "GET", &format!("/api/users/{off_id}/links"),
+        None, c, None).await;
+    let default_secret = link_secret(&r.body);
+    assert!(!default_secret.contains(&ch_secret), "{}", r.text);
+    // Explicit assignment does not override the opt-out.
+    let r = call(&t.app, "PUT",
+        &format!("/api/sponsor-channels/{ch}/assignments"),
+        Some(json!({"user_ids": [off_id]})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = call(&t.app, "GET", &format!("/api/users/{off_id}/links"),
+        None, c, None).await;
+    assert_eq!(link_secret(&r.body), default_secret);
+    // Sponsor list exposes the flag for the panel.
+    let r = call(&t.app, "GET", "/api/sponsor-channels", None, c, None).await;
+    let row = r.body["users"].as_array().unwrap().iter()
+        .find(|u| u["id"] == off_id).unwrap();
+    assert_eq!(row["sponsor_enabled"], false);
+    // Edit form toggle: check it -> sponsor secret; uncheck -> default.
+    let r = call(&t.app, "PUT", &format!("/api/users/{off_id}"),
+        Some(json!({"sponsor_enabled": true})), c, s).await;
+    assert_eq!(r.body["sponsor_enabled"], true, "{}", r.text);
+    let r = call(&t.app, "GET", &format!("/api/users/{off_id}/links"),
+        None, c, None).await;
+    assert!(link_secret(&r.body).contains(&ch_secret), "{}", r.text);
+    let r = call(&t.app, "PUT", &format!("/api/users/{off_id}"),
+        Some(json!({"sponsor_enabled": false})), c, s).await;
+    assert_eq!(r.body["sponsor_enabled"], false, "{}", r.text);
+    let r = call(&t.app, "GET", &format!("/api/users/{off_id}/links"),
+        None, c, None).await;
+    assert_eq!(link_secret(&r.body), default_secret);
+    // Omitting the field on edit preserves the stored value.
+    let r = call(&t.app, "PUT", &format!("/api/users/{off_id}"),
+        Some(json!({"note": "x"})), c, s).await;
+    assert_eq!(r.body["sponsor_enabled"], false, "{}", r.text);
+}
+
+#[tokio::test]
+async fn sponsor_opt_out_legacy_shared_secret_gets_direct_secret() {
+    // Legacy import: channel secret == shared secret, adtag global.
+    // Opting out must still produce a sponsor-free link + core user.
+    let t = test_app().await;
+    let (cookie, csrf) = setup_admin(&t.app).await;
+    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
+    let r = call(&t.app, "PUT", "/api/protocols/mtproto",
+        Some(json!({"settings": {"sni": "dl.google.com",
+            "sponsor_channel": "@mychannel",
+            "adtag": "ab".repeat(16)}})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let link_secret = |body: &Value| body["links"]["mtproto"].as_str().unwrap()
+        .split("secret=").nth(1).unwrap().to_string();
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "legon"})), c, s).await;
+    let on_id = r.body["id"].as_i64().unwrap();
+    let r = call(&t.app, "GET", &format!("/api/users/{on_id}/links"),
+        None, c, None).await;
+    let shared_link = link_secret(&r.body);
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "legoff", "sponsor_enabled": false})), c, s).await;
+    let off_id = r.body["id"].as_i64().unwrap();
+    let r = call(&t.app, "GET", &format!("/api/users/{off_id}/links"),
+        None, c, None).await;
+    let direct_link = link_secret(&r.body);
+    assert_ne!(direct_link, shared_link, "opt-out must leave shared secret");
+    // Core config serves the direct secret with no tag for it, and
+    // scopes the legacy adtag to the default user only.
+    let r = call(&t.app, "GET", "/api/protocols/mtproto/server-config",
+        None, c, None).await;
+    let toml = r.body["telemt_config_toml"].as_str().unwrap().to_string();
+    let direct_bare = &direct_link[2..34];
+    assert!(toml.contains(&format!("direct = \"{direct_bare}\"")), "{toml}");
+    assert!(!toml.contains("\nad_tag ="), "global tag leaks: {toml}");
+    assert!(toml.contains(&format!("default = \"{}\"", "ab".repeat(16))),
+        "{toml}");
+    assert!(!toml.contains(&format!("direct = \"{}\"", "ab".repeat(16))));
+    // Stable across refreshes (stored, not regenerated per link).
+    let r = call(&t.app, "GET", &format!("/api/users/{off_id}/links"),
+        None, c, None).await;
+    assert_eq!(link_secret(&r.body), direct_link);
+}
+
 #[tokio::test]
 async fn speedtest_auth_start_and_cooldown() {
     // Point the measurement host at loopback so the background job

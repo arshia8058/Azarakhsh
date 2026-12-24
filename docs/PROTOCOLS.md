@@ -262,7 +262,16 @@ sponsor channel is a secret **group** with its own secret + adtag
 (both encrypted at rest). Users assigned to a channel (explicitly,
 or via apply-to-all) get `tg://proxy` links with that group's
 secret; everyone else keeps the default shared secret
-(`proto_mtproto_secret`). One telemt instance serves all groups on
+(`proto_mtproto_secret`). Per-user opt-in (`users.sponsor_enabled`,
+checkbox «عبور از کانال اسپانسری تلگرام» in the user create/edit
+form, default ON = previous behaviour): unchecking a user wins over
+assignment and apply-to-all — their link always carries a
+non-sponsor secret. With a legacy channel that reuses the shared
+secret, opted-out users get a dedicated `direct` telemt secret
+(`proto_mtproto_direct_secret`, encrypted, generated lazily) and
+the legacy adtag is scoped to the `default` user via
+`[access.user_ad_tags]` instead of the global `ad_tag`, so the
+opt-out is real there too. One telemt instance serves all groups on
 the single MTProto port:
 
 - `[access.users]` — `default` + `sponsor_<id>` bare 32-hex secrets

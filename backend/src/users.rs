@@ -57,6 +57,9 @@ pub fn row_to_json(r: &sqlx::sqlite::SqliteRow) -> Value {
         "last_seen_at": r.get::<Option<i64>,_>("last_seen_at"),
         "last_ip": r.get::<Option<String>,_>("last_ip"),
         "last_protocol": r.get::<Option<String>,_>("last_protocol"),
+        // Per-user sponsored-channel opt-in (migration 0013);
+        // missing column (pre-migration row) = opted in.
+        "sponsor_enabled": r.try_get::<i64,_>("sponsor_enabled").unwrap_or(1) != 0,
     });
     // Online is set by annotate_users from fresh not-ended
     // connections only; last_seen alone must not pin a user online.
@@ -368,6 +371,9 @@ pub struct CreateUser {
     pub owner_admin_id: Option<i64>,
     /// Inbounds this user gets; absent/null/empty = all enabled.
     pub inbound_ids: Option<Vec<i64>>,
+    /// Pass through the Telegram sponsored channel; absent = true
+    /// (existing behaviour). False = non-sponsor secret always.
+    pub sponsor_enabled: Option<bool>,
 }
 
 pub fn validate_lifecycle(device_limit: Option<i64>, expiry_message: Option<&str>) -> ApiResult<()> {
@@ -585,8 +591,8 @@ pub async fn create(
     let id = sqlx::query(
         "INSERT INTO users(username,note,enabled,expires_at,volume_limit_bytes,created_at,updated_at,\
                            owner_admin_id,start_at,device_limit,expiry_message,\
-                           speed_limit_up_kbps,speed_limit_down_kbps) \
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")
+                           speed_limit_up_kbps,speed_limit_down_kbps,sponsor_enabled) \
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
         .bind(&username).bind(body.note.clone().unwrap_or_default())
         .bind(if body.enabled.unwrap_or(true) { 1 } else { 0 })
         .bind(expires_at).bind(volume).bind(now()).bind(now())
@@ -594,6 +600,7 @@ pub async fn create(
         .bind(body.device_limit.unwrap_or(0))
         .bind(body.expiry_message.clone().unwrap_or_default())
         .bind(speed_up).bind(speed_down)
+        .bind(if body.sponsor_enabled.unwrap_or(true) { 1 } else { 0 })
         .execute(&mut *tx).await?.last_insert_rowid();
     for (proto, cred, extra) in protocols::generate_credentials(id) {
         let enabled = body.protocols.as_ref()
@@ -710,6 +717,8 @@ pub struct UpdateUser {
     pub speed_limit_down_mbps: Option<f64>,
     /// Present = replace inbound selection (empty = all enabled).
     pub inbound_ids: Option<Vec<i64>>,
+    /// Present = set sponsored-channel opt-in for this user.
+    pub sponsor_enabled: Option<bool>,
 }
 
 pub async fn update(
@@ -872,6 +881,15 @@ pub async fn update(
     }
     if body.inbound_ids.is_some() {
         set_user_inbounds_on(&mut *tx, id, body.inbound_ids.as_deref()).await?;
+    }
+    if let Some(se) = body.sponsor_enabled {
+        sqlx::query("UPDATE users SET sponsor_enabled=? WHERE id=?")
+            .bind(se as i64).bind(id).execute(&mut *tx).await?;
+        if before["sponsor_enabled"].as_bool() != Some(se) {
+            log_event_on(&mut *tx, Some(id),
+                before["username"].as_str().unwrap_or(""), Some(&ctx),
+                if se { "sponsor_on" } else { "sponsor_off" }, "").await?;
+        }
     }
     sqlx::query("UPDATE users SET updated_at=? WHERE id=?").bind(now()).bind(id)
         .execute(&mut *tx).await?;
@@ -1335,7 +1353,7 @@ pub fn users_csv(users: &[Value]) -> String {
     let mut out = String::from(
         "id,username,note,status,enabled,owner_admin_id,start_at,expires_at,device_limit,\
          volume_limit_bytes,upload_bytes,download_bytes,used_bytes,expiry_message,\
-         speed_limit_up_kbps,speed_limit_down_kbps,created_at,updated_at\n");
+         speed_limit_up_kbps,speed_limit_down_kbps,sponsor_enabled,created_at,updated_at\n");
     for u in users {
         let cell = |v: &Value| match v {
             Value::Null => String::new(),
@@ -1347,7 +1365,7 @@ pub fn users_csv(users: &[Value]) -> String {
         let fields = ["id", "username", "note", "status", "enabled", "owner_admin_id",
                       "start_at", "expires_at", "device_limit", "volume_limit_bytes",
                       "upload_bytes", "download_bytes", "used_bytes", "expiry_message",
-                      "speed_limit_up_kbps", "speed_limit_down_kbps",
+                      "speed_limit_up_kbps", "speed_limit_down_kbps", "sponsor_enabled",
                       "created_at", "updated_at"];
         out.push_str(&fields.iter().map(|f| csv_escape(&cell(&u[*f])))
             .collect::<Vec<_>>().join(","));

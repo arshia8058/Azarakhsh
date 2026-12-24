@@ -279,6 +279,8 @@ export default function Sponsor() {
           <span dir="auto">{u.username}</span>
           {u.channel_id && u.channel_id !== assign.id &&
             <span className="text-xs text-faint">({t('sponsorAssigned')})</span>}
+          {u.sponsor_enabled === false &&
+            <span className="text-xs text-warning">({t('sponsorUserOptedOut')})</span>}
         </label>)}
       </div>
       <div className="flex gap-2 mt-3">

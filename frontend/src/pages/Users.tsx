@@ -50,6 +50,8 @@ function UserForm({ initial, onClose, onSaved }: { initial?: any; onClose: () =>
   const [expiryMessage, setExpiryMessage] = useState(initial?.expiry_message ?? '');
   const [note, setNote] = useState(initial?.note ?? '');
   const [enabled, setEnabled] = useState(initial ? userStatus(initial) !== 'disabled' : true);
+  // Sponsored-channel opt-in: default checked (existing behaviour).
+  const [sponsorEnabled, setSponsorEnabled] = useState(initial ? initial.sponsor_enabled !== false : true);
   const [protos, setProtos] = useState<string[]>(() => {
     const p = initial?.protocols;
     if (Array.isArray(p)) return p
@@ -86,6 +88,7 @@ function UserForm({ initial, onClose, onSaved }: { initial?: any; onClose: () =>
       speed_limit_down_mbps: speedDown ? Number(speedDown) : 0,
       expiry_message: expiryMessage,
       inbound_ids: ibSel,
+      sponsor_enabled: sponsorEnabled,
     };
     if (!initial && days) body.duration_days = Number(days);
     try {
@@ -154,6 +157,12 @@ function UserForm({ initial, onClose, onSaved }: { initial?: any; onClose: () =>
       <label className={`flex items-center justify-between gap-2 text-sm font-bold cursor-pointer rounded-2xl border px-4 py-3 transition ${enabled ? 'border-success/50 bg-success/10 text-success' : 'border-line bg-panel2/50 text-muted'}`}>
         {t('enabled')}
         <input type="checkbox" checked={enabled} onChange={e => setEnabled(e.target.checked)} /></label>
+      <div>
+        <label className={`flex items-center justify-between gap-2 text-sm font-bold cursor-pointer rounded-2xl border px-4 py-3 transition ${sponsorEnabled ? 'border-primary/60 bg-primary/10 text-primaryText' : 'border-line bg-panel2/50 text-muted'}`}>
+          {t('sponsorUserOptIn')}
+          <input type="checkbox" checked={sponsorEnabled} onChange={e => setSponsorEnabled(e.target.checked)} /></label>
+        <p className="text-[11px] text-muted mt-1">{t('sponsorUserOptInHint')}</p>
+      </div>
       {error && <p className="text-sm text-red-200 bg-red-500/10 border border-red-500/40 rounded-xl px-3 py-2" dir="auto">{error}</p>}
       <div className="flex gap-2 justify-end border-t border-lineSoft pt-4 sticky bottom-0 bg-panel pb-1">
         <button type="button" className={btnGhost} onClick={onClose}>{t('cancel')}</button>
