@@ -890,7 +890,10 @@ pub fn merge_nginx_routes(existing: &str, generated: &str) -> String {
 
 fn run_shell(cmd: &str) -> Result<(), String> {
     if cmd.trim().is_empty() { return Ok(()); }
-    let out = std::process::Command::new("sh").arg("-c").arg(cmd)
+    // Hard 15s timeout via coreutils timeout(1): a hung nginx
+    // test/reload must not block the request (or the panel) forever.
+    let out = std::process::Command::new("timeout").arg("15")
+        .arg("sh").arg("-c").arg(cmd)
         .output().map_err(|e| e.to_string())?;
     if out.status.success() { Ok(()) } else {
         let err = String::from_utf8_lossy(&out.stderr);

@@ -168,7 +168,7 @@ export default function Dashboard() {
       <Card className="lg:col-span-2"><Head title={t('services')} tone="text-accentText" />
         {services.length === 0 ? <Empty /> : <ul className="space-y-2">{services.map((s: any, i: number) => {
           const st = String(pick(s, 'status', 'state') ?? (s.enabled === false ? 'disabled' : s.enabled ? 'active' : 'unknown'));
-          const up = ['active', 'enabled', 'online', 'running', 'healthy', 'ok', 'up'].includes(st.toLowerCase());
+          const up = st.toLowerCase() === 'running'; // green only with real data evidence, never enabled/ping
           return <li key={i} className="flex items-center justify-between gap-2 bg-panel2/70 border border-lineSoft hover:border-line rounded-xl px-3 py-2.5 text-sm transition">
             <span className="flex items-center gap-2.5 min-w-0">
               <span aria-hidden className={`w-2 h-2 shrink-0 rotate-45 ${up ? 'bg-success shadow-[0_0_8px_rgba(52,211,153,.8)]' : 'bg-faint'}`} />

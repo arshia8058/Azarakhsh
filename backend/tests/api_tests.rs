@@ -509,7 +509,7 @@ async fn healthz_and_frontend_aliases() {
     let services = r.body["services"].as_array().unwrap();
     assert_eq!(services.len(), 8);
     assert_eq!(services[0]["name"], "vless");
-    assert_eq!(services[0]["status"], "enabled");
+    assert_eq!(services[0]["status"], "needs_review"); // enabled != running
 
     let r = call(&t.app, "GET", "/api/server/health", None, c, None).await;
     assert_eq!(r.body["status"], "ok");
@@ -565,7 +565,7 @@ async fn protocol_settings_persist_and_drive_links() {
     let vless = r.body["items"].as_array().unwrap().iter()
         .find(|p| p["id"] == "vless").unwrap().clone();
     assert_eq!(vless["enabled"], true);
-    assert_eq!(vless["status"], "enabled");
+    assert_eq!(vless["status"], "needs_review"); // enabled != running
     assert_eq!(vless["settings"]["path"], "/ws-path");
     assert_eq!(vless["port"], 10444);
 
@@ -1036,7 +1036,7 @@ async fn health_check_shape_and_auth() {
         // UDP protocols must not be TCP-probed (false offline).
         if matches!(item["protocol"].as_str(), Some("wireguard")) {
             assert_eq!(item["test_type"], "udp_icmp", "{item}");
-            assert!(item["status"] == "unknown" || item["status"] == "offline", "{item}");
+            assert!(item["status"] == "needs_review" || item["status"] == "data_disruption", "{item}");
         } else {
             assert_eq!(item["test_type"], "tcp_connect", "{item}");
         }

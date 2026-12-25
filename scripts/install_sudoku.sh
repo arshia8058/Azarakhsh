@@ -7,23 +7,23 @@
 # as a separate executable; no Sudoku code or binary is vendored
 # into AZARAKHSH.
 #
-# Pinned release: v0.5.2-1
-# Pinned commit:  b1d1f0e767653d2c70e2ff814a01264c7dedf1f4
+# Pinned release: v0.5.2-2
+# Pinned commit:  1c3dd09548992194842f394e0155d26ae1847576
 # SHA-256 values below were computed from the official GitHub
 # release assets for that tag.
 #
 # Usage: install_sudoku.sh [dest]   (default /opt/vireon/sudoku)
 set -euo pipefail
 
-VERSION="0.5.2-1"
-COMMIT="b1d1f0e767653d2c70e2ff814a01264c7dedf1f4"
+VERSION="0.5.2-2"
+COMMIT="1c3dd09548992194842f394e0155d26ae1847576"
 dest="${1:-/opt/vireon/sudoku}"
 
 case "$(uname -m)" in
     x86_64|amd64) asset="sudoku-linux-amd64.tar.gz"
-        sha256=87b2330d3202ee74ac49e038249fd14dcf9952a16b25acc3cc42e6d9f7067699 ;;
+        sha256=60d7332cce3e7487d05b053a59e34d757e0aec9641739a16b97a550d13dfb876 ;;
     aarch64|arm64) asset="sudoku-linux-arm64.tar.gz"
-        sha256=0ff368bb6f32a74a462c41a73d9ac7c750d13e5c6b89dd8b717e28f893b70bd5 ;;
+        sha256=9359af0ecbb0a13d87243ece4b71671d405b0ff4772a44d764dd9663f2e9b9b4 ;;
     *) echo "unsupported arch: $(uname -m)" >&2; exit 1 ;;
 esac
 

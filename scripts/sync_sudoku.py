@@ -31,6 +31,10 @@ import json
 import os
 import re
 import subprocess
+
+# Hard timeout for every sync subprocess: a hung restart/check must
+# never hold the sync lock and freeze all later syncs.
+CMD_TIMEOUT = float(os.environ.get("VIREON_SYNC_CMD_TIMEOUT", "25"))
 import sys
 import tempfile
 
@@ -97,7 +101,12 @@ def validate_sudoku_config(text):
 def _run(cmd):
     if not cmd or not cmd.strip():
         return 0
-    return subprocess.run(cmd, shell=True).returncode
+    try:
+        return subprocess.run(cmd, shell=True, timeout=CMD_TIMEOUT).returncode
+    except subprocess.TimeoutExpired:
+        print(f"ERROR: command timed out after {CMD_TIMEOUT:g}s: {cmd}",
+              file=sys.stderr)
+        return 124
 
 
 def _atomic_write_600(dest, text):

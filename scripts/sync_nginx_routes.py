@@ -23,6 +23,10 @@ import json
 import os
 import re
 import subprocess
+
+# Hard timeout for every sync subprocess: a hung restart/check must
+# never hold the sync lock and freeze all later syncs.
+CMD_TIMEOUT = float(os.environ.get("VIREON_SYNC_CMD_TIMEOUT", "25"))
 import sys
 import tempfile
 
@@ -56,7 +60,10 @@ def fetch_routes_conf(panel_url, opener):
 def run_cmd(cmd):
     if not cmd or not cmd.strip():
         return
-    proc = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+    try:
+        proc = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=CMD_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"command timed out after {CMD_TIMEOUT:g}s: {cmd}")
     if proc.returncode != 0:
         raise RuntimeError(
             f"command failed ({proc.returncode}): {cmd}\n"

@@ -483,12 +483,22 @@ pub fn amneziawg_server_config(port: i64, wg_port: i64, users: &[ServerUser],
     Ok(out)
 }
 
-/// Full MTProto secret for links/mtg: FakeTLS `ee<32hex><hex(sni)>`
-/// when an SNI is set, else the plain 32hex secret.
+/// Single source of truth for the MTProto FakeTLS SNI: telemt
+/// always runs tls=true with tls_domain = effective SNI (default
+/// dl.google.com), so links must NEVER carry the plain secret form
+/// when the configured SNI is empty — Telegram would silently fail
+/// against the FakeTLS core while TCP still connects ("ping, no
+/// data"). Every link/config/diagnostic path goes through here.
+pub fn effective_mtproto_sni(sni: &str) -> &str {
+    if sni.trim().is_empty() { crate::sponsor::DEFAULT_SPONSOR_SNI }
+    else { sni.trim() }
+}
+
+/// Full MTProto secret for links: always FakeTLS
+/// `ee<32hex><hex(effective sni)>`.
 pub fn mtproto_full_secret(secret: &str, sni: &str) -> String {
-    if sni.is_empty() { secret.to_string() } else {
-        format!("ee{secret}{}", sni.bytes().map(|b| format!("{b:02x}")).collect::<String>())
-    }
+    let sni = effective_mtproto_sni(sni);
+    format!("ee{secret}{}", sni.bytes().map(|b| format!("{b:02x}")).collect::<String>())
 }
 
 /// Legacy helper kept for callers/tests: telemt config for a single
@@ -1199,8 +1209,10 @@ pub async fn run_argv(argv: &[String]) -> Result<(bool, String), String> {
     if !["systemctl", "sing-box"].contains(&argv[0].as_str()) {
         return Err("program not allowlisted".into());
     }
-    let out = tokio::process::Command::new(&argv[0]).args(&argv[1..])
-        .output().await.map_err(|e| e.to_string())?;
+    let out = tokio::time::timeout(std::time::Duration::from_secs(15),
+        tokio::process::Command::new(&argv[0]).args(&argv[1..]).output())
+        .await.map_err(|_| "command timed out after 15s".to_string())?
+        .map_err(|e| e.to_string())?;
     Ok((out.status.success(),
         format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))))
 }
@@ -1810,6 +1822,56 @@ pub fn wireguard_diagnostics_warnings(
     warnings
 }
 
+
+#[derive(Deserialize, Default)]
+pub struct SyncStatusBody {
+    pub engine: String,
+    pub status: String,
+    pub error: Option<String>,
+    pub config_hash: Option<String>,
+    pub capability: Option<String>,
+    pub restart_cmd_empty: Option<bool>,
+}
+
+/// POST /api/sync-status — host sync scripts report their result so
+/// sync failures/timeouts/empty restart commands/config hash/core
+/// capability are visible in diagnostics instead of only in watcher
+/// logs. Owner/admin only (same trust as core config fetch).
+pub async fn sync_status(State(state): State<crate::AppState>,
+                         Extension(ctx): Extension<AdminCtx>,
+                         Json(body): Json<SyncStatusBody>)
+    -> ApiResult<Json<Value>>
+{
+    if !ctx.is_full() {
+        return Err(ApiError::forbidden("owner/admin only"));
+    }
+    let engine = body.engine.trim().to_ascii_lowercase();
+    if !["singbox", "xray", "mtproto", "awg", "sudoku", "nginx"]
+        .contains(&engine.as_str()) {
+        return Err(ApiError::bad("unknown sync engine"));
+    }
+    let status = body.status.trim().to_ascii_lowercase();
+    if !["ok", "unchanged", "applied", "error", "timeout", "checking"]
+        .contains(&status.as_str()) {
+        return Err(ApiError::bad("unknown sync status"));
+    }
+    let pool = state.pool().await;
+    let clean = |v: Option<String>| v.unwrap_or_default()
+        .chars().take(500).collect::<String>();
+    settings::set(&pool, &format!("sync_{engine}_status"), &status).await?;
+    settings::set(&pool, &format!("sync_{engine}_error"),
+                  &clean(body.error)).await?;
+    settings::set(&pool, &format!("sync_{engine}_config_hash"),
+                  &clean(body.config_hash)).await?;
+    settings::set(&pool, &format!("sync_{engine}_capability"),
+                  &clean(body.capability)).await?;
+    settings::set(&pool, &format!("sync_{engine}_restart_cmd_empty"),
+                  if body.restart_cmd_empty.unwrap_or(false) { "1" } else { "0" }).await?;
+    settings::set(&pool, &format!("sync_{engine}_at"),
+                  &crate::now().to_string()).await?;
+    Ok(Json(json!({"ok": true, "engine": engine, "status": status})))
+}
+
 /// GET /api/protocols/diagnostics — per-protocol real state: settings,
 /// service, last health-check result (persisted by health-check:
 /// last_checked/status/latency/error), and config warnings that would
@@ -1881,7 +1943,7 @@ pub async fn diagnostics(State(state): State<crate::AppState>) -> ApiResult<Json
             warnings.push("mtproto_direct_sni equals the sponsor SNI: panel falls back to a distinct default so nginx can split instances".into());
         }
         if *p == "mtproto" && ps.sni.is_empty() {
-            warnings.push("mtproto has no SNI: plain secret form; set sni for telemt FakeTLS".into());
+            warnings.push("mtproto SNI empty: panel uses the default FakeTLS SNI dl.google.com for links, telemt and nginx; set sni to override".into());
         }
         if *p == "sudoku" && ps.enabled && !ps.sudoku_verified {
             warnings.push("sudoku experimental: enabled but not verified; subscription links are withheld until an admin confirms a real phone test (sudoku_verified)".into());
@@ -1894,10 +1956,49 @@ pub async fn diagnostics(State(state): State<crate::AppState>) -> ApiResult<Json
             warnings.push("ws transport with empty path: reverse proxies usually need a path".into());
         }
         let get = |k: &str| map.get(&format!("diag_{p}_{k}")).cloned().unwrap_or_default();
+        // Sync visibility: last sync report per engine (scripts POST
+        // /api/sync-status). A failed/timed-out sync or an empty
+        // restart command is a config_error, never silent green.
+        let engine = match *p { "mtproto" => "mtproto", "sudoku" => "sudoku",
+                                 _ => "singbox" };
+        let sget = |k: &str| map.get(&format!("sync_{engine}_{k}"))
+            .cloned().unwrap_or_default();
+        let sync_status = sget("status");
+        let sync_error = sget("error");
+        let restart_empty = sget("restart_cmd_empty") == "1";
+        if ps.enabled && (sync_status == "error" || sync_status == "timeout") {
+            warnings.push(format!(
+                "last {engine} sync {sync_status}: {sync_error}"));
+        }
+        if ps.enabled && restart_empty {
+            warnings.push(format!(
+                "{engine} sync restart command is empty: running core                  may keep the old config"));
+        }
+        // Health model: disabled/gated neutral; config_error for
+        // broken config/sync; data_disruption when probe/connect
+        // evidence shows no data path; running ONLY with real
+        // transfer evidence (diag status "running" is set solely by
+        // a data-plane probe, never by enabled/TCP-connect);
+        // otherwise needs_review.
+        let gated = (*p == "hysteria2" && !ps.hysteria2_verified)
+            || (*p == "sudoku" && !ps.sudoku_verified);
+        let diag_status = get("status");
+        let health_state = if !ps.enabled || gated { "disabled" }
+            else if sync_status == "error" || sync_status == "timeout"
+                || restart_empty
+                || (*p == "mtproto" && ps.mtproto_secret.is_empty())
+                || host.is_empty() || host == "example.com" {
+                "config_error"
+            } else if diag_status == "data_disruption"
+                || diag_status == "offline" { "data_disruption" }
+            else if diag_status == "running" { "running" }
+            else if diag_status == "checking" { "checking" }
+            else { "needs_review" };
         json!({
             "protocol": p, "enabled": ps.enabled, "host": host, "port": ps.port,
             "transport": ps.transport, "security": ps.security, "path": ps.path,
-            "sni": ps.sni, "insecure": ps.insecure, "pinned_ca256": ps.pinned_ca256,
+            "sni": if *p == "mtproto" { effective_mtproto_sni(&ps.sni).to_string() } else { ps.sni.clone() },
+            "insecure": ps.insecure, "pinned_ca256": ps.pinned_ca256,
             "mtu": ps.mtu, "keepalive": ps.keepalive, "dns": ps.dns,
             "up_mbps": ps.up_mbps, "down_mbps": ps.down_mbps,
             "obfs_enabled": !ps.obfs_password.is_empty(), "wg_ws": ps.wg_ws,
@@ -1909,6 +2010,17 @@ pub async fn diagnostics(State(state): State<crate::AppState>) -> ApiResult<Json
             "cert_path": ps.cert_path, "key_path": ps.key_path,
             "experimental": matches!(*p, "sudoku" | "hysteria2"),
             "service": service_for(p),
+            "health_state": health_state,
+            "status": health_state,
+            "sync": {
+                "engine": engine,
+                "status": if sync_status.is_empty() { Value::Null } else { json!(sync_status) },
+                "error": if sync_error.is_empty() { Value::Null } else { json!(sync_error) },
+                "config_hash": sget("config_hash"),
+                "capability": sget("capability"),
+                "restart_cmd_empty": restart_empty,
+                "at": sget("at").parse::<i64>().unwrap_or(0),
+            },
             "core_status": if get("status").is_empty() { "unknown".to_string() } else { get("status") },
             "last_checked": get("last_checked").parse::<i64>().unwrap_or(0),
             "last_latency_ms": get("latency_ms").parse::<f64>().ok(),
@@ -2392,6 +2504,11 @@ mod tests {
         let (secret, sni) = parse_mtproto_full_secret(&full);
         assert_eq!(secret, "0123456789abcdef0123456789abcdef");
         assert_eq!(sni, "dl.google.com");
+        // Empty configured SNI must still emit FakeTLS with the
+        // default telemt tls_domain, never the plain secret.
+        let empty = mtproto_full_secret("0123456789abcdef0123456789abcdef", "");
+        assert_eq!(empty, full);
+        assert_eq!(effective_mtproto_sni("  "), "dl.google.com");
     }
     fn audit_mtproto_faketls_hy2_bw_ws_server_config() {
         let base = LinkCtx { host: "203.0.113.10", port: 25167, name: "x",

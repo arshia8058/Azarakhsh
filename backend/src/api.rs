@@ -120,6 +120,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/protocols", get(protocols::list_protocols))
         .route("/api/protocols/validate", post(protocols::validate))
         .route("/api/protocols/diagnostics", get(protocols::diagnostics))
+        .route("/api/sync-status", post(protocols::sync_status))
         .route("/api/protocols/{protocol}", put(protocols::update_protocol))
         .route("/api/protocols/{protocol}/server-config", get(protocols::get_server_config))
         .route("/api/protocols/{protocol}/service", post(protocols::service_action))

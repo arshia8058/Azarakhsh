@@ -420,13 +420,21 @@ fn validate_username(username: &str) -> ApiResult<()> {
     Ok(())
 }
 
-fn validate_protocol_list(list: &[String]) -> ApiResult<()> {
+/// Normalize a client protocol list: legacy 'amneziawg' (sent by
+/// older frontends) maps to its parent credential 'wireguard'
+/// instead of failing the whole user create/update. Unknown names
+/// are still rejected. Duplicates collapse, order is preserved.
+pub fn normalize_protocol_list(list: &[String]) -> ApiResult<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
     for p in list {
-        if !protocols::is_protocol(p) {
+        let p = p.trim().to_ascii_lowercase();
+        let p = if p == "amneziawg" { "wireguard".to_string() } else { p };
+        if !protocols::is_protocol(&p) {
             return Err(ApiError::bad(format!("unknown protocol: {p}")));
         }
+        if !out.contains(&p) { out.push(p); }
     }
-    Ok(())
+    Ok(out)
 }
 
 
@@ -533,7 +541,7 @@ pub async fn create(
         .unwrap_or("").trim().to_string();
     validate_username(&username)?;
     validate_note(body.note.as_deref())?;
-    if let Some(list) = &body.protocols { validate_protocol_list(list)?; }
+    let proto_list = body.protocols.as_deref().map(normalize_protocol_list).transpose()?;
     let duration = body.duration_days.or(body.days);
     if let Some(d) = duration {
         if !(0..=36_500).contains(&d) { return Err(ApiError::bad("invalid duration_days")); }
@@ -603,7 +611,7 @@ pub async fn create(
         .bind(if body.sponsor_enabled.unwrap_or(true) { 1 } else { 0 })
         .execute(&mut *tx).await?.last_insert_rowid();
     for (proto, cred, extra) in protocols::generate_credentials(id) {
-        let enabled = body.protocols.as_ref()
+        let enabled = proto_list.as_ref()
             .map(|list| list.iter().any(|p| p == &proto))
             // Sudoku + Hysteria2 are gated/opt-in: new users get
             // them disabled unless the admin ticks them explicitly.
@@ -749,7 +757,7 @@ pub async fn update(
         validate_username(name.trim())?;
     }
     validate_note(body.note.as_deref())?;
-    if let Some(list) = &body.protocols { validate_protocol_list(list)?; }
+    let proto_list = body.protocols.as_deref().map(normalize_protocol_list).transpose()?;
     if let Some(d) = body.duration_days {
         if !(0..=36_500).contains(&d) { return Err(ApiError::bad("invalid duration_days")); }
     }
@@ -884,7 +892,7 @@ pub async fn update(
         sqlx::query("UPDATE users SET speed_limit_down_kbps=? WHERE id=?").bind(k).bind(id)
             .execute(&mut *tx).await?;
     }
-    if let Some(list) = &body.protocols {
+    if let Some(list) = &proto_list {
         for (proto, cred, extra) in protocols::generate_credentials(id) {
             let cred = secrets::encrypt_secret(&cred).map_err(ApiError::internal)?;
             sqlx::query("INSERT OR IGNORE INTO user_protocols(user_id,protocol,credential,extra_json,enabled) VALUES(?,?,?,?,0)")
@@ -1510,6 +1518,17 @@ pub async fn links(State(state): State<AppState>, Extension(ctx): Extension<Admi
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn amneziawg_legacy_input_maps_to_wireguard() {
+        // Contract: older frontends sent 'amneziawg' in the default
+        // user protocol list and creation failed outright.
+        let list: Vec<String> = ["vless", "amneziawg", "wireguard", "mtproto"]
+            .iter().map(|s| s.to_string()).collect();
+        assert_eq!(normalize_protocol_list(&list).unwrap(),
+                   vec!["vless", "wireguard", "mtproto"]);
+        assert!(normalize_protocol_list(&["bogus".into()]).is_err());
+    }
+
     #[test]
     fn iso8601_parsing() {
         assert_eq!(parse_iso8601("2030-01-02T00:00:00Z"), Some(1_893_542_400));

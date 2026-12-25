@@ -202,5 +202,41 @@ class SyncTest(unittest.TestCase):
                     "applied")
             self.assertNotIn("WARNING", err.getvalue())
 
+    def test_v2ray_api_capability_autodetect_strips_and_retries(self):
+        # Fake sing-box without with_v2ray_api: check fails while
+        # v2ray_api present, passes after. No env flag needed.
+        with tempfile.TemporaryDirectory() as d:
+            fake = os.path.join(d, "sing-box")
+            with open(fake, "w") as fh:
+                fh.write("#!/bin/sh\n"
+                         "grep -q v2ray_api \"$3\" && "
+                         "{ echo 'v2ray api is not included in this "
+                         "build' >&2; exit 1; }\n"
+                         "exit 0\n")
+            os.chmod(fake, 0o755)
+            path = os.path.join(d, "singbox.json")
+            merged = s.merge_config(PANEL, {})
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(
+                    s.install_config(merged, path, singbox_bin=fake,
+                                     restart_cmd="true"),
+                    "applied")
+            self.assertIn("with_v2ray_api", err.getvalue())
+            with open(path) as fh:
+                installed = json.load(fh)
+            self.assertNotIn("v2ray_api", installed["experimental"])
+            self.assertIn("clash_api", installed["experimental"])
+
+    def test_run_cmd_timeout(self):
+        old = s.CMD_TIMEOUT
+        s.CMD_TIMEOUT = 0.2
+        try:
+            with self.assertRaises(RuntimeError) as cm:
+                s.run_cmd("sleep 2")
+            self.assertIn("timed out", str(cm.exception))
+        finally:
+            s.CMD_TIMEOUT = old
+
 if __name__ == "__main__":
     unittest.main()

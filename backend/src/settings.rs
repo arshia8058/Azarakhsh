@@ -267,11 +267,11 @@ pub fn valid_adtag(v: &str) -> bool { valid_mtproto_secret(v) }
 /// Frontend-shaped protocol object (also keeps the legacy name/port fields).
 pub fn protocol_json(map: &HashMap<String, String>, p: &str) -> serde_json::Value {
     let s = protocol_settings(map, p);
-    serde_json::json!({
+    let mut out = serde_json::json!({
         "id": p,
         "name": p,
         "enabled": s.enabled,
-        "status": if s.enabled { "enabled" } else { "disabled" },
+        "status": if s.enabled { "needs_review" } else { "disabled" },
         "port": s.port,
         "service": service_for(p),
         "engine": match p { "mtproto" => "mtproto", "sudoku" => "sudoku-sidecar",
@@ -311,7 +311,10 @@ pub fn protocol_json(map: &HashMap<String, String>, p: &str) -> serde_json::Valu
             "key_path": s.key_path,
             "experimental": matches!(p, "sudoku" | "hysteria2"),
         },
-    })
+    });
+    out["health_state"] = serde_json::json!(
+        if s.enabled { "needs_review" } else { "disabled" });
+    out
 }
 
 pub async fn ensure_defaults(pool: &SqlitePool) -> Result<(), sqlx::Error> {

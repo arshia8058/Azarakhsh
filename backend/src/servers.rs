@@ -350,15 +350,18 @@ pub fn system_json(stats: &Value) -> Value {
     })
 }
 
-/// Protocol service list shared by dashboard + server endpoints. Status
-/// reflects the persisted enabled flag only — no process probing.
+/// Protocol service list shared by dashboard + server endpoints.
+/// Enabled alone is NEVER "running"/healthy: without listener +
+/// handshake/auth + recent-bytes evidence the honest state is
+/// needs_review (ping/connect-only must not render green).
 pub async fn services_json(state: &AppState) -> Vec<Value> {
     let pool = state.pool().await;
     let map = settings::get_all(&pool).await;
     PROTOCOLS.iter().map(|p| {
         let ps = settings::protocol_settings(&map, p);
         json!({"id": p, "name": p, "enabled": ps.enabled,
-               "status": if ps.enabled { "enabled" } else { "disabled" },
+               "status": if ps.enabled { "needs_review" } else { "disabled" },
+               "health_state": if ps.enabled { "needs_review" } else { "disabled" },
                "port": ps.port})
     }).collect()
 }
@@ -485,22 +488,24 @@ pub async fn health_check(State(state): State<AppState>) -> ApiResult<Json<Value
             if matches!(proto, "hysteria2" | "wireguard") {
                 return match udp_probe(&host, ps.port, std::time::Duration::from_secs(3)).await {
                     Ok(()) => json!({"protocol": proto, "host": host, "port": ps.port,
-                        "enabled": true, "online": null, "status": "unknown",
+                        "enabled": true, "online": null, "status": "needs_review", "health_state": "needs_review",
                         "latency_ms": null, "last_checked": checked_at,
                         "test_type": "udp_icmp", "error": "udp port not refused; handshake not verified"}),
                     Err(e) => json!({"protocol": proto, "host": host, "port": ps.port,
-                        "enabled": true, "online": false, "status": "offline",
+                        "enabled": true, "online": false, "status": "data_disruption", "health_state": "data_disruption",
                         "latency_ms": null, "last_checked": checked_at,
                         "test_type": "udp_icmp", "error": e}),
                 };
             }
             match tcp_probe(&host, ps.port, std::time::Duration::from_secs(3)).await {
                 Ok(ms) => json!({"protocol": proto, "host": host, "port": ps.port,
-                    "enabled": true, "online": true, "status": "online",
+                    "enabled": true, "online": null, "status": "needs_review",
+                    "health_state": "needs_review",
                     "latency_ms": ms, "last_checked": checked_at,
                     "test_type": "tcp_connect", "error": null}),
                 Err(e) => json!({"protocol": proto, "host": host, "port": ps.port,
-                    "enabled": true, "online": false, "status": "offline",
+                    "enabled": true, "online": false, "status": "data_disruption",
+                    "health_state": "data_disruption",
                     "latency_ms": null, "last_checked": checked_at,
                     "test_type": "tcp_connect", "error": e}),
             }

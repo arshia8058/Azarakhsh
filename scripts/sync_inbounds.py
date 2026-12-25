@@ -55,6 +55,7 @@ The account must be owner/admin: core config contains core secrets.
 import argparse
 import contextlib
 import copy
+import hashlib
 import fcntl
 import http.cookiejar
 import json
@@ -62,6 +63,10 @@ import os
 import re
 import shutil
 import subprocess
+
+# Hard timeout for every sync subprocess: a hung restart/check must
+# never hold the sync lock and freeze all later syncs.
+CMD_TIMEOUT = float(os.environ.get("VIREON_SYNC_CMD_TIMEOUT", "25"))
 import sys
 import tempfile
 import urllib.request
@@ -140,6 +145,12 @@ def merge_config(panel_cfg, existing, host_allowlist=frozenset()):
             exp[k] = merged_exp
         else:
             exp[k] = v
+    # Official sing-box release binaries lack with_v2ray_api; hosts
+    # using them set VIREON_STRIP_V2RAY_API=1 so the check gate does
+    # not reject the whole config (per-user stats then unavailable;
+    # clash_api presence still works).
+    if os.environ.get("VIREON_STRIP_V2RAY_API") == "1":
+        exp.pop("v2ray_api", None)
     if exp:
         merged["experimental"] = exp
     assert_no_ciphertext(merged, "merged config")
@@ -163,7 +174,9 @@ def make_opener(panel_url):
         urllib.request.HTTPCookieProcessor(jar))
     cookie = os.environ.get("VIREON_SESSION_COOKIE", "")
     if cookie:
-        opener.addheaders = [("Cookie", f"vireon_session={cookie}")]
+        csrf = hashlib.sha256(f"csrf:{cookie}".encode()).hexdigest()
+        opener.addheaders = [("Cookie", f"vireon_session={cookie}"),
+                             ("x-csrf-token", csrf)]
         return opener
     username = os.environ.get("VIREON_PANEL_USERNAME", "")
     pw_file = os.environ.get("VIREON_PANEL_PASSWORD_FILE", "")
@@ -176,7 +189,11 @@ def make_opener(panel_url):
                              "password": password}).encode(),
             headers={"Content-Type": "application/json"}, method="POST")
         with opener.open(req, timeout=30) as resp:
-            resp.read()
+            data = json.loads(resp.read() or b"{}")
+        # Writes (sync-status report) need the CSRF header.
+        csrf = data.get("csrf_token") or ""
+        if csrf:
+            opener.addheaders = [("x-csrf-token", csrf)]
         return opener
     raise SystemExit(
         "set VIREON_SESSION_COOKIE or VIREON_PANEL_USERNAME + "
@@ -205,7 +222,10 @@ def find_singbox_bin(explicit=""):
 def run_cmd(cmd):
     if not cmd or not cmd.strip():
         return
-    proc = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+    try:
+        proc = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=CMD_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"command timed out after {CMD_TIMEOUT:g}s: {cmd}")
     if proc.returncode != 0:
         raise RuntimeError(
             f"command failed ({proc.returncode}): {cmd}\n"
@@ -330,11 +350,38 @@ def install_config(merged, config_path, check_cmd="", singbox_bin="",
             # file that will go live, never install an unchecked core
             # config over a working one.
             proc = subprocess.run([singbox_bin, "check", "-c", tmp],
-                                  capture_output=True, text=True)
+                                  capture_output=True, text=True, timeout=CMD_TIMEOUT)
             if proc.returncode != 0:
-                raise RuntimeError(
-                    f"sing-box check failed ({proc.returncode}): "
-                    f"{(proc.stderr or proc.stdout).strip()[:500]}")
+                err = (proc.stderr or proc.stdout).strip()
+                # Capability auto-detect: official sing-box binaries
+                # lack with_v2ray_api. Instead of failing EVERY
+                # protocol's sync (or requiring a manual env flag),
+                # strip experimental.v2ray_api once and re-check.
+                # Per-user v2ray stats are then unavailable (honest
+                # limit); clash_api presence still works. A custom
+                # build with the tag never reaches this branch.
+                exp = merged.get("experimental") or {}
+                if "v2ray" in err.lower() and "v2ray_api" in exp:
+                    exp.pop("v2ray_api", None)
+                    if exp:
+                        merged["experimental"] = exp
+                    else:
+                        merged.pop("experimental", None)
+                    print("WARNING: sing-box binary lacks "
+                          "with_v2ray_api; stripped "
+                          "experimental.v2ray_api (per-user v2ray "
+                          "stats unavailable)", file=sys.stderr)
+                    with open(tmp, "w") as fh:
+                        fh.write(json.dumps(merged, indent=2) + "\n")
+                    proc = subprocess.run(
+                        [singbox_bin, "check", "-c", tmp],
+                        capture_output=True, text=True,
+                        timeout=CMD_TIMEOUT)
+                    err = (proc.stderr or proc.stdout).strip()
+                if proc.returncode != 0:
+                    raise RuntimeError(
+                        f"sing-box check failed ({proc.returncode}): "
+                        f"{err[:500]}")
         os.replace(tmp, config_path)
     except BaseException:
         if os.path.exists(tmp):
@@ -363,6 +410,36 @@ def install_config(merged, config_path, check_cmd="", singbox_bin="",
             f"sing-box config {config_path} changed on disk")
     prune_config_backups(config_path, backup_keep)
     return "applied"
+
+
+def report_sync_status(panel_url, opener, status, error="",
+                       config_path="", capability="",
+                       restart_cmd_empty=False):
+    """Best-effort POST /api/sync-status so failures are visible in
+    the panel diagnostics, not only in watcher logs. Never raises:
+    reporting must not break the sync itself. CSRF: login response
+    token is not kept by make_opener, so fetch it via /api/auth/me
+    is not available; the panel accepts the session cookie + the
+    x-csrf-token from a fresh login when password auth is used.
+    Here we simply try and ignore failures."""
+    try:
+        config_hash = ""
+        if config_path and os.path.exists(config_path):
+            with open(config_path, "rb") as fh:
+                config_hash = hashlib.sha256(fh.read()).hexdigest()
+        body = json.dumps({
+            "engine": "singbox", "status": status,
+            "error": str(error)[:500], "config_hash": config_hash,
+            "capability": capability,
+            "restart_cmd_empty": bool(restart_cmd_empty),
+        }).encode()
+        req = urllib.request.Request(
+            panel_url.rstrip("/") + "/api/sync-status", data=body,
+            headers={"Content-Type": "application/json"}, method="POST")
+        with opener.open(req, timeout=10) as resp:
+            resp.read()
+    except Exception:
+        pass
 
 
 def main(argv=None):
@@ -400,9 +477,20 @@ def main(argv=None):
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
 
+    opener = make_opener(args.panel_url)
+    try:
+        return _main_locked(args, opener)
+    except Exception as exc:
+        status = "timeout" if "timed out" in str(exc) else "error"
+        report_sync_status(args.panel_url, opener, status, exc,
+                           args.config,
+                           restart_cmd_empty=not args.restart_cmd.strip())
+        raise
+
+
+def _main_locked(args, opener):
     with file_lock(args.config):
-        panel_cfg = fetch_panel_config(args.panel_url,
-                                       make_opener(args.panel_url))
+        panel_cfg = fetch_panel_config(args.panel_url, opener)
         existing = {}
         if os.path.exists(args.config):
             with open(args.config) as fh:
@@ -417,6 +505,14 @@ def main(argv=None):
         result = install_config(merged, args.config, args.check_cmd,
                                 singbox_bin, args.restart_cmd,
                                 backup_keep=args.backup_keep)
+    capability = ("v2ray_api" if "v2ray_api" in
+                  (merged.get("experimental") or {})
+                  else "no_v2ray_api")
+    report_sync_status(args.panel_url, opener, result, "",
+                       args.config, capability,
+                       restart_cmd_empty=(
+                           result == "applied"
+                           and not args.restart_cmd.strip()))
     print(f"{result} {args.config}: {len(merged['inbounds'])} inbounds, "
           f"{len(merged.get('endpoints', []))} endpoints")
     return 0

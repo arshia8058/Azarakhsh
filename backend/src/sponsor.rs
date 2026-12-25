@@ -52,7 +52,7 @@ pub const DEFAULT_DIRECT_SNI: &str = "www.google.com";
 
 /// SNI the sponsor instance actually presents (config fallback).
 pub fn effective_sponsor_sni(sni: &str) -> &str {
-    if sni.is_empty() { DEFAULT_SPONSOR_SNI } else { sni }
+    crate::protocols::effective_mtproto_sni(sni)
 }
 
 /// Direct-instance SNI: the configured proto_mtproto_direct_sni, else
@@ -252,13 +252,13 @@ pub async fn effective_link(pool: &SqlitePool, user_id: i64, shared: &str,
     -> ApiResult<(String, String)>
 {
     if let Some(c) = effective_channel(pool, user_id).await? {
-        return Ok((c.secret, sponsor_sni.to_string()));
+        return Ok((c.secret, effective_sponsor_sni(sponsor_sni).to_string()));
     }
     let map = settings::get_all(pool).await;
     let channels = load_channels(pool).await?;
     let system_on = system_enabled(&map);
     if !sponsor_active(&channels, system_on) {
-        return Ok((shared.to_string(), sponsor_sni.to_string()));
+        return Ok((shared.to_string(), effective_sponsor_sni(sponsor_sni).to_string()));
     }
     if legacy_shared_active(&channels, system_on, shared) {
         let secret = ensure_direct_secret(pool, shared, &channels).await?;
@@ -456,7 +456,7 @@ fn build_telemt_toml(o: &TelemtToml) -> String {
             "listen_addr_ipv4 = \"127.0.0.1\"\nlisten_addr_ipv6 = \"::1\"\n"
         } else { "" },
         o.api_port,
-        if o.sni.is_empty() { DEFAULT_SPONSOR_SNI } else { o.sni }));
+        crate::protocols::effective_mtproto_sni(o.sni)));
     out.push_str("\n[access.users]\n");
     for (name, secret) in o.users {
         out.push_str(&format!("{name} = \"{secret}\"\n"));
@@ -518,7 +518,7 @@ pub async fn server_config(pool: &SqlitePool) -> ApiResult<Value> {
         "type": "mtproto", "tag": "mtproto-in", "listen": "::",
         "listen_port": ps.port, "engine": "telemt",
         "secret": protocols::mtproto_full_secret(&ps.mtproto_secret, &ps.sni),
-        "sni": ps.sni, "host": host,
+        "sni": effective_sponsor_sni(&ps.sni), "host": host,
         "sponsor_system_enabled": system_on,
         "sponsor_active": active,
         // direct = fast path (no sponsor to show); middle = ME hop
@@ -660,7 +660,7 @@ pub async fn list(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     Ok(Json(json!({
         "system_enabled": system_on,
         "mtproto": { "enabled": ps.enabled, "host": host, "port": ps.port,
-                     "sni": ps.sni,
+                     "sni": effective_sponsor_sni(&ps.sni),
                      "mode": if sponsor_active(&channels, system_on)
                              { "middle" } else { "direct" },
                      "split": sponsor_active(&channels, system_on),

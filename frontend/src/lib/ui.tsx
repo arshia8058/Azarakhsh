@@ -93,20 +93,20 @@ export function Empty() {
 
 export function Badge({ value }: { value: string }) {
   const v = String(value || 'unknown').toLowerCase();
-  const tone = ['active','enabled','online','running','healthy','ok','up'].includes(v) ? 'bg-success/12 text-success border-success/40'
-    : ['expired','revoked','unhealthy','failed','down','error','volume_exceeded'].includes(v) ? 'bg-red-500/12 text-red-300 border-red-500/40'
-    : ['disabled','offline','stopped'].includes(v) ? 'bg-panel2 text-muted border-line'
+  const tone = ['active','running','healthy','ok'].includes(v) ? 'bg-success/12 text-success border-success/40'
+    : ['expired','revoked','unhealthy','failed','down','error','volume_exceeded','config_error','data_disruption'].includes(v) ? 'bg-red-500/12 text-red-300 border-red-500/40'
+    : ['disabled','offline','stopped','enabled','online','up'].includes(v) ? 'bg-panel2 text-muted border-line'
     : ['owner'].includes(v) ? 'bg-primary/15 text-primaryText border-primary/50'
     : ['admin','operator','viewer'].includes(v) ? 'bg-accent/12 text-accentText border-accent/40'
     : 'bg-warning/12 text-warning border-warning/40';
-  const dot = ['active','enabled','online','running','healthy','ok','up'].includes(v) ? 'bg-success'
-    : ['expired','revoked','unhealthy','failed','down','error','volume_exceeded'].includes(v) ? 'bg-red-400'
-    : ['disabled','offline','stopped'].includes(v) ? 'bg-faint'
+  const dot = ['active','running','healthy','ok'].includes(v) ? 'bg-success'
+    : ['expired','revoked','unhealthy','failed','down','error','volume_exceeded','config_error','data_disruption'].includes(v) ? 'bg-red-400'
+    : ['disabled','offline','stopped','enabled','online','up'].includes(v) ? 'bg-faint'
     : ['owner'].includes(v) ? 'bg-primary'
     : ['admin','operator','viewer'].includes(v) ? 'bg-accent' : 'bg-warning';
   const { t } = useI18n();
   const text = v === 'active' ? t('active') : v === 'disabled' ? t('disabled') : v === 'expired' ? t('expired')
-    : v === 'enabled' ? t('enabled') : v === 'online' || v === 'running' || v === 'up' ? t('online')
+    : v === 'enabled' ? t('enabled') : v === 'checking' ? t('healthChecking') : v === 'running' ? t('healthRunning') : v === 'config_error' ? t('healthConfigError') : v === 'data_disruption' ? t('healthDataDisruption') : v === 'needs_review' ? t('healthNeedsReview') : v === 'online' || v === 'up' ? t('online')
     : v === 'offline' || v === 'stopped' || v === 'down' ? t('offline') : v === 'healthy' || v === 'ok' ? t('healthy')
     : v === 'revoked' ? t('revoked') : v === 'not_started' ? t('notStarted') : v === 'volume_exceeded' ? t('volumeExceeded')
     : v === 'pending' ? t('disconnectPending') : v === 'failed' ? t('disconnectFailed')
