@@ -23,6 +23,24 @@ Rules enforced here:
   VIREON_HOST_INBOUND_TAGS (comma-separated). Anything else that is
   not in the panel config is removed, so deleting/disabling an
   inbound in the panel actually deletes it on the host.
+- The panel config is authoritative for log/outbounds/route/dns/
+  experimental and every other top-level section: stale host
+  sections never survive a sync. A leftover route.final pointing
+  at a removed/block outbound, or a dns detour to a dead tag, is
+  exactly the "config pings, no traffic" failure: the inbound
+  handshake succeeds and every proxied byte/DNS lookup dies.
+  The only host values carried over are allowlisted inbounds,
+  non-WireGuard host endpoints, and a clash_api secret when the
+  panel does not provide one.
+- Hysteria2: when the panel config carries a hysteria2 inbound,
+  its TLS cert/key are ensured (scripts/hysteria2_cert.py,
+  persistent, SAN = the inbound SNI) BEFORE the sing-box check,
+  and the cert fingerprint is verified against the panel
+  pinned_ca256 (core-config metadata, or
+  VIREON_HYSTERIA2_PINNED_CA256). A missing cert used to fail
+  `sing-box check` for the WHOLE config, freezing every protocol
+  on the stale host config; a pin mismatch now fails loudly
+  before install instead of silently breaking QUIC clients.
 - Whole sync runs under an flock (config path + ".lock") so two
   watchers cannot interleave fetch/merge/write.
 - `sing-box check` is mandatory when a sing-box binary is present
@@ -59,19 +77,51 @@ import hashlib
 import fcntl
 import http.cookiejar
 import json
+import math
 import os
 import re
 import shutil
+import stat
 import subprocess
-
-# Hard timeout for every sync subprocess: a hung restart/check must
-# never hold the sync lock and freeze all later syncs.
-CMD_TIMEOUT = float(os.environ.get("VIREON_SYNC_CMD_TIMEOUT", "25"))
 import sys
 import tempfile
 import urllib.request
 
 ENC_MARKERS = ("enc:v1:", "enc:")
+
+CMD_TIMEOUT_DEFAULT = 25.0
+CMD_TIMEOUT_MIN = 1.0
+CMD_TIMEOUT_MAX = 300.0
+
+
+def cmd_timeout_from_env(env=None):
+    """VIREON_SYNC_CMD_TIMEOUT, hardened.
+
+    A garbage value used to crash every sync script at import time
+    (float() ValueError), 0/negative made every restart/check fail
+    instantly, and an absurd value let one hung command hold the
+    sync lock (nearly) forever. Invalid/non-finite -> default;
+    finite values are clamped to [1, 300] seconds."""
+    raw = (os.environ if env is None else env).get(
+        "VIREON_SYNC_CMD_TIMEOUT", "")
+    if raw is None or str(raw).strip() == "":
+        return CMD_TIMEOUT_DEFAULT
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        print(f"WARNING: VIREON_SYNC_CMD_TIMEOUT={raw!r} is not a "
+              f"number; using {CMD_TIMEOUT_DEFAULT:g}s", file=sys.stderr)
+        return CMD_TIMEOUT_DEFAULT
+    if not math.isfinite(value):
+        print(f"WARNING: VIREON_SYNC_CMD_TIMEOUT={raw!r} is not "
+              f"finite; using {CMD_TIMEOUT_DEFAULT:g}s", file=sys.stderr)
+        return CMD_TIMEOUT_DEFAULT
+    return min(max(value, CMD_TIMEOUT_MIN), CMD_TIMEOUT_MAX)
+
+
+# Hard timeout for every sync subprocess: a hung restart/check must
+# never hold the sync lock and freeze all later syncs.
+CMD_TIMEOUT = cmd_timeout_from_env()
 
 
 def assert_no_ciphertext(obj, where="config"):
@@ -98,6 +148,113 @@ def file_lock(path):
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
+def atomic_write(path, text, mode=0o600):
+    """Write text to path atomically (tmp in same dir + os.replace)
+    with the given mode applied BEFORE the rename, so the live file
+    never exists with looser permissions or half-written content.
+    Rollback paths use this too: truncating the live file in place
+    (open(path, "w")) leaves a corrupt config if the process dies
+    mid-rollback."""
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=directory,
+                               prefix="." + os.path.basename(path) + ".",
+                               suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def repair_mode(path, mode=0o600):
+    """Tighten an existing config file to `mode` when it is looser
+    (e.g. written 644 by an older version / by hand). Returns True
+    when the mode was changed. Content is untouched, so no core
+    restart is needed for the repair."""
+    try:
+        current = stat.S_IMODE(os.stat(path).st_mode)
+    except OSError:
+        return False
+    if current == mode:
+        return False
+    os.chmod(path, mode)
+    return True
+
+
+def disable_pending_path(dest):
+    """Marker recording 'config removed for disable, but the stop
+    command has not succeeded yet'. Without it a failed stop was
+    unretryable: the conf was already gone, so the next poll saw
+    'already disabled' and never re-ran the stop, leaving the
+    sidecar serving revoked peers indefinitely."""
+    return dest + ".disable-pending"
+
+
+def mark_disable_pending(dest):
+    atomic_write(disable_pending_path(dest), "stop pending\n", 0o600)
+
+
+def clear_disable_pending(dest):
+    try:
+        os.unlink(disable_pending_path(dest))
+    except OSError:
+        pass
+
+
+def load_existing_config(path):
+    """Existing on-disk core config as a dict, {} when absent.
+
+    A corrupt or non-object existing file must not wedge every
+    future sync (json.load raised forever, so panel changes —
+    including peer revocations — never landed): warn loudly and
+    treat it as empty; the panel config replaces it wholesale on
+    install (host-only allowlisted inbounds in a corrupt file are
+    unrecoverable anyway)."""
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path) as fh:
+            existing = json.load(fh)
+    except (OSError, ValueError) as e:
+        print(f"WARNING: existing config {path} is unreadable/corrupt "
+              f"({type(e).__name__}); treating as empty and replacing "
+              "it from the panel config", file=sys.stderr)
+        return {}
+    if not isinstance(existing, dict):
+        print(f"WARNING: existing config {path} is not a JSON object; "
+              "treating as empty and replacing it from the panel "
+              "config", file=sys.stderr)
+        return {}
+    return existing
+
+
+def _dict_list(value, where, strict):
+    """value as a list of dicts. strict (panel config): raise on a
+    wrong shape instead of crashing later with AttributeError or
+    installing nonsense. Non-strict (existing host config): drop
+    malformed entries so a hand-edited file cannot wedge sync."""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        if strict:
+            raise ValueError(f"{where} must be a list")
+        return []
+    out = []
+    for entry in value:
+        if isinstance(entry, dict):
+            out.append(entry)
+        elif strict:
+            raise ValueError(f"{where} entries must be objects")
+    return out
+
+
 def parse_allowlist(value):
     """VIREON_HOST_INBOUND_TAGS: comma/space separated tags."""
     if not value:
@@ -106,13 +263,27 @@ def parse_allowlist(value):
 
 
 def merge_config(panel_cfg, existing, host_allowlist=frozenset()):
-    """Panel inbounds/endpoints replace host ones; host-only inbounds
-    survive only when allowlisted; host WireGuard never survives."""
+    """Panel config is authoritative; only allowlisted host
+    inbounds, non-WG host endpoints and a host clash secret are
+    carried over. Stale host log/outbounds/route/dns/experimental
+    (and any other top-level section) are dropped, never merged:
+    a stale route.final/dns detour to a dead outbound tag gives
+    ping-but-no-traffic on every protocol."""
+    if not isinstance(panel_cfg, dict):
+        raise ValueError("panel config must be a JSON object")
     assert_no_ciphertext(panel_cfg, "panel config")
-    merged = copy.deepcopy(existing) if existing else {}
-    panel_inbounds = panel_cfg.get("inbounds", [])
+    existing = existing if isinstance(existing, dict) else {}
+    # Start from the PANEL config, not the host file.
+    merged = copy.deepcopy(panel_cfg)
+    # Shape: panel lists must be lists of objects (clear error,
+    # not an AttributeError crash); malformed existing entries
+    # are dropped so a hand-edited host file cannot wedge sync.
+    panel_inbounds = _dict_list(merged.get("inbounds"),
+                                "panel inbounds", strict=True)
     panel_tags = {ib.get("tag") for ib in panel_inbounds}
-    kept = [ib for ib in merged.get("inbounds", [])
+    kept = [copy.deepcopy(ib) for ib in _dict_list(
+                existing.get("inbounds"), "existing inbounds",
+                strict=False)
             if ib.get("tag") not in panel_tags
             and ib.get("tag") in host_allowlist
             # Legacy host WG inbound: the panel endpoint replaces it;
@@ -123,9 +294,12 @@ def merge_config(panel_cfg, existing, host_allowlist=frozenset()):
     # endpoint (stale peers must not survive a sync). Other host
     # endpoints (e.g. a manually managed Tailscale endpoint) are
     # kept unless the panel emits the same tag.
-    panel_endpoints = panel_cfg.get("endpoints") or []
+    panel_endpoints = _dict_list(merged.get("endpoints"),
+                                 "panel endpoints", strict=True)
     panel_ep_tags = {ep.get("tag") for ep in panel_endpoints}
-    kept_eps = [ep for ep in merged.get("endpoints", [])
+    kept_eps = [copy.deepcopy(ep) for ep in _dict_list(
+                    existing.get("endpoints"), "existing endpoints",
+                    strict=False)
                 if ep.get("type") != "wireguard"
                 and ep.get("tag") not in panel_ep_tags]
     endpoints = panel_endpoints + kept_eps
@@ -133,18 +307,23 @@ def merge_config(panel_cfg, existing, host_allowlist=frozenset()):
         merged["endpoints"] = endpoints
     else:
         merged.pop("endpoints", None)
-    for key in ("log", "outbounds", "route", "dns"):
-        if key not in merged and key in panel_cfg:
-            merged[key] = panel_cfg[key]
-    # experimental: panel provides clash_api/v2ray_api; host values
-    # (e.g. clash secret file wiring) win per sub-key.
-    exp = copy.deepcopy(panel_cfg.get("experimental", {}))
-    for k, v in (merged.get("experimental") or {}).items():
-        if isinstance(v, dict) and isinstance(exp.get(k), dict):
-            merged_exp = {**exp[k], **v}
-            exp[k] = merged_exp
-        else:
-            exp[k] = v
+    # experimental: panel clash_api/v2ray_api are authoritative
+    # (stale host stats user/inbound lists must not survive); a
+    # host clash secret fills in only when the panel has none.
+    exp = copy.deepcopy(merged.get("experimental") or {})
+    if not isinstance(exp, dict):
+        raise ValueError("panel experimental must be an object")
+    host_exp = existing.get("experimental")
+    host_clash = (host_exp.get("clash_api")
+                  if isinstance(host_exp, dict) else None)
+    if not isinstance(host_clash, dict):
+        host_clash = {}
+    if host_clash.get("secret"):
+        clash = exp.setdefault("clash_api", {})
+        if not isinstance(clash, dict):
+            raise ValueError("panel experimental.clash_api must be "
+                             "an object")
+        clash.setdefault("secret", host_clash["secret"])
     # Official sing-box release binaries lack with_v2ray_api; hosts
     # using them set VIREON_STRIP_V2RAY_API=1 so the check gate does
     # not reject the whole config (per-user stats then unavailable;
@@ -153,17 +332,123 @@ def merge_config(panel_cfg, existing, host_allowlist=frozenset()):
         exp.pop("v2ray_api", None)
     if exp:
         merged["experimental"] = exp
+    else:
+        merged.pop("experimental", None)
+    validate_route_refs(merged)
     assert_no_ciphertext(merged, "merged config")
     return merged
+
+
+def validate_route_refs(cfg):
+    """route.final / dns detours must reference an outbound or
+    endpoint tag that exists in the same config. A dangling final
+    is rejected here with a clear message instead of reaching
+    the core as ping-but-no-traffic (or a check failure that
+    freezes every protocol on the stale config)."""
+    tags = {o.get("tag") for o in cfg.get("outbounds", [])}
+    tags |= {e.get("tag") for e in cfg.get("endpoints", [])}
+    final = (cfg.get("route") or {}).get("final")
+    if final and final not in tags:
+        raise ValueError(
+            f"route.final {final!r} has no matching outbound/"
+            f"endpoint tag {sorted(t for t in tags if t)}; "
+            "refusing to install a config that cannot carry traffic")
+    for server in (cfg.get("dns") or {}).get("servers", []):
+        detour = server.get("detour")
+        if detour and detour not in tags:
+            raise ValueError(
+                f"dns server {server.get('tag')!r} detour "
+                f"{detour!r} has no matching outbound/endpoint tag")
+    # Duplicate listen sockets within one protocol family would
+    # fail the core bind for the second inbound. TCP and UDP may
+    # share a number (SS tcp + WG udp, MTProto tcp + Hysteria2 udp).
+    seen = {}
+    for ib in cfg.get("inbounds", []):
+        port = ib.get("listen_port")
+        if not port:
+            continue
+        family = "udp" if ib.get("type") in ("hysteria2",) else "tcp"
+        key = (family, port)
+        if key in seen:
+            raise ValueError(
+                f"inbounds {seen[key]!r} and {ib.get('tag')!r} both "
+                f"listen on {family}/{port}; the core cannot bind both")
+        seen[key] = ib.get("tag")
+    for ep in cfg.get("endpoints", []):
+        if ep.get("type") != "wireguard":
+            continue
+        key = ("udp", ep.get("listen_port"))
+        if key[1] and key in seen:
+            raise ValueError(
+                f"wireguard endpoint and inbound {seen[key]!r} both "
+                f"listen on udp/{key[1]}; set distinct UDP ports "
+                "(hysteria2/wireguard/amneziawg cannot share)")
+        if key[1]:
+            seen[key] = ep.get("tag")
+
+
+def ensure_hysteria2_cert(cfg, meta=None):
+    """Ensure the Hysteria2 core cert/key exist and match the
+    panel pin. Returns the cert fingerprint, or None when the
+    config has no hysteria2 inbound. `meta` is the panel
+    core-config "hysteria2" metadata (sni/cert_path/key_path/
+    pinned_ca256); env VIREON_HYSTERIA2_SNI /
+    VIREON_HYSTERIA2_PINNED_CA256 override/fill gaps. Raises
+    before install on any mismatch so the live config (and every
+    other protocol) is never frozen by a missing cert at the
+    sing-box check gate, and a regenerated cert never silently
+    invalidates the pin in imported links."""
+    meta = meta or {}
+    for ib in cfg.get("inbounds", []):
+        if ib.get("type") != "hysteria2":
+            continue
+        tls = ib.get("tls") or {}
+        cert = tls.get("certificate_path") or meta.get("cert_path") or ""
+        key = tls.get("key_path") or meta.get("key_path") or ""
+        sni = (os.environ.get("VIREON_HYSTERIA2_SNI")
+               or tls.get("server_name") or meta.get("sni") or "")
+        pin = (os.environ.get("VIREON_HYSTERIA2_PINNED_CA256")
+               or meta.get("pinned_ca256") or "").strip().lower()
+        if not cert or not key:
+            raise ValueError(
+                "hysteria2 inbound has no tls certificate_path/"
+                "key_path; set cert_path/key_path in the panel "
+                "Hysteria2 settings")
+        if not sni:
+            raise ValueError(
+                "hysteria2 SNI is empty: the core cert cannot be "
+                "minted/verified without the cert name; set the "
+                "Hysteria2 sni in the panel (host stays the IP)")
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import hysteria2_cert
+        fingerprint = hysteria2_cert.ensure_cert(sni, cert, key)
+        if pin and pin != fingerprint:
+            raise ValueError(
+                "hysteria2 cert fingerprint does not match the "
+                "panel pinned_ca256; clients with the pin would "
+                "reject the core. Update pinned_ca256 in the panel "
+                f"to {fingerprint} (or restore the pinned cert) "
+                "and re-sync; live config left untouched")
+        if not pin:
+            print(
+                "WARNING: hysteria2 pinned_ca256 is not set in the "
+                f"panel; core cert fingerprint is {fingerprint}. "
+                "Set it in the panel Hysteria2 settings or Xray "
+                "clients will block the self-signed node.",
+                file=sys.stderr)
+        return fingerprint
+    return None
 
 
 def fetch_panel_config(panel_url, opener):
     url = panel_url.rstrip("/") + "/api/inbounds/config?engine=singbox"
     with opener.open(url, timeout=30) as resp:
         data = json.load(resp)
-    cfg = data.get("config") or data
+    cfg = (data.get("config") or data) if isinstance(data, dict) else None
     if not isinstance(cfg, dict) or "inbounds" not in cfg:
         raise ValueError(f"unexpected panel config response from {url}")
+    _dict_list(cfg.get("inbounds"), "panel inbounds", strict=True)
+    _dict_list(cfg.get("endpoints"), "panel endpoints", strict=True)
     assert_no_ciphertext(cfg, "panel config")
     return cfg
 
@@ -217,6 +502,22 @@ def find_singbox_bin(explicit=""):
         if os.access(candidate, os.X_OK):
             return candidate
     return ""
+
+
+def probe_core_version(singbox_bin):
+    """First line of `sing-box version`, for per-core version display
+    in the panel. Best-effort: "" when unknown (panel then shows
+    'not reported', never a guessed version)."""
+    if not singbox_bin:
+        return ""
+    try:
+        out = subprocess.run([singbox_bin, "version"],
+                             capture_output=True, text=True,
+                             timeout=min(CMD_TIMEOUT, 10))
+        first = (out.stdout or out.stderr or "").strip().splitlines()
+        return first[0].strip()[:80] if first else ""
+    except Exception:
+        return ""
 
 
 def run_cmd(cmd):
@@ -303,27 +604,31 @@ def prune_config_backups(config_path, keep=10):
 
 
 def _atomic_write(path, text):
-    directory = os.path.dirname(os.path.abspath(path))
-    os.makedirs(directory, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=directory, suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w") as fh:
-            fh.write(text)
-        os.replace(tmp, path)
-    except BaseException:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
-        raise
+    # singbox.json carries core secrets (WG private key, user
+    # credentials): always mode 600, including rollback restores.
+    atomic_write(path, text, 0o600)
 
 
 def install_config(merged, config_path, check_cmd="", singbox_bin="",
-                   restart_cmd="", backup_keep=10):
+                   restart_cmd="", backup_keep=10, hysteria2_meta=None):
     """Check-gate + atomically install merged config; restart on
     change with rollback (restore + restart) on failure.
     Returns 'unchanged' or 'applied'. A change with an empty
     restart_cmd warns loudly (see warn_missing_cmd); old config
-    backups are pruned to the newest `backup_keep` either way."""
+    backups are pruned to the newest `backup_keep` either way.
+    The installed file is mode 600 (core secrets); an unchanged
+    file with a looser mode is tightened in place."""
+    if not isinstance(merged, dict):
+        raise ValueError("merged config must be a JSON object")
+    _dict_list(merged.get("inbounds"), "merged inbounds", strict=True)
+    _dict_list(merged.get("endpoints"), "merged endpoints", strict=True)
     assert_no_ciphertext(merged, "merged config")
+    # Mint/verify the Hysteria2 cert before the check gate: a
+    # missing cert must never fail `sing-box check` for the whole
+    # config and freeze every protocol on the stale host file.
+    # The fingerprint is stashed for the sync-status report.
+    install_config.hysteria2_pin = ensure_hysteria2_cert(
+        merged, hysteria2_meta)
     old_text = None
     old_cfg = None
     if os.path.exists(config_path):
@@ -334,6 +639,7 @@ def install_config(merged, config_path, check_cmd="", singbox_bin="",
         except ValueError:
             old_cfg = None
     if old_cfg == merged:
+        repair_mode(config_path, 0o600)
         prune_config_backups(config_path, backup_keep)
         return "unchanged"
     rendered = json.dumps(merged, indent=2) + "\n"
@@ -343,6 +649,9 @@ def install_config(merged, config_path, check_cmd="", singbox_bin="",
     try:
         with os.fdopen(fd, "w") as fh:
             fh.write(rendered)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
         if check_cmd:
             run_cmd(check_cmd.replace("{config}", tmp))
         elif singbox_bin:
@@ -414,7 +723,8 @@ def install_config(merged, config_path, check_cmd="", singbox_bin="",
 
 def report_sync_status(panel_url, opener, status, error="",
                        config_path="", capability="",
-                       restart_cmd_empty=False):
+                       restart_cmd_empty=False, core_version="",
+                       hysteria2_pin=""):
     """Best-effort POST /api/sync-status so failures are visible in
     the panel diagnostics, not only in watcher logs. Never raises:
     reporting must not break the sync itself. CSRF: login response
@@ -431,7 +741,9 @@ def report_sync_status(panel_url, opener, status, error="",
             "engine": "singbox", "status": status,
             "error": str(error)[:500], "config_hash": config_hash,
             "capability": capability,
+            "core_version": str(core_version)[:80],
             "restart_cmd_empty": bool(restart_cmd_empty),
+            "hysteria2_pin": hysteria2_pin or "",
         }).encode()
         req = urllib.request.Request(
             panel_url.rstrip("/") + "/api/sync-status", data=body,
@@ -490,11 +802,11 @@ def main(argv=None):
 
 def _main_locked(args, opener):
     with file_lock(args.config):
-        panel_cfg = fetch_panel_config(args.panel_url, opener)
-        existing = {}
-        if os.path.exists(args.config):
-            with open(args.config) as fh:
-                existing = json.load(fh)
+        panel_cfg, hy2_meta = fetch_panel_payload(
+            args.panel_url, opener)
+        # Corrupt/non-object existing file: warn + replace from the
+        # panel instead of wedging every future sync on json.load.
+        existing = load_existing_config(args.config)
         merged = merge_config(panel_cfg, existing,
                               parse_allowlist(args.host_inbound_tags))
         if args.dry_run:
@@ -504,15 +816,24 @@ def _main_locked(args, opener):
             args.singbox_bin)
         result = install_config(merged, args.config, args.check_cmd,
                                 singbox_bin, args.restart_cmd,
-                                backup_keep=args.backup_keep)
+                                backup_keep=args.backup_keep,
+                                hysteria2_meta=hy2_meta)
     capability = ("v2ray_api" if "v2ray_api" in
                   (merged.get("experimental") or {})
                   else "no_v2ray_api")
+    try:
+        core_version = probe_core_version(
+            find_singbox_bin(args.singbox_bin))
+    except Exception:
+        core_version = ""
     report_sync_status(args.panel_url, opener, result, "",
                        args.config, capability,
                        restart_cmd_empty=(
                            result == "applied"
-                           and not args.restart_cmd.strip()))
+                           and not args.restart_cmd.strip()),
+                       core_version=core_version,
+                       hysteria2_pin=getattr(
+                           install_config, "hysteria2_pin", "") or "")
     print(f"{result} {args.config}: {len(merged['inbounds'])} inbounds, "
           f"{len(merged.get('endpoints', []))} endpoints")
     return 0

@@ -87,6 +87,9 @@ pub struct LinkCtx<'a> {
     pub wg_ws: bool,
     pub reality_public_key: &'a str,
     pub reality_short_id: &'a str,
+    /// Explicit xhttp mode from the inbound (link and xray server
+    /// must agree byte-for-byte); empty = derive from front kind.
+    pub xhttp_mode: &'a str,
 }
 
 /// xhttp mode for client links: packet-up only behind a CDN/tunnel
@@ -141,15 +144,28 @@ pub fn client_link(protocol: &str, credential: &str, extra: &Value, ctx: &LinkCt
     // CDN front (VIREON_FRONT_DOMAIN on :443): packet-up. Direct
     // front (VIREON_FRONT_PORT != 443) or no front: auto.
     let mode_q = if transport == "xhttp" {
-        // IP entry / IP front value is never a CDN front.
-        let front = std::env::var("VIREON_FRONT_DOMAIN")
-            .map(|v| { let v = v.trim();
-                !v.is_empty() && v.parse::<std::net::IpAddr>().is_err() })
-            .unwrap_or(false)
-            && ctx.host.parse::<std::net::IpAddr>().is_err();
-        match xhttp_link_mode(front, crate::inbounds::front_port()) {
+        // The inbound's own mode wins: behind nginx the xray
+        // sidecar serves packet-up (see inbounds::xray_inbound),
+        // and an IP-mode (security=none) auto client would pick
+        // stream-up and never match it. Env-derived mode is only
+        // a fallback for legacy protocol-settings links.
+        match ctx.xhttp_mode {
             "packet-up" => "&mode=packet-up",
-            _ => "&mode=auto",
+            "stream-up" => "&mode=stream-up",
+            "stream-one" => "&mode=stream-one",
+            "auto" => "&mode=auto",
+            _ => {
+                // IP entry / IP front value is never a CDN front.
+                let front = std::env::var("VIREON_FRONT_DOMAIN")
+                    .map(|v| { let v = v.trim();
+                        !v.is_empty() && v.parse::<std::net::IpAddr>().is_err() })
+                    .unwrap_or(false)
+                    && ctx.host.parse::<std::net::IpAddr>().is_err();
+                match xhttp_link_mode(front, crate::inbounds::front_port()) {
+                    "packet-up" => "&mode=packet-up",
+                    _ => "&mode=auto",
+                }
+            }
         }
     } else { "" };
     if protocol == "shadowsocks" {
@@ -174,7 +190,13 @@ pub fn client_link(protocol: &str, credential: &str, extra: &Value, ctx: &LinkCt
                 // supported by sing-box, Xray and v2rayNG alike
                 // (verified locally sing-box<->sing-box and
                 // Xray-client -> sing-box, ws transport).
-                "aid":"0","scy":"aes-128-gcm","net":transport,"type":"none","host":h,"path":ctx.path,
+                "aid":"0","scy":"aes-128-gcm","net":transport,"type":"none","host":h,
+                // grpc: path IS the serviceName, no leading slash
+                // (core service_name has none; a slash makes some
+                // clients POST a different method path and 404).
+                "path": if transport == "grpc" {
+                    ctx.path.trim_start_matches('/')
+                } else { ctx.path },
                 "tls": if security == "tls" { "tls" } else { "" },
                 "sni": if security == "tls" { if ctx.sni.is_empty() { h } else { ctx.sni } } else { "" },
                 "fp": if security == "tls" { "chrome" } else { "" },
@@ -193,7 +215,14 @@ pub fn client_link(protocol: &str, credential: &str, extra: &Value, ctx: &LinkCt
                 // dials h:p and upgrades path with Host=<sni|host>.
                 // SIP003 option values escape ; = and backslash.
                 let esc = |v: &str| v.replace('\\', "\\\\").replace(';', "\\;").replace('=', "\\=");
-                let ws_host = if ctx.sni.is_empty() { h } else { ctx.sni };
+                // Plugin host is both the WS Host header and (with
+                // tls) the SNI. When dialling a domain it must be
+                // that domain: nginx routes/rejects by SNI+Host,
+                // so a differing stored sni broke SS-WS while the
+                // TCP port still answered. Only an IP dial host
+                // uses the SNI domain (cert name) instead.
+                let ws_host = if h.parse::<std::net::IpAddr>().is_ok()
+                    && !ctx.sni.is_empty() { ctx.sni } else { h };
                 let ws_path = if ctx.path.is_empty() { "/" } else { ctx.path };
                 let mut plugin = format!("v2ray-plugin;mode=websocket;host={};path={};mux=0",
                     esc(ws_host), esc(ws_path));
@@ -322,9 +351,17 @@ pub fn awg_params(server_public_key: &str) -> AwgParams {
         100_000 + v % 2_000_000_000
     };
     let (h1, mut h2, mut h3, mut h4) = (h(1), h(2), h(3), h(4));
-    if h2 == h1 { h2 += 1; }
-    if h3 == h1 || h3 == h2 { h3 += 2; }
-    if h4 == h1 || h4 == h2 || h4 == h3 { h4 += 3; }
+    // Guarantee distinctness: the old fixed bumps could land ON
+    // another header (e.g. h3 == h1, h3 += 2 == h2), producing a
+    // duplicate magic header the proxy/sidecar reject. Bump until
+    // distinct instead; values that never collided are unchanged,
+    // so existing deployments keep their exact params. The range
+    // cap (100_000 + 2_000_000_000) leaves headroom, no wrap.
+    while h2 == h1 { h2 += 1; }
+    while h3 == h1 || h3 == h2 { h3 += 1; }
+    while h4 == h1 || h4 == h2 || h4 == h3 { h4 += 1; }
+    debug_assert!(h1 != h2 && h1 != h3 && h1 != h4
+        && h2 != h3 && h2 != h4 && h3 != h4);
     AwgParams { jc, jmin, jmax, s1, s2, h1, h2, h3, h4 }
 }
 
@@ -924,8 +961,18 @@ pub fn server_config_with_settings(protocol: &str, port: i64, users: &[ServerUse
                         "path": if ps.path.is_empty() { "/".to_string() } else { ps.path.clone() }}),
                     "grpc" => cfg["transport"] = json!({"type": "grpc",
                         "service_name": ps.path.trim_start_matches('/').to_string()}),
-                    "httpupgrade" => cfg["transport"] = json!({"type": "httpupgrade",
-                        "host": ps.host, "path": if ps.path.is_empty() { "/".to_string() } else { ps.path.clone() }}),
+                    "httpupgrade" => {
+                        // Empty host = accept the forwarded Host.
+                        // A stale stored host (previous domain)
+                        // makes sing-box reject the upgrade nginx
+                        // forwards with the current front Host.
+                        let mut t = json!({"type": "httpupgrade",
+                            "path": if ps.path.is_empty() { "/".to_string() } else { ps.path.clone() }});
+                        if !ps.host.trim().is_empty() {
+                            t["host"] = json!(ps.host.trim());
+                        }
+                        cfg["transport"] = t;
+                    }
                     "xhttp" => return Err("xhttp requires xray core (use /api/inbounds/config?engine=xray)".into()),
                     "tcp" | "" => {}
                     other => return Err(format!("unsupported transport {other}")),
@@ -1749,9 +1796,66 @@ pub async fn get_server_config(
 /// means nothing usable is configured (diagnostics warns).
 pub fn wireguard_endpoint_host(proto_host: &str, global_host: &str,
                                front_domain: &str) -> String {
-    if !proto_host.trim().is_empty() { proto_host.trim().to_string() }
-    else if !front_domain.trim().is_empty() { front_domain.trim().to_string() }
-    else { global_host.trim().to_string() }
+    direct_endpoint_host(proto_host, global_host, front_domain, "")
+}
+
+/// True for the Altare HTTPS-proxy ingress domain. It forwards
+/// HTTP/WebSocket to the panel; UDP (WireGuard/AmneziaWG/
+/// Hysteria2) and raw allocated-port traffic must dial the host
+/// IP (or an own domain resolving to it), never this name.
+pub fn is_go_altare_host(host: &str) -> bool {
+    let h = host_for_check(host);
+    h == "go.altare.global" || h.ends_with(".go.altare.global")
+}
+
+/// Client-facing host for direct (non-front) protocols:
+/// WireGuard/AmneziaWG/Hysteria2/Sudoku and non-shared MTProto.
+/// An explicit per-protocol host wins unless it is the go.altare
+/// proxy domain and a host IP is known; then the configured
+/// entry_public_ip, an IP global host, a non-proxy front domain,
+/// and only lastly the global host. Previously WG/AWG preferred
+/// the front domain unconditionally and Hysteria2/MTProto fell
+/// back to the global (panel proxy) domain, so on a go.altare
+/// deployment every UDP/raw link dialled an ingress that does
+/// not forward it while TCP front configs kept working.
+pub fn direct_endpoint_host(proto_host: &str, global_host: &str,
+                            front_domain: &str,
+                            entry_public_ip: &str) -> String {
+    let proto = proto_host.trim();
+    let entry_ip = entry_public_ip.trim();
+    let entry_ip = if entry_ip.parse::<std::net::IpAddr>().is_ok() {
+        entry_ip } else { "" };
+    if !proto.is_empty() && !(is_go_altare_host(proto) && !entry_ip.is_empty()) {
+        return proto.to_string();
+    }
+    if !entry_ip.is_empty() { return entry_ip.to_string(); }
+    let global = global_host.trim();
+    if global.parse::<std::net::IpAddr>().is_ok() {
+        return global.to_string();
+    }
+    let front = front_domain.trim();
+    if !front.is_empty() && !is_go_altare_host(front) {
+        return front.to_string();
+    }
+    if !proto.is_empty() { return proto.to_string(); }
+    global.to_string()
+}
+
+/// MTProto link host: shared-front mode (public port == front
+/// port, nginx stream SNI split) intentionally dials the front
+/// domain; any other port is a direct allocated TCP port and
+/// follows direct_endpoint_host.
+pub fn mtproto_endpoint_host(proto_host: &str, global_host: &str,
+                             front_domain: &str, entry_public_ip: &str,
+                             port: i64, front_port: i64) -> String {
+    if port == front_port {
+        let proto = proto_host.trim();
+        if !proto.is_empty() { return proto.to_string(); }
+        let front = front_domain.trim();
+        if !front.is_empty() { return front.to_string(); }
+    }
+    direct_endpoint_host(proto_host, global_host, front_domain,
+                         entry_public_ip)
 }
 
 /// Normalise a configured host for the diagnostics checks below:
@@ -1823,6 +1927,27 @@ pub fn wireguard_diagnostics_warnings(
 }
 
 
+/// Which core binary actually serves a protocol, and which sync
+/// engine reports its version. Version display is per core, never
+/// guessed: until that engine's sync script reports `core_version`
+/// (probed from the binary, e.g. `sing-box version`), the panel
+/// shows it as not reported.
+pub fn core_for_protocol(protocol: &str) -> (&'static str, &'static str) {
+    match protocol {
+        "mtproto" => ("mtproto", "telemt"),
+        "sudoku" => ("sudoku", "sudoku"),
+        _ => ("singbox", "sing-box"),
+    }
+}
+
+/// Sanitize a reported core version string (first line, bounded,
+/// no control chars). Empty means "not reported".
+pub fn clean_core_version(v: Option<String>) -> String {
+    v.unwrap_or_default().lines().next().unwrap_or("")
+        .chars().filter(|c| !c.is_control()).take(80)
+        .collect::<String>().trim().to_string()
+}
+
 #[derive(Deserialize, Default)]
 pub struct SyncStatusBody {
     pub engine: String,
@@ -1831,6 +1956,14 @@ pub struct SyncStatusBody {
     pub config_hash: Option<String>,
     pub capability: Option<String>,
     pub restart_cmd_empty: Option<bool>,
+    /// Version probed from the core binary by the sync script
+    /// (e.g. first line of `sing-box version`). Omit/empty keeps
+    /// the previously reported version.
+    pub core_version: Option<String>,
+    /// Hysteria2 core cert fingerprint reported by sync_inbounds
+    /// after minting/verifying the cert (public fingerprint, not
+    /// a secret). Lets diagnostics show the exact pin to save.
+    pub hysteria2_pin: Option<String>,
 }
 
 /// POST /api/sync-status — host sync scripts report their result so
@@ -1867,6 +2000,16 @@ pub async fn sync_status(State(state): State<crate::AppState>,
                   &clean(body.capability)).await?;
     settings::set(&pool, &format!("sync_{engine}_restart_cmd_empty"),
                   if body.restart_cmd_empty.unwrap_or(false) { "1" } else { "0" }).await?;
+    let core_version = clean_core_version(body.core_version);
+    if !core_version.is_empty() {
+        settings::set(&pool, &format!("sync_{engine}_core_version"),
+                      &core_version).await?;
+    }
+    if let Some(pin) = body.hysteria2_pin.as_deref()
+        .and_then(settings::normalize_pinned_ca256) {
+        settings::set(&pool, &format!("sync_{engine}_hysteria2_pin"),
+                      &pin).await?;
+    }
     settings::set(&pool, &format!("sync_{engine}_at"),
                   &crate::now().to_string()).await?;
     Ok(Json(json!({"ok": true, "engine": engine, "status": status})))
@@ -1889,11 +2032,18 @@ pub async fn diagnostics(State(state): State<crate::AppState>) -> ApiResult<Json
         else { Some(crate::inbounds::parse_allocated_ports(&allocated_raw)) };
     let items: Vec<Value> = PROTOCOLS.iter().map(|p| {
         let ps = settings::protocol_settings(&map, p);
-        // WireGuard reports (and warns on) the effective UDP
-        // endpoint host clients actually get, front fallback
-        // included; other protocols keep proto-host/global-host.
-        let host = if *p == "wireguard" {
-            wireguard_endpoint_host(&ps.host, &global_host, &front)
+        // Report the effective dial host clients actually get:
+        // direct protocols resolve to host IP / own domain (never
+        // the go.altare proxy domain when an IP is known),
+        // shared-front MTProto keeps the front domain.
+        let entry_ip = map.get("entry_public_ip").cloned()
+            .unwrap_or_default();
+        let host = if *p == "mtproto" {
+            mtproto_endpoint_host(&ps.host, &global_host, &front,
+                &entry_ip, ps.port, crate::inbounds::front_port())
+        } else if matches!(*p, "wireguard" | "hysteria2" | "sudoku") {
+            direct_endpoint_host(&ps.host, &global_host, &front,
+                                 &entry_ip)
         } else if ps.host.is_empty() { global_host.clone() }
         else { ps.host.clone() };
         let mut warnings: Vec<String> = vec![];
@@ -1906,6 +2056,47 @@ pub async fn diagnostics(State(state): State<crate::AppState>) -> ApiResult<Json
         }
         if *p == "hysteria2" && host.parse::<std::net::IpAddr>().is_ok() && ps.sni.is_empty() {
             warnings.push("hysteria2 host is an IP with no SNI: set sni to the cert name".into());
+        }
+        if matches!(*p, "hysteria2" | "sudoku") && is_go_altare_host(&host) {
+            warnings.push(format!(
+                "{p} dial host is a go.altare.global HTTPS-proxy                  domain: allocated UDP/raw traffic does not reach                  the core through it; set the {p} host or                  entry_public_ip to the host IP"));
+        }
+        if matches!(*p, "hysteria2" | "mtproto" | "sudoku") {
+            if let Some(allocated) = &allocated {
+                // Shared-front MTProto rides the front allocation.
+                let shared_front = *p == "mtproto"
+                    && ps.port == crate::inbounds::front_port();
+                if !allocated.contains(&ps.port) && !shared_front {
+                    warnings.push(format!(
+                        "{p} port {} is not in                          VIREON_ALLOCATED_PORTS: the host does not                          forward it from outside; move {p} to an                          allocated port or fix VIREON_ALLOCATED_PORTS",
+                        ps.port));
+                }
+            }
+        }
+        if *p == "hysteria2" && ps.enabled {
+            let sync_pin = map.get("sync_singbox_hysteria2_pin")
+                .cloned().unwrap_or_default();
+            if !sync_pin.is_empty() && ps.pinned_ca256.is_empty() {
+                warnings.push(format!(
+                    "hysteria2 core cert fingerprint reported by                      sync is {sync_pin}: save it as pinned_ca256                      so Xray clients accept the self-signed node"));
+            } else if !sync_pin.is_empty()
+                && sync_pin != ps.pinned_ca256 {
+                warnings.push(format!(
+                    "hysteria2 pinned_ca256 does not match the                      core cert fingerprint reported by sync                      ({sync_pin}): clients with the pin reject                      the core; update pinned_ca256 or restore                      the pinned cert"));
+            }
+            if ps.cert_path.trim().is_empty()
+                || ps.key_path.trim().is_empty() {
+                warnings.push("hysteria2 cert_path/key_path unset:                     core uses /etc/vireon/cert.pem + key.pem; sync                     mints the persistent cert there when writable,                     otherwise set explicit persistent paths".into());
+            }
+        }
+        if *p == "mtproto"
+            && ps.port == crate::inbounds::front_port()
+            && crate::inbounds::front_port() != 443 {
+            warnings.push(format!(
+                "mtproto shares the front port {}: nginx stream                  ssl_preread map must route sponsor SNI {} and                  direct SNI {} to the telemt instances, default                  to the HTTPS front; a stale map sends Telegram                  to the web front (connects, no data)",
+                ps.port, effective_mtproto_sni(&ps.sni),
+                crate::sponsor::effective_direct_sni(
+                    &ps.mtproto_direct_sni, &ps.sni).0));
         }
         if *p == "hysteria2" && ps.insecure && ps.pinned_ca256.is_empty() {
             warnings.push("hysteria2 insecure without pinnedCA256: Xray 26.2.6+ clients block self-signed nodes; set pinned_ca256 to the core cert SHA256 fingerprint".into());
@@ -1959,8 +2150,7 @@ pub async fn diagnostics(State(state): State<crate::AppState>) -> ApiResult<Json
         // Sync visibility: last sync report per engine (scripts POST
         // /api/sync-status). A failed/timed-out sync or an empty
         // restart command is a config_error, never silent green.
-        let engine = match *p { "mtproto" => "mtproto", "sudoku" => "sudoku",
-                                 _ => "singbox" };
+        let (engine, core_name) = core_for_protocol(p);
         let sget = |k: &str| map.get(&format!("sync_{engine}_{k}"))
             .cloned().unwrap_or_default();
         let sync_status = sget("status");
@@ -1994,6 +2184,10 @@ pub async fn diagnostics(State(state): State<crate::AppState>) -> ApiResult<Json
             else if diag_status == "running" { "running" }
             else if diag_status == "checking" { "checking" }
             else { "needs_review" };
+        let core_version = {
+            let v = sget("core_version");
+            if v.is_empty() { Value::Null } else { json!(v) }
+        };
         json!({
             "protocol": p, "enabled": ps.enabled, "host": host, "port": ps.port,
             "transport": ps.transport, "security": ps.security, "path": ps.path,
@@ -2012,8 +2206,11 @@ pub async fn diagnostics(State(state): State<crate::AppState>) -> ApiResult<Json
             "service": service_for(p),
             "health_state": health_state,
             "status": health_state,
+            "core": core_name,
+            "core_version": core_version.clone(),
             "sync": {
                 "engine": engine,
+                "core_version": core_version,
                 "status": if sync_status.is_empty() { Value::Null } else { json!(sync_status) },
                 "error": if sync_error.is_empty() { Value::Null } else { json!(sync_error) },
                 "config_hash": sget("config_hash"),
@@ -2085,7 +2282,7 @@ mod tests {
         for (proto, cred, extra) in creds.iter().filter(|(p, _, _)| p != "sudoku") {
             let ctx = LinkCtx { host: "example.com", port: settings::default_port(proto),
                 name: "alice", wg_server_public: "c2VydmVycHVia2V5AAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-                transport: "", security: "", path: "", sni: "", insecure: true, pinned_ca256: "", mtu: 1280, keepalive: 25, dns: "1.1.1.1", up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: false, reality_public_key: "", reality_short_id: "" };
+                transport: "", security: "", path: "", sni: "", insecure: true, pinned_ca256: "", mtu: 1280, keepalive: 25, dns: "1.1.1.1", up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: false, reality_public_key: "", reality_short_id: "", xhttp_mode: "" };
             let link = client_link(proto, cred, extra, &ctx).unwrap();
             validate_link(proto, &link).unwrap_or_else(|e| panic!("{proto} link invalid: {e} ({link})"));
             let cfg = server_config(proto, ctx.port,
@@ -2095,13 +2292,26 @@ mod tests {
         }
     }
     #[test]
+    fn core_version_cleaning_and_mapping() {
+        assert_eq!(core_for_protocol("vless"), ("singbox", "sing-box"));
+        assert_eq!(core_for_protocol("wireguard"), ("singbox", "sing-box"));
+        assert_eq!(core_for_protocol("mtproto"), ("mtproto", "telemt"));
+        assert_eq!(core_for_protocol("sudoku"), ("sudoku", "sudoku"));
+        assert_eq!(clean_core_version(Some(
+            "sing-box version 1.11.0\nEnvironment: go1.23".into())),
+            "sing-box version 1.11.0");
+        assert_eq!(clean_core_version(None), "");
+        assert_eq!(clean_core_version(Some("  \n".into())), "");
+        assert!(clean_core_version(Some("x".repeat(200))).len() <= 80);
+    }
+    #[test]
     fn link_prefixes() {
         let creds: Vec<_> = generate_credentials(1).into_iter()
             .filter(|(p, _, _)| p != "sudoku").collect();
         let expect = ["vless://", "vmess://", "trojan://", "ss://", "hysteria2://", "wireguard://", "tg://proxy?"];
         for ((proto, cred, extra), pre) in creds.iter().zip(expect) {
             let ctx = LinkCtx { host: "h.example.com", port: 443, name: "bob", wg_server_public: "AAAA",
-                transport: "", security: "", path: "", sni: "", insecure: true, pinned_ca256: "", mtu: 1280, keepalive: 25, dns: "1.1.1.1", up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: false, reality_public_key: "", reality_short_id: "" };
+                transport: "", security: "", path: "", sni: "", insecure: true, pinned_ca256: "", mtu: 1280, keepalive: 25, dns: "1.1.1.1", up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: false, reality_public_key: "", reality_short_id: "", xhttp_mode: "" };
             assert!(client_link(proto, cred, extra, &ctx).unwrap().starts_with(pre), "{proto}");
         }
     }
@@ -2120,7 +2330,7 @@ mod tests {
                 pinned_ca256: "", mtu: 1280, keepalive: 25,
                 dns: "1.1.1.1", up_mbps: 0, down_mbps: 0,
                 obfs_password: "", wg_ws: false,
-                reality_public_key: "", reality_short_id: "" };
+                reality_public_key: "", reality_short_id: "", xhttp_mode: "" };
             let link = client_link("vless",
                 "11111111-2222-3333-4444-555555555555", &json!({}), &ctx).unwrap();
             for want in ["@front.example.com:25235?", "fp=chrome", alpn,
@@ -2145,7 +2355,7 @@ mod tests {
                 insecure: false, pinned_ca256: "", mtu: 1280,
                 keepalive: 25, dns: "1.1.1.1", up_mbps: 0, down_mbps: 0,
                 obfs_password: "", wg_ws: false,
-                reality_public_key: "", reality_short_id: "" };
+                reality_public_key: "", reality_short_id: "", xhttp_mode: "" };
             let link = client_link("vmess",
                 "11111111-2222-3333-4444-555555555555", &json!({}), &ctx).unwrap();
             let cfg: Value = serde_json::from_slice(
@@ -2170,7 +2380,7 @@ mod tests {
                 wg_server_public: "", transport: "ws", security: "tls",
                 path: "/vireon-ws", sni: "", insecure: false, pinned_ca256: "",
                 mtu: 1280, keepalive: 25, dns: "1.1.1.1", up_mbps: 0, down_mbps: 0,
-                obfs_password: "", wg_ws: false, reality_public_key: "", reality_short_id: "" };
+                obfs_password: "", wg_ws: false, reality_public_key: "", reality_short_id: "", xhttp_mode: "" };
             let cred = if proto == "vless" { "11111111-2222-3333-4444-555555555555" } else { "secretpw" };
             let link = client_link(proto, cred, &json!({}), &ctx).unwrap();
             for want in ["security=tls", "type=ws", "sni=panel.example.com",
@@ -2183,7 +2393,7 @@ mod tests {
             wg_server_public: "", transport: "ws", security: "tls",
             path: "/vireon-ws", sni: "", insecure: false, pinned_ca256: "",
             mtu: 1280, keepalive: 25, dns: "1.1.1.1", up_mbps: 0, down_mbps: 0,
-            obfs_password: "", wg_ws: false, reality_public_key: "", reality_short_id: "" };
+            obfs_password: "", wg_ws: false, reality_public_key: "", reality_short_id: "", xhttp_mode: "" };
         let link = client_link("vmess", "11111111-2222-3333-4444-555555555555", &json!({}), &ctx).unwrap();
         let cfg: Value = serde_json::from_slice(
             &B64.decode(link.trim_start_matches("vmess://")).unwrap()).unwrap();
@@ -2225,7 +2435,7 @@ mod tests {
         let ctx = LinkCtx { host: "203.0.113.10", port: 25167,
             name: "🇨🇿 Czechia | Hysteria2", wg_server_public: "",
             transport: "", security: "", path: "",
-            sni: "panel.example.com", insecure: true, pinned_ca256: "", mtu: 1280, keepalive: 25, dns: "1.1.1.1", up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: false, reality_public_key: "", reality_short_id: "" };
+            sni: "panel.example.com", insecure: true, pinned_ca256: "", mtu: 1280, keepalive: 25, dns: "1.1.1.1", up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: false, reality_public_key: "", reality_short_id: "", xhttp_mode: "" };
         let link = client_link("hysteria2", "secretpw", &json!({}), &ctx).unwrap();
         assert!(link.contains("insecure=1"), "{link}");
         assert!(link.contains("sni=panel.example.com"), "{link}");
@@ -2270,7 +2480,7 @@ mod tests {
             wg_server_public: "", transport: "", security: "", path: "",
             sni: "panel.example.com", insecure: true, pinned_ca256: "",
             mtu: 1280, keepalive: 25, dns: "1.1.1.1", up_mbps: 0, down_mbps: 0,
-            obfs_password: "s3cret obfs", wg_ws: false, reality_public_key: "", reality_short_id: "" };
+            obfs_password: "s3cret obfs", wg_ws: false, reality_public_key: "", reality_short_id: "", xhttp_mode: "" };
         let link = client_link("hysteria2", "pw", &json!({}), &base).unwrap();
         assert!(link.contains("&obfs=salamander&obfs-password=s3cret%20obfs"), "{link}");
         validate_link("hysteria2", &link).unwrap();
@@ -2292,7 +2502,7 @@ mod tests {
         let ctx = LinkCtx { host: "panel.example.com", port: 25167, name: "x",
             wg_server_public: "AAAA", transport: "", security: "", path: "/wg-ws",
             sni: "", insecure: false, pinned_ca256: "", mtu: 1280, keepalive: 25,
-            dns: "1.1.1.1", up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: true, reality_public_key: "", reality_short_id: "" };
+            dns: "1.1.1.1", up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: true, reality_public_key: "", reality_short_id: "", xhttp_mode: "" };
         let conf = wireguard_client_config("cHJpdmF0ZWtleQ==",
             &json!({"address": "10.66.0.3/32"}), &ctx);
         assert!(conf.contains("WG-over-WebSocket"), "{conf}");
@@ -2322,7 +2532,7 @@ mod tests {
             transport: "", security: "", path: "", sni: "", insecure: false,
             pinned_ca256: "", mtu: 1280, keepalive: 25, dns: "1.1.1.1",
             up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: false,
-            reality_public_key: "", reality_short_id: "" };
+            reality_public_key: "", reality_short_id: "", xhttp_mode: "" };
         let link = amneziawg_link("cHJpdmF0ZWtleQ==", &extra, &ctx);
         assert!(link.starts_with("amneziawg://"), "{link}");
         assert!(link.contains("@vireon.example.com:25404?"), "{link}");
@@ -2349,6 +2559,27 @@ mod tests {
         assert!(conf.contains("PersistentKeepalive = 25"));
         assert!(server.contains("ListenPort = 25404"));
         assert!(server.contains("AllowedIPs = 10.66.0.8/32"));
+    }
+
+    #[test]
+    fn awg_params_headers_always_distinct() {
+        // Sweep many server keys: H1-H4 must ALWAYS be pairwise
+        // distinct (the old fixed +1/+2/+3 bumps could land on
+        // another header, e.g. h3 == h1 and h3 + 2 == h2), in
+        // range, and S1+56 != S2.
+        for i in 0..2000u32 {
+            let key = format!("server-key-{i}");
+            let awg = awg_params(&key);
+            let hs = [awg.h1, awg.h2, awg.h3, awg.h4];
+            for (j, h) in hs.iter().enumerate() {
+                assert!(*h > 4 && *h <= 2_100_000_100,
+                    "{key}: header {h} out of range");
+                assert!(!hs[..j].contains(h),
+                    "{key}: duplicate magic headers {hs:?}");
+            }
+            assert_ne!(awg.s1 + 56, awg.s2, "{key}");
+            assert!(awg.jmin <= awg.jmax, "{key}");
+        }
     }
     #[test]
     fn hysteria2_udp_collision_and_cert_paths() {
@@ -2462,7 +2693,7 @@ mod tests {
         let ctx = LinkCtx { host: "203.0.113.10", port: 25167,
             name: "🇨🇿 Czechia | WireGuard",
             wg_server_public: "c2VydmVycHVia2V5AAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-            transport: "", security: "", path: "", sni: "", insecure: false, pinned_ca256: "", mtu: 1280, keepalive: 25, dns: "1.1.1.1", up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: false, reality_public_key: "", reality_short_id: "" };
+            transport: "", security: "", path: "", sni: "", insecure: false, pinned_ca256: "", mtu: 1280, keepalive: 25, dns: "1.1.1.1", up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: false, reality_public_key: "", reality_short_id: "", xhttp_mode: "" };
         let link = client_link("wireguard", "cHJpdmF0ZWtleQ==", extra, &ctx).unwrap();
         assert!(link.contains("allowedips=0.0.0.0%2F0&dns=1.1.1.1"), "{link}");
         assert!(!link.contains("%3A%3A%2F0"), "no IPv6 allowedips: {link}");
@@ -2483,7 +2714,7 @@ mod tests {
         // Flag/country names must survive as a percent-encoded fragment.
         let ctx = LinkCtx { host: "example.com", port: 443,
             name: "🇨🇿 Czechia | VLESS", wg_server_public: "",
-            transport: "", security: "", path: "", sni: "", insecure: false, pinned_ca256: "", mtu: 1280, keepalive: 25, dns: "1.1.1.1", up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: false, reality_public_key: "", reality_short_id: "" };
+            transport: "", security: "", path: "", sni: "", insecure: false, pinned_ca256: "", mtu: 1280, keepalive: 25, dns: "1.1.1.1", up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: false, reality_public_key: "", reality_short_id: "", xhttp_mode: "" };
         let cred = uuid::Uuid::new_v4().to_string();
         let link = client_link("vless", &cred, &json!({}), &ctx).unwrap();
         assert!(link.contains("#%F0%9F%87%A8%F0%9F%87%BF%20Czechia%20%7C%20VLESS"), "{link}");
@@ -2514,7 +2745,7 @@ mod tests {
         let base = LinkCtx { host: "203.0.113.10", port: 25167, name: "x",
             wg_server_public: "", transport: "", security: "", path: "",
             sni: "dl.google.com", insecure: true, pinned_ca256: "", mtu: 1280, keepalive: 25,
-            dns: "1.1.1.1", up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: false, reality_public_key: "", reality_short_id: "" };
+            dns: "1.1.1.1", up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: false, reality_public_key: "", reality_short_id: "", xhttp_mode: "" };
         let link = client_link("mtproto", "0123456789abcdef0123456789abcdef",
             &json!({}), &base).unwrap();
         // ee + 32hex + hex("dl.google.com")
@@ -2655,6 +2886,104 @@ mod tests {
         let pure_payload: Value = serde_json::from_slice(
             &URL_SAFE_NO_PAD.decode(pure_link.trim_start_matches("sudoku://")).unwrap()).unwrap();
         assert!(pure_payload.get("x").is_none());
+    }
+
+    #[test]
+    fn dallas_hysteria2_mtproto_wireguard_link_vs_core() {
+        // Hysteria2 UDP 27623: dial host IP, SNI = cert domain,
+        // pin + obfs in link must equal core inbound exactly.
+        let pin = "ab".repeat(32);
+        let ctx = LinkCtx { host: "203.0.113.10", port: 27623,
+            name: "Dallas | Hysteria2", wg_server_public: "",
+            transport: "", security: "", path: "",
+            sni: "panel.go.altare.global", insecure: true,
+            pinned_ca256: &pin, mtu: 1280, keepalive: 25,
+            dns: "1.1.1.1", up_mbps: 0, down_mbps: 0,
+            obfs_password: "obfs-pw", wg_ws: false,
+            reality_public_key: "", reality_short_id: "",
+            xhttp_mode: "" };
+        let link = client_link("hysteria2", "hy2pw", &json!({}), &ctx)
+            .unwrap();
+        for want in ["@203.0.113.10:27623/",
+                     "sni=panel.go.altare.global",
+                     "insecure=1", "alpn=h3",
+                     "obfs=salamander&obfs-password=obfs-pw"] {
+            assert!(link.contains(want), "missing {want}: {link}");
+        }
+        assert!(link.contains(&format!("pinnedCA256={pin}")), "{link}");
+        let mut map = std::collections::HashMap::new();
+        map.insert("proto_hysteria2_sni".into(),
+                   "panel.go.altare.global".into());
+        map.insert("proto_hysteria2_obfs_password".into(),
+                   "obfs-pw".into());
+        map.insert("proto_hysteria2_cert_path".into(),
+                   "/opt/vireon/tls/cert.pem".into());
+        map.insert("proto_hysteria2_key_path".into(),
+                   "/opt/vireon/tls/key.pem".into());
+        let ps = settings::protocol_settings(&map, "hysteria2");
+        let users = vec![ServerUser { username: "a".into(),
+            credential: "hy2pw".into(), extra: json!({}) }];
+        let cfg = server_config_with_settings(
+            "hysteria2", 27623, &users, "", Some(&ps)).unwrap();
+        assert_eq!(cfg["listen_port"], 27623);
+        assert_eq!(cfg["users"][0]["password"], "hy2pw");
+        assert_eq!(cfg["tls"]["server_name"],
+                   "panel.go.altare.global");
+        assert_eq!(cfg["tls"]["alpn"][0], "h3");
+        assert_eq!(cfg["tls"]["certificate_path"],
+                   "/opt/vireon/tls/cert.pem");
+        assert_eq!(cfg["obfs"]["password"], "obfs-pw");
+        validate_server_config("hysteria2", &cfg).unwrap();
+        // Gate stays: defaults off + unverified.
+        let ps = settings::protocol_settings(
+            &std::collections::HashMap::new(), "hysteria2");
+        assert!(!ps.enabled && !ps.hysteria2_verified);
+        // MTProto shared front 27629: link SNI == telemt
+        // tls_domain, secret group matches, public port matches.
+        let secret = "0123456789abcdef0123456789abcdef";
+        let ctx = LinkCtx { host: "panel.go.altare.global",
+            port: 27629, sni: "dl.google.com", ..ctx };
+        let link = client_link("mtproto", secret, &json!({}), &ctx)
+            .unwrap();
+        assert!(link.contains(
+            "server=panel.go.altare.global&port=27629"), "{link}");
+        assert!(link.contains(&format!(
+            "secret={}", mtproto_full_secret(secret, "dl.google.com"))),
+            "{link}");
+        let toml = crate::sponsor::telemt_config_toml(
+            27629, secret, "dl.google.com",
+            "panel.go.altare.global", &[], true);
+        assert!(toml.contains("port = 27629"), "{toml}");
+        assert!(toml.contains("public_port = 27629"), "{toml}");
+        assert!(toml.contains(
+            "public_host = \"panel.go.altare.global\""),
+            "{toml}");
+        assert!(toml.contains("tls_domain = \"dl.google.com\""),
+            "{toml}");
+        assert!(toml.contains(&format!("default = \"{secret}\"")),
+            "{toml}");
+        // WireGuard UDP 27635 (SS TCP shares the number): endpoint
+        // host IP in link + .conf, endpoint listen_port matches.
+        let extra = json!({"address": "10.66.0.8/32",
+            "public_key": "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8="});
+        let ctx = LinkCtx { host: "203.0.113.10", port: 27635,
+            wg_server_public:
+                "c2VydmVycHVia2V5AAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            ..ctx };
+        let link = client_link("wireguard", "cHJpdmF0ZWtleQ==",
+            &extra, &ctx).unwrap();
+        assert!(link.contains("@203.0.113.10:27635?"), "{link}");
+        let conf = wireguard_client_config(
+            "cHJpdmF0ZWtleQ==", &extra, &ctx);
+        assert!(conf.contains("Endpoint = 203.0.113.10:27635"),
+            "{conf}");
+        let ep = wireguard_endpoint(27635, &[ServerUser {
+            username: "a".into(), credential: "k".into(),
+            extra: extra.clone() }],
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=", 1280)
+            .unwrap();
+        assert_eq!(ep["listen_port"], 27635);
+        assert_eq!(ep["peers"][0]["allowed_ips"][0], "10.66.0.8/32");
     }
 
     #[test]

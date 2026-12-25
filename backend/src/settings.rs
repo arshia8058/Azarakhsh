@@ -577,9 +577,19 @@ pub async fn update_settings(
     Json(body): Json<UpdateSettings>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let pool = state.pool().await;
+    // Country cache belongs to the old server: a real host/IP change
+    // invalidates the non-manual cached country (it named configs
+    // with the previous server's flag until someone re-detected).
+    // Unchanged values (the settings page always sends them) and a
+    // manual override are left alone.
+    let before = get_all(&pool).await;
+    let mut geo_target_changed = false;
     if let Some(host) = body.server_host.as_ref().or(body.host.as_ref()) {
         let h = host.trim();
         if !valid_host(h) { return Err(ApiError::bad("invalid host")); }
+        if before.get("host").map(|v| v.as_str()) != Some(h) {
+            geo_target_changed = true;
+        }
         set(&pool, "host", h).await?;
     }
     if let Some(port) = body.panel_port {
@@ -735,6 +745,9 @@ pub async fn update_settings(
         if !ip.is_empty() && ip.parse::<std::net::Ipv4Addr>().is_err() {
             return Err(ApiError::bad("entry_public_ip must be a public IPv4 or empty"));
         }
+        if before.get("entry_public_ip").map(|v| v.as_str()).unwrap_or("") != ip {
+            geo_target_changed = true;
+        }
         set(&pool, "entry_public_ip", ip).await?;
         if !ip.is_empty() { set(&pool, "host", ip).await?; }
     }
@@ -768,6 +781,10 @@ pub async fn update_settings(
             }
             set(&pool, &format!("notify_{event}"), if *enabled { "1" } else { "0" }).await?;
         }
+    }
+    if geo_target_changed {
+        // Manual override (incl. one set in this same request) wins.
+        let _ = crate::geo::invalidate_cache(&pool).await;
     }
     audit::log(&pool, Some(ctx.admin_id), "settings.update", "settings", "").await;
     Ok(Json(public_view(&get_all(&pool).await, state.panel_port)))

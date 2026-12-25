@@ -217,8 +217,12 @@ pub fn clash_yaml(proxies: &[Proxy]) -> String {
     // ~seconds while steady-state latency was far lower).
     let mut out = String::from("mixed-port: 7890\nallow-lan: false\nmode: rule\nlog-level: info\nunified-delay: true\nproxies:\n");
     for p in &proxies {
-        out.push_str(&format!("  - name: {}\n    type: {}\n    server: {}\n    port: {}\n    udp: true\n",
-            yaml_str(&p.name), p.kind, yaml_str(&p.server), p.port));
+        // SS core inbound is network=tcp only (its UDP side is
+        // the WireGuard port); advertising udp:true makes Clash
+        // send UDP relay to a socket that is not Shadowsocks.
+        out.push_str(&format!("  - name: {}\n    type: {}\n    server: {}\n    port: {}\n    udp: {}\n",
+            yaml_str(&p.name), p.kind, yaml_str(&p.server), p.port,
+            p.kind != "ss"));
         match p.kind.as_str() {
             "vless" => out.push_str(&format!("    uuid: {}\n", yaml_str(&p.credential))),
             "vmess" => out.push_str(&format!(
@@ -327,6 +331,7 @@ pub fn singbox_outbound(p: &Proxy) -> Value {
             "ss" => {
                 o["type"] = json!("shadowsocks"); o["method"] = json!(p.method);
                 o["password"] = json!(p.credential);
+                o["network"] = json!("tcp");
                 if !p.plugin.is_empty() {
                     o["plugin"] = json!("v2ray-plugin");
                     o["plugin_opts"] = json!(format!("mode=websocket;host={};path={};mux=0{}",

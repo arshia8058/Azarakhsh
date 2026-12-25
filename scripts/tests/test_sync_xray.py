@@ -118,5 +118,48 @@ class SyncXrayTest(unittest.TestCase):
             del os.environ["VIREON_SESSION_COOKIE"]
 
 
+
+    def test_install_mode_600_and_repair(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "xray.json")
+            self.assertEqual(x.install_config(XHTTP, path), "applied")
+            self.assertEqual(oct(os.stat(path).st_mode & 0o777), "0o600")
+            os.chmod(path, 0o644)
+            self.assertEqual(x.install_config(XHTTP, path), "unchanged")
+            self.assertEqual(oct(os.stat(path).st_mode & 0o777), "0o600")
+
+    def test_fetch_and_install_shape_rejected(self):
+        for bad in ({"inbounds": "nope"}, {"inbounds": ["nope"]},
+                    {"inbounds": [{"tag": "t",
+                                   "streamSettings": "nope"}]}):
+            with self.assertRaises(ValueError):
+                x.fetch_xray_config("http://x",
+                                    FakeOpener({"config": bad}))
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "xray.json")
+            with self.assertRaises(ValueError):
+                x.install_config({"inbounds": "nope"}, path)
+            self.assertFalse(os.path.exists(path))
+
+    def test_main_holds_flock_during_fetch_install(self):
+        seen = {}
+        orig_fetch = x.fetch_xray_config
+
+        def fetch(url, opener):
+            seen["lock_exists"] = os.path.exists(
+                seen["path"] + ".lock")
+            return {"inbounds": [], "outbounds": []}
+
+        x.fetch_xray_config = fetch
+        os.environ["VIREON_SESSION_COOKIE"] = "test"
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                seen["path"] = os.path.join(d, "xray.json")
+                self.assertEqual(x.main(["--config", seen["path"]]), 0)
+        finally:
+            x.fetch_xray_config = orig_fetch
+            del os.environ["VIREON_SESSION_COOKIE"]
+        self.assertTrue(seen["lock_exists"])
+
 if __name__ == "__main__":
     unittest.main()

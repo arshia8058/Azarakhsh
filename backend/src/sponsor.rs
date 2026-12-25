@@ -474,8 +474,13 @@ pub async fn server_config(pool: &SqlitePool) -> ApiResult<Value> {
     ensure_legacy_import(pool).await?;
     let map = settings::get_all(pool).await;
     let ps = settings::protocol_settings(&map, "mtproto");
-    let host = if !ps.host.is_empty() { ps.host.clone() }
-        else { map.get("host").cloned().unwrap_or_default() };
+    // Must match the subscription tg:// link host exactly:
+    // shared-front port -> front domain, else direct host IP.
+    let host = protocols::mtproto_endpoint_host(
+        &ps.host, map.get("host").map(|s| s.as_str()).unwrap_or(""),
+        &crate::inbounds::front_domain(),
+        map.get("entry_public_ip").map(|s| s.as_str()).unwrap_or(""),
+        ps.port, crate::inbounds::front_port());
     let channels = load_channels(pool).await?;
     let system_on = system_enabled(&map);
     let active = sponsor_active(&channels, system_on);
@@ -645,8 +650,11 @@ pub async fn list(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     ensure_legacy_import(&pool).await?;
     let map = settings::get_all(&pool).await;
     let ps = settings::protocol_settings(&map, "mtproto");
-    let host = if !ps.host.is_empty() { ps.host.clone() }
-        else { map.get("host").cloned().unwrap_or_default() };
+    let host = protocols::mtproto_endpoint_host(
+        &ps.host, map.get("host").map(|s| s.as_str()).unwrap_or(""),
+        &crate::inbounds::front_domain(),
+        map.get("entry_public_ip").map(|s| s.as_str()).unwrap_or(""),
+        ps.port, crate::inbounds::front_port());
     let system_on = system_enabled(&map);
     let channels = load_channels(&pool).await?;
     let mut out = Vec::new();

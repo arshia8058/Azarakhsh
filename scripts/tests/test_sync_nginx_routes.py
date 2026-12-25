@@ -1,4 +1,4 @@
-import os, sys, tempfile, unittest
+import os, stat, sys, tempfile, unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import sync_nginx_routes as n
 
@@ -138,6 +138,45 @@ class NginxRoutesTest(unittest.TestCase):
     def test_refuses_foreign_conf(self):
         with self.assertRaises(ValueError):
             n.install_routes("location / { return 200; }", self.file)
+
+
+    def test_mode_preserved_and_rollback_atomic(self):
+        with open(self.file, "w") as fh:
+            fh.write(OLD)
+        os.chmod(self.file, 0o640)
+        self.assertEqual(n.install_routes(CONF, self.file,
+                                          "true", "true"), "applied")
+        self.assertEqual(stat.S_IMODE(os.stat(self.file).st_mode), 0o640)
+        # Rollback restores content AND mode.
+        with self.assertRaises(RuntimeError):
+            n.install_routes(OLD_CONF, self.file, "false", "true")
+        with open(self.file) as fh:
+            self.assertEqual(fh.read(), CONF)
+        self.assertEqual(stat.S_IMODE(os.stat(self.file).st_mode), 0o640)
+        # No temp files left behind by install/rollback.
+        self.assertEqual([f for f in os.listdir(self.dir)
+                          if f.endswith(".tmp")], [])
+
+    def test_main_holds_flock_during_fetch_install(self):
+        seen = {}
+        orig_fetch = n.fetch_routes_conf
+
+        def fetch(url, opener):
+            seen["lock_exists"] = os.path.exists(self.file + ".lock")
+            return CONF
+
+        n.fetch_routes_conf = fetch
+        os.environ["VIREON_SESSION_COOKIE"] = "test"
+        try:
+            rc = n.main(["--routes-file", self.file,
+                         "--test-cmd", "true", "--reload-cmd", "true"])
+        finally:
+            n.fetch_routes_conf = orig_fetch
+            del os.environ["VIREON_SESSION_COOKIE"]
+        self.assertEqual(rc, 0)
+        self.assertTrue(seen["lock_exists"])
+        with open(self.file) as fh:
+            self.assertEqual(fh.read(), CONF)
 
 if __name__ == "__main__":
     unittest.main()

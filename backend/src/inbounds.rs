@@ -189,6 +189,35 @@ pub fn public_host<'a>(ib: &'a Inbound, global_host: &'a str) -> &'a str {
     else if ib.host.is_empty() { global_host } else { &ib.host }
 }
 
+/// Client-facing host with the front domain applied: a domain
+/// inbound's stored host/public_host may predate the current
+/// front (previous server/domain), while links, nginx Host and
+/// TLS SNI all use the front. Every consumer (link, bridges,
+/// sidecar, nginx routes, speed test) must resolve the same
+/// host or the core/bridge validates a Host nobody sends.
+pub fn effective_public_host(ib: &Inbound, global_host: &str,
+                             front: &str) -> String {
+    if is_domain_inbound(ib) && !front.trim().is_empty() {
+        front.trim().to_string()
+    } else {
+        public_host(ib, global_host).to_string()
+    }
+}
+
+/// SS-WS v2ray-plugin host: exactly what the client link carries
+/// (dial domain, or SNI when dialling an IP). The bridge server
+/// must be started with this host or it rejects the upgrade.
+pub fn ss_ws_plugin_host(ib: &Inbound, global_host: &str,
+                         front: &str) -> String {
+    let host = effective_public_host(ib, global_host, front);
+    let sni = if is_domain_inbound(ib) && !front.trim().is_empty() {
+        front.trim().to_string()
+    } else { ib.sni.clone() };
+    if host.parse::<std::net::IpAddr>().is_ok() && !sni.is_empty() {
+        sni
+    } else { host }
+}
+
 /// Backfill existing domain inbounds (migration 0009 does the same
 /// in SQL; this also covers rows created after, and is idempotent):
 /// mode=domain, public_port=VIREON_FRONT_PORT, public_host,
@@ -953,7 +982,7 @@ pub async fn nginx_routes(State(state): State<crate::AppState>) -> ApiResult<Jso
         .filter(|i| i.enabled && is_front_inbound(i))
         .map(|i| json!({"tag": i.tag, "protocol": i.protocol,
             "transport": i.transport, "path": i.path, "port": i.port,
-            "public_host": public_host(i, ""), "public_port": public_port(i)}))
+            "public_host": effective_public_host(i, "", &front_domain()), "public_port": public_port(i)}))
         .collect();
     Ok(Json(json!({"conf": nginx_routes_conf(&all), "routes": routes})))
 }
@@ -1232,35 +1261,47 @@ pub async fn delete(State(state): State<crate::AppState>,
 pub fn inbound_link(ib: &Inbound, credential: &str, extra: &Value,
     global_host: &str, geo: &geo::GeoInfo) -> Result<String, String>
 {
+    inbound_link_with(ib, credential, extra, global_host, geo,
+                      &front_domain(), front_port())
+}
+
+/// Pure form (front domain/port explicit) so link-vs-inbound-vs-
+/// core consistency is testable without env races.
+pub fn inbound_link_with(ib: &Inbound, credential: &str, extra: &Value,
+    global_host: &str, geo: &geo::GeoInfo, front: &str,
+    front_port: i64) -> Result<String, String>
+{
     // Client-facing endpoint may differ from the core listen socket:
     // behind a reverse proxy (front domain:VIREON_FRONT_PORT ->
     // nginx -> local WS inbound :11001) the link must carry the
     // public port, not the listen port, or every config except
     // direct-UDP WireGuard gets no ping.
-    let front = front_domain();
-    let domain_ib = is_domain_inbound(ib);
-    // SNI/Host must be the front domain when one is configured,
-    // even if the stored row predates it (backfill also fixes it).
-    let host_owned;
-    let host = if domain_ib && !front.is_empty() {
-        host_owned = front.clone(); &host_owned
-    } else { public_host(ib, global_host) };
+    let domain_ib = is_domain_inbound_with(ib, front_port);
+    let host = effective_public_host(ib, global_host, front);
     let sni_owned;
-    let sni = if domain_ib && !front.is_empty() {
-        sni_owned = front; &sni_owned
+    let sni = if domain_ib && !front.trim().is_empty() {
+        sni_owned = front.trim().to_string(); &sni_owned
     } else { &ib.sni };
-    // Domain inbounds: always the front port, never internal.
-    let public_port = public_port(ib);
+    let public_port = public_port_with(ib, front_port);
     let base = geo::config_name(geo, &ib.protocol);
     let name = if ib.name.is_empty() || ib.name == ib.protocol { base }
         else { format!("{base} {}", ib.name) };
-    let ctx = protocols::LinkCtx { host, port: public_port, name: &name,
-        wg_server_public: "", transport: &ib.transport, security: &ib.security,
-        path: &ib.path, sni, insecure: false, pinned_ca256: "",
-        mtu: 1280, keepalive: 25, dns: "1.1.1.1", up_mbps: 0, down_mbps: 0,
-        obfs_password: "", wg_ws: false,
+    // xhttp mode must equal the xray server mode: packet-up
+    // behind nginx (front/IP entry), the inbound's own mode when
+    // direct. Env-derived auto mismatched the sidecar for
+    // IP-mode (security=none) and direct-front clients.
+    let xhttp_mode = if ib.transport == "xhttp" {
+        if is_front_inbound(ib) { "packet-up" }
+        else { xhttp_mode_with(ib, front, front_port) }
+    } else { "" };
+    let ctx = protocols::LinkCtx { host: &host, port: public_port,
+        name: &name, wg_server_public: "", transport: &ib.transport,
+        security: &ib.security, path: &ib.path, sni, insecure: false,
+        pinned_ca256: "", mtu: 1280, keepalive: 25, dns: "1.1.1.1",
+        up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: false,
         reality_public_key: ib.extra_str("reality_public_key"),
-        reality_short_id: ib.extra_str("reality_short_id") };
+        reality_short_id: ib.extra_str("reality_short_id"),
+        xhttp_mode };
     protocols::client_link(&ib.protocol, credential, extra, &ctx)
 }
 
@@ -1288,6 +1329,19 @@ fn singbox_inbound(ib: &Inbound, users: &[protocols::ServerUser]) -> Result<Valu
     let mut cfg = protocols::server_config_with_settings(&ib.protocol, ib.port, users, "", Some(&ps))?;
     cfg["tag"] = json!(ib.tag);
     if ib.extra_str("tls_mode") == "proxy" {
+        // Behind nginx: loopback only, and accept the Host nginx
+        // forwards (current front domain) instead of validating
+        // against a possibly stale stored inbound host. This was
+        // the httpupgrade ping-but-no-traffic mismatch after a
+        // domain/server move: link+nginx used the new front,
+        // sing-box still expected the old host.
+        cfg["listen"] = json!("127.0.0.1");
+        if ib.transport == "httpupgrade" {
+            if let Some(t) = cfg.get_mut("transport")
+                .and_then(|t| t.as_object_mut()) {
+                t.remove("host");
+            }
+        }
         // Reverse proxy (nginx/Altare domain) terminates TLS; the
         // core inbound is plain WS/TCP behind it. Keeping tls here
         // pointed sing-box at cert files that do not exist on such
@@ -1311,6 +1365,13 @@ fn singbox_inbound(ib: &Inbound, users: &[protocols::ServerUser]) -> Result<Valu
 }
 
 fn xray_inbound(ib: &Inbound, users: &[protocols::ServerUser]) -> Result<Value, String> {
+    xray_inbound_with(ib, users, &front_domain(), front_port())
+}
+
+fn xray_inbound_with(ib: &Inbound, users: &[protocols::ServerUser],
+                     front: &str, front_port: i64)
+    -> Result<Value, String>
+{
     let clients: Vec<Value> = users.iter().map(|u| match ib.protocol.as_str() {
         "vless" => json!({"id": u.credential, "email": u.username}),
         "vmess" => json!({"id": u.credential, "alterId": 0, "email": u.username}),
@@ -1325,16 +1386,32 @@ fn xray_inbound(ib: &Inbound, users: &[protocols::ServerUser]) -> Result<Value, 
     // the client link still says security=tls.
     let proxy_tls = ib.extra_str("tls_mode") == "proxy";
     let security = if proxy_tls { "none" } else { ib.security.as_str() };
+    // Host validation must match what nginx forwards / the link
+    // sends. Behind nginx that is the current front Host, so the
+    // sidecar accepts any (empty host) instead of a stale stored
+    // domain — the proven xhttp 404 after a front change. Direct
+    // inbounds validate the effective public host from the link.
+    let host = if proxy_tls { String::new() }
+        else { effective_public_host(ib, "", front) };
     let mut stream = json!({"network": ib.transport, "security": security});
     match ib.transport.as_str() {
-        "ws" => stream["wsSettings"] = json!({"path": if ib.path.is_empty() { "/" } else { &ib.path },
-            "headers": {"Host": ib.host}}),
+        "ws" => stream["wsSettings"] = if host.is_empty() {
+            json!({"path": if ib.path.is_empty() { "/" } else { &ib.path }})
+        } else {
+            json!({"path": if ib.path.is_empty() { "/" } else { &ib.path },
+                "headers": {"Host": host}})
+        },
         "grpc" => stream["grpcSettings"] = json!({"serviceName": ib.path.trim_start_matches('/')}),
         "httpupgrade" => stream["httpupgradeSettings"] = json!({
-            "path": if ib.path.is_empty() { "/" } else { &ib.path }, "host": ib.host}),
+            "path": if ib.path.is_empty() { "/" } else { &ib.path }, "host": host}),
         "xhttp" => stream["xhttpSettings"] = json!({
-            "path": if ib.path.is_empty() { "/" } else { &ib.path }, "host": ib.host,
-            "mode": xhttp_mode(ib)}),
+            "path": if ib.path.is_empty() { "/" } else { &ib.path }, "host": host,
+            // Behind nginx packet-up is the only mode that
+            // survives proxy buffering, and the link now carries
+            // packet-up for front inbounds to match. Direct
+            // inbounds keep their configured mode (link matches).
+            "mode": if proxy_tls { "packet-up" }
+                    else { xhttp_mode_with(ib, front, front_port) }}),
         _ => {}
     }
     if security == "tls" {
@@ -1437,8 +1514,11 @@ pub async fn core_config(State(state): State<crate::AppState>,
                 "listen": format!("127.0.0.1:{}", ib.port),
                 "upstream": direct_ss_port.map(|p| format!("127.0.0.1:{p}")),
                 "server_plugin_opts": format!(
-                    "server;mode=websocket;host={};path={};mux=0", ib.host, ib.path),
-                "public_host": public_host(ib, ""), "public_port": public_port(ib)}));
+                    "server;mode=websocket;host={};path={};mux=0",
+                    ss_ws_plugin_host(ib, "", &front_domain()), ib.path),
+                "host": ss_ws_plugin_host(ib, "", &front_domain()),
+                "public_host": effective_public_host(ib, "", &front_domain()),
+                "public_port": public_port(ib)}));
             continue;
         }
         // Engine split: sing-box serves everything except xhttp;
@@ -1451,7 +1531,7 @@ pub async fn core_config(State(state): State<crate::AppState>,
             sidecar.push(json!({"tag": ib.tag, "protocol": ib.protocol,
                 "transport": ib.transport, "path": ib.path,
                 "kind": "xray", "listen": format!("127.0.0.1:{}", ib.port),
-                "public_host": public_host(ib, ""),
+                "public_host": effective_public_host(ib, "", &front_domain()),
                 "public_port": public_port(ib)}));
             continue;
         }
@@ -1465,6 +1545,11 @@ pub async fn core_config(State(state): State<crate::AppState>,
         }
         else { inbounds.push(singbox_inbound(ib, &users).map_err(ApiError::bad)?); }
     }
+    // Hysteria2 sync metadata (singbox only): effective dial
+    // host (IP, not the proxy domain), SNI, cert paths and pin,
+    // so sync_inbounds.py can mint/verify the cert and pin
+    // instead of a manual host step that was easy to skip.
+    let mut hy2_meta = Value::Null;
     let cfg = if engine == "xray" {
         json!({"log": {"loglevel": "warning"}, "inbounds": inbounds,
             "outbounds": [{"tag": "direct", "protocol": "freedom"}]})
@@ -1520,6 +1605,35 @@ pub async fn core_config(State(state): State<crate::AppState>,
                 .map_err(ApiError::internal)?;
             stat_inbounds.push("hysteria2-in".to_string());
             inbounds.push(hy2_inbound);
+            let (cert_path, key_path) =
+                settings::hysteria2_cert_paths(&hy2_ps);
+            let global_host = map.get("host").cloned().unwrap_or_default();
+            let entry_ip = map.get("entry_public_ip").cloned()
+                .unwrap_or_default();
+            let dial_host = protocols::direct_endpoint_host(
+                &hy2_ps.host, &global_host, &front_domain(), &entry_ip);
+            let mut warnings: Vec<String> = vec![];
+            if protocols::is_go_altare_host(&dial_host) {
+                warnings.push("hysteria2 dial host is a                     go.altare.global proxy domain: UDP will not                     reach the core; set the Hysteria2 host or                     entry_public_ip to the host IP".into());
+            }
+            if hy2_ps.sni.trim().is_empty() {
+                warnings.push("hysteria2 SNI empty: set sni to the                     cert name (sync cannot mint/verify the cert                     without it)".into());
+            }
+            if hy2_ps.insecure && hy2_ps.pinned_ca256.is_empty() {
+                warnings.push("hysteria2 pinned_ca256 empty: sync                     reports the core cert fingerprint; set it in                     the panel or Xray clients block the node".into());
+            }
+            if hy2_users.is_empty() {
+                warnings.push("hysteria2 enabled but no active user                     has it enabled: core runs with no users, every                     client auth fails".into());
+            }
+            hy2_meta = json!({
+                "enabled": true, "verified": hy2_ps.hysteria2_verified,
+                "host": dial_host, "port": hy2_ps.port,
+                "sni": hy2_ps.sni, "insecure": hy2_ps.insecure,
+                "pinned_ca256": hy2_ps.pinned_ca256,
+                "cert_path": cert_path, "key_path": key_path,
+                "obfs_enabled": !hy2_ps.obfs_password.is_empty(),
+                "users": hy2_users.len(), "warnings": warnings,
+            });
         }
         let clash_secret = secrets::decrypt_secret(
             map.get("clash_secret").map(|s| s.as_str()).unwrap_or(""))
@@ -1549,7 +1663,8 @@ pub async fn core_config(State(state): State<crate::AppState>,
     let xray_required = !sidecar.is_empty()
         || (engine == "xray" && !inbounds.is_empty());
     Ok(Json(json!({"engine": engine, "config": cfg, "bridges": bridges,
-        "sidecar": sidecar, "xray_required": xray_required})))
+        "sidecar": sidecar, "xray_required": xray_required,
+        "hysteria2": hy2_meta})))
 }
 
 #[cfg(test)]
@@ -1599,7 +1714,9 @@ mod tests {
         let plugin = link.split("plugin=").nth(1).unwrap()
             .split('#').next().unwrap().replace("%3B", ";").replace("%3D", "=");
         assert_eq!(plugin,
-            "v2ray-plugin;mode=websocket;host=cdn.example.com;path=%2Fvireon-ss;mux=0;tls");
+            // Plugin host = dial domain (nginx SNI/Host routing),
+            // not the differing stored sni.
+            "v2ray-plugin;mode=websocket;host=cz.example.com;path=%2Fvireon-ss;mux=0;tls");
         protocols::validate_link("shadowsocks", &link).unwrap();
         let cred = uuid::Uuid::new_v4().to_string();
         let link = inbound_link(&ib("vless", "tcp", "reality"), &cred, &json!({}),
@@ -1700,7 +1817,8 @@ mod tests {
         let mut off = a.clone(); off.enabled = false;
         assert!(nginx_location_blocks(&nginx_routes_conf(&[off])).is_empty());
         // xhttp domain inbound -> xray sidecar: loopback, plain HTTP
-        // behind nginx (tls_mode=proxy), mode auto; link domain:443.
+        // behind nginx (tls_mode=proxy), mode packet-up on BOTH
+        // server and link; link domain:443.
         let mut xh = ib("vless", "xhttp", "tls");
         xh.tag = "vless-xhttp".into(); xh.port = 11006;
         xh.host = "panel.example.com".into(); xh.sni = "panel.example.com".into();
@@ -1715,12 +1833,13 @@ mod tests {
         assert_eq!(x["listen"], "127.0.0.1");
         assert_eq!(x["port"], 11006);
         assert_eq!(x["streamSettings"]["security"], "none");
-        assert_eq!(x["streamSettings"]["xhttpSettings"]["mode"], "auto");
+        assert_eq!(x["streamSettings"]["xhttpSettings"]["mode"], "packet-up");
+        assert_eq!(x["streamSettings"]["xhttpSettings"]["host"], "");
         assert_eq!(x["streamSettings"]["xhttpSettings"]["path"], "/vireon-vless-xh9");
         assert_eq!(x["settings"]["clients"][0]["id"], cred);
         let link = inbound_link(&xh, &cred, &json!({}), "x", &geo).unwrap();
         assert!(link.contains("@panel.example.com:443?"), "{link}");
-        assert!(link.contains("type=xhttp") && link.contains("mode=auto")
+        assert!(link.contains("type=xhttp") && link.contains("mode=packet-up")
             && link.contains("security=tls"), "{link}");
         protocols::validate_link("vless", &link).unwrap();
     }
@@ -2080,7 +2199,9 @@ mod tests {
             let link = inbound_link(&v, &cred, &json!({}), "example.com", &geo).unwrap();
             if proto != "vmess" { assert!(link.contains("203.0.113.10:443"), "{link}"); }
             assert!(!link.contains("sni=") && !link.contains("security=tls"), "{link}");
-            if tr == "xhttp" { assert!(link.contains("mode=auto"), "{link}"); }
+            // IP entry (security=none): auto would pick stream-up
+            // and mismatch the packet-up sidecar behind nginx.
+            if tr == "xhttp" { assert!(link.contains("mode=packet-up"), "{link}"); }
             // Routes generated for the plain entry listener.
             assert!(nginx_routes_conf(&[v.clone()]).contains(&v.path));
         }
@@ -2117,5 +2238,155 @@ mod tests {
         }
         assert_eq!(n, 400);
         assert!(t0.elapsed().as_secs() < 5, "too slow: {:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn dallas_link_inbound_core_consistency() {
+        // Dallas allocation shape: front domain
+        // panel.go.altare.global on allocated 27629
+        // (nginx path routes + MTProto SNI split), Hysteria2 UDP
+        // 27623, direct SS TCP + WireGuard UDP sharing 27635,
+        // AmneziaWG UDP 27636. Stored rows carry STALE host/sni/
+        // public_host from the previous server; link, nginx
+        // route and core config must still agree on the current
+        // front host/port/path/mode.
+        let front = "panel.go.altare.global";
+        let front_port = 27629;
+        let geo = geo::GeoInfo::default();
+        let cred = "11111111-2222-3333-4444-555555555555";
+        let users = vec![protocols::ServerUser {
+            username: "a".into(), credential: cred.into(),
+            extra: json!({"method": protocols::SS_METHOD,
+                "public_key": "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=",
+                "address": "10.66.0.8/32"})}];
+        let mut all = vec![];
+        for (i, (proto, tr)) in [
+            ("vless", "ws"), ("vless", "httpupgrade"),
+            ("vless", "grpc"), ("vless", "xhttp"),
+            ("vmess", "ws"), ("trojan", "ws"),
+            ("shadowsocks", "ws"),
+        ].iter().enumerate() {
+            let mut v = ib(proto, tr, "tls");
+            v.id = i as i64 + 1;
+            v.tag = format!("{proto}-{tr}");
+            v.port = 11001 + i as i64;
+            v.host = "stale-old.example.com".into();
+            v.sni = "stale-old.example.com".into();
+            v.path = if *tr == "grpc" {
+                format!("/api-d{i}")
+            } else { format!("/api/v1/d{i}") };
+            v.extra = json!({"mode": "domain",
+                "public_port": 25235,
+                "public_host": "stale-old.example.com",
+                "tls_mode": "proxy",
+                "bridge": *proto == "shadowsocks"});
+            let c = if *proto == "vless" || *proto == "vmess" {
+                cred } else { "pw123" };
+            let link = inbound_link_with(&v, c, &json!({}),
+                front, &geo, front, front_port).unwrap();
+            assert!(!link.contains("stale-old"), "{proto}/{tr}: {link}");
+            if *proto != "vmess" {
+                assert!(!link.contains(":1100"), "{proto}/{tr}: {link}");
+            }
+            if *proto == "vmess" {
+                let cfg: Value = serde_json::from_slice(
+                    &base64::Engine::decode(
+                        &base64::engine::general_purpose::STANDARD,
+                        link.trim_start_matches("vmess://")).unwrap())
+                    .unwrap();
+                assert_eq!(cfg["add"], front);
+                assert_eq!(cfg["port"], "27629");
+                assert_eq!(cfg["sni"], front);
+                assert_eq!(cfg["host"], front);
+                assert_eq!(cfg["path"], v.path);
+            } else {
+                assert!(link.contains(&format!("@{front}:27629")),
+                    "{proto}/{tr}: {link}");
+            }
+            if *tr == "xhttp" {
+                assert!(link.contains("mode=packet-up"), "{link}");
+                let x = xray_inbound_with(&v, &users, front,
+                    front_port).unwrap();
+                assert_eq!(x["listen"], "127.0.0.1");
+                assert_eq!(x["port"], v.port);
+                assert_eq!(x["streamSettings"]["security"], "none");
+                assert_eq!(x["streamSettings"]["xhttpSettings"]["mode"],
+                           "packet-up");
+                assert_eq!(x["streamSettings"]["xhttpSettings"]["host"],
+                           "");
+                assert_eq!(x["streamSettings"]["xhttpSettings"]["path"],
+                           v.path);
+            } else if *proto == "shadowsocks" {
+                // Bridge plugin host = front (link + server opts).
+                assert_eq!(ss_ws_plugin_host(&v, "", front), front);
+                assert!(link.contains(&format!(
+                    "host%3D{front}")), "{link}");
+            } else {
+                let cfg = singbox_inbound(&v, &users).unwrap();
+                assert_eq!(cfg["listen"], "127.0.0.1", "{proto}/{tr}");
+                assert_eq!(cfg["listen_port"], v.port);
+                assert!(cfg.get("tls").is_none(),
+                    "nginx terminates TLS: {cfg}");
+                assert_eq!(cfg["transport"]["type"], *tr);
+                if *tr == "grpc" {
+                    assert_eq!(cfg["transport"]["service_name"],
+                               v.path.trim_start_matches('/'));
+                    assert!(link.contains(&format!(
+                        "serviceName={}", v.path.trim_start_matches('/'))),
+                        "{link}");
+                } else {
+                    assert_eq!(cfg["transport"]["path"], v.path);
+                    if *proto != "vmess" {
+                        assert!(link.contains(&format!(
+                            "path={}", v.path.replace('/', "%2F"))),
+                            "{link}");
+                    }
+                }
+                if *tr == "httpupgrade" {
+                    // No stale host validation behind nginx.
+                    assert!(cfg["transport"].get("host").is_none(),
+                        "{cfg}");
+                }
+            }
+            all.push(v);
+        }
+        // nginx routes: every front path -> its internal port.
+        let conf = nginx_routes_conf(&all);
+        for v in &all {
+            assert!(conf.contains(&v.path), "{} missing: {conf}", v.path);
+            assert!(conf.contains(&format!("127.0.0.1:{}", v.port)),
+                "{} upstream missing: {conf}", v.tag);
+        }
+        assert!(conf.contains("location /api/v1/d3 {"), "xhttp prefix");
+        assert!(conf.contains("location /api-d2 {"), "grpc prefix");
+        assert!(conf.contains("location = /api-d2 {"), "grpc shim");
+        // Direct SS TCP 27635 + WG UDP 27635 share the number;
+        // AWG 27636, Hysteria2 27623 are distinct UDP ports.
+        let mut ss = ib("shadowsocks", "tcp", "none");
+        ss.port = 27635; ss.host = "203.0.113.10".into();
+        ss.sni = String::new(); ss.path = String::new();
+        ss.extra = json!({});
+        let link = inbound_link_with(&ss, "pw123", &json!({}),
+            front, &geo, front, front_port).unwrap();
+        assert!(link.contains("@203.0.113.10:27635"), "{link}");
+        let cfg = singbox_inbound(&ss, &users).unwrap();
+        assert_eq!(cfg["listen_port"], 27635);
+        assert_eq!(cfg["network"], "tcp");
+        assert_eq!(cfg["method"], protocols::SS_METHOD);
+        assert!(protocols::hysteria2_udp_collision(
+            27623, true, 27635, true, 27636).is_none());
+        // Direct-host resolution: go.altare never dialled for UDP
+        // when the host IP is known; MTProto on the front port
+        // keeps the front domain (SNI split), off-front dials IP.
+        assert_eq!(protocols::direct_endpoint_host(
+            front, front, front, "203.0.113.10"), "203.0.113.10");
+        assert_eq!(protocols::direct_endpoint_host(
+            "", front, front, "203.0.113.10"), "203.0.113.10");
+        assert_eq!(protocols::mtproto_endpoint_host(
+            "", front, front, "203.0.113.10", 27629, front_port),
+            front);
+        assert_eq!(protocols::mtproto_endpoint_host(
+            "", front, front, "203.0.113.10", 27636, front_port),
+            "203.0.113.10");
     }
 }

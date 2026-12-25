@@ -228,6 +228,18 @@ class SyncTest(unittest.TestCase):
             self.assertNotIn("v2ray_api", installed["experimental"])
             self.assertIn("clash_api", installed["experimental"])
 
+    def test_probe_core_version(self):
+        self.assertEqual(s.probe_core_version(""), "")
+        self.assertEqual(s.probe_core_version("/nonexistent/sing-box"), "")
+        with tempfile.TemporaryDirectory() as d:
+            fake = os.path.join(d, "sing-box")
+            with open(fake, "w") as fh:
+                fh.write("#!/bin/sh\necho 'sing-box version 1.11.0'\n"
+                         "echo 'Environment: go1.23'\n")
+            os.chmod(fake, 0o755)
+            self.assertEqual(s.probe_core_version(fake),
+                             "sing-box version 1.11.0")
+
     def test_run_cmd_timeout(self):
         old = s.CMD_TIMEOUT
         s.CMD_TIMEOUT = 0.2
@@ -237,6 +249,202 @@ class SyncTest(unittest.TestCase):
             self.assertIn("timed out", str(cm.exception))
         finally:
             s.CMD_TIMEOUT = old
+
+    def test_merge_drops_stale_host_sections(self):
+        # Dallas/ping-only shape: host file from a previous deploy
+        # carries route.final -> removed outbound, dns detour to a
+        # dead tag, stale experimental stats and unknown sections.
+        # Panel sections must win wholesale; only the clash secret
+        # and allowlisted/non-WG host pieces survive.
+        panel = json.loads(json.dumps(PANEL))
+        panel["route"] = {"final": "direct"}
+        panel["log"] = {"level": "warning"}
+        existing = json.loads(json.dumps(EXISTING))
+        existing.update({
+            "log": {"level": "debug", "output": "/old/sing.log"},
+            "outbounds": [{"type": "block", "tag": "block"},
+                          {"type": "direct", "tag": "direct",
+                           "domain_resolver": "stale-dns"}],
+            "route": {"final": "block",
+                      "rules": [{"outbound": "gone"}]},
+            "dns": {"servers": [{"tag": "dns-old",
+                                 "address": "10.0.0.1",
+                                 "detour": "gone"}],
+                    "final": "dns-old"},
+            "ntp": {"enabled": True, "server": "old.example"},
+            "experimental": {
+                "clash_api": {"external_controller": "127.0.0.1:9999",
+                              "secret": "host-secret"},
+                "v2ray_api": {"listen": "127.0.0.1:9998",
+                              "stats": {"users": ["stale-user"],
+                                        "inbounds": ["gone-in"]}}}})
+        m = s.merge_config(panel, existing)
+        self.assertEqual(m["route"], {"final": "direct"})
+        self.assertEqual(m["outbounds"],
+                         [{"type": "direct", "tag": "direct"}])
+        self.assertNotIn("dns", m)
+        self.assertNotIn("ntp", m)
+        self.assertEqual(m["log"], {"level": "warning"})
+        self.assertEqual(
+            m["experimental"]["clash_api"]["external_controller"],
+            "127.0.0.1:9090")
+        self.assertEqual(m["experimental"]["clash_api"]["secret"],
+                         "host-secret")
+        self.assertEqual(m["experimental"]["v2ray_api"]["listen"],
+                         "127.0.0.1:10085")
+        self.assertNotIn("stale", json.dumps(m))
+        self.assertNotIn("gone", json.dumps(m))
+
+    def test_validate_route_refs_and_udp_collisions(self):
+        bad = {"inbounds": [], "outbounds": [
+            {"type": "direct", "tag": "direct"}],
+            "route": {"final": "block"}}
+        with self.assertRaises(ValueError):
+            s.merge_config(bad, {})
+        # Hysteria2 UDP vs WireGuard UDP same number: rejected.
+        # MTProto/SS TCP sharing the number is fine.
+        cfg = {"inbounds": [
+            {"type": "hysteria2", "tag": "hysteria2-in",
+             "listen_port": 27623},
+            {"type": "shadowsocks", "tag": "ss-in",
+             "listen_port": 27623}],
+            "endpoints": [{"type": "wireguard", "tag": "wireguard-in",
+                           "listen_port": 27623}],
+            "outbounds": [{"type": "direct", "tag": "direct"}],
+            "route": {"final": "direct"}}
+        with self.assertRaises(ValueError):
+            s.merge_config(cfg, {})
+        cfg["endpoints"][0]["listen_port"] = 27635
+        m = s.merge_config(cfg, {})
+        self.assertEqual(m["route"]["final"], "direct")
+
+    def test_hysteria2_cert_wired_into_install(self):
+        # Enabling Hysteria2 with no cert on disk must mint the
+        # persistent cert (SAN = panel SNI) before the check gate,
+        # verify the panel pin, and report the fingerprint.
+        with tempfile.TemporaryDirectory() as d:
+            cert = os.path.join(d, "tls", "cert.pem")
+            key = os.path.join(d, "tls", "key.pem")
+            cfg = {"inbounds": [
+                {"type": "hysteria2", "tag": "hysteria2-in",
+                 "listen": "::", "listen_port": 27623,
+                 "users": [{"name": "a", "password": "pw"}],
+                 "tls": {"enabled": True, "alpn": ["h3"],
+                         "server_name": "panel.go.altare.global",
+                         "certificate_path": cert, "key_path": key},
+                 "obfs": {"type": "salamander",
+                          "password": "obfs-pw"}}],
+                "outbounds": [{"type": "direct", "tag": "direct"}],
+                "route": {"final": "direct"}}
+            path = os.path.join(d, "singbox.json")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(
+                    s.install_config(cfg, path, restart_cmd="true"),
+                    "applied")
+            self.assertTrue(os.path.exists(cert))
+            pin = s.install_config.hysteria2_pin
+            self.assertRegex(pin, r"^[0-9a-f]{64}$")
+            self.assertIn("pinned_ca256 is not set", err.getvalue())
+            self.assertIn(pin, err.getvalue())
+            # Correct pin in panel metadata: unchanged, same pin.
+            meta = {"pinned_ca256": pin,
+                    "sni": "panel.go.altare.global"}
+            self.assertEqual(
+                s.install_config(cfg, path, restart_cmd="true",
+                                 hysteria2_meta=meta), "unchanged")
+            # Wrong pin: loud failure, live config untouched.
+            with self.assertRaises(ValueError):
+                s.install_config(
+                    cfg, path, restart_cmd="true",
+                    hysteria2_meta={"pinned_ca256": "0" * 64})
+            with open(path) as fh:
+                self.assertEqual(json.load(fh), cfg)
+            # No SNI anywhere: cannot mint/verify, clear error.
+            cfg2 = json.loads(json.dumps(cfg))
+            del cfg2["inbounds"][0]["tls"]["server_name"]
+            with self.assertRaises(ValueError):
+                s.ensure_hysteria2_cert(cfg2, {})
+
+
+    def test_cmd_timeout_env_hardening(self):
+        cases = [
+            ({}, 25.0), ({"VIREON_SYNC_CMD_TIMEOUT": ""}, 25.0),
+            ({"VIREON_SYNC_CMD_TIMEOUT": "10"}, 10.0),
+            ({"VIREON_SYNC_CMD_TIMEOUT": "garbage"}, 25.0),
+            ({"VIREON_SYNC_CMD_TIMEOUT": "nan"}, 25.0),
+            ({"VIREON_SYNC_CMD_TIMEOUT": "inf"}, 25.0),
+            ({"VIREON_SYNC_CMD_TIMEOUT": "0"}, 1.0),
+            ({"VIREON_SYNC_CMD_TIMEOUT": "-5"}, 1.0),
+            ({"VIREON_SYNC_CMD_TIMEOUT": "99999"}, 300.0),
+        ]
+        for env, want in cases:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(s.cmd_timeout_from_env(env), want, env)
+
+    def test_corrupt_existing_config_recovers(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "singbox.json")
+            for corrupt in ("{not json", "[1,2,3]", '"just a string"'):
+                with open(path, "w") as f:
+                    f.write(corrupt)
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    existing = s.load_existing_config(path)
+                self.assertEqual(existing, {})
+                self.assertIn("WARNING", err.getvalue())
+                merged = s.merge_config(PANEL, existing)
+                self.assertEqual(
+                    s.install_config(merged, path, restart_cmd="true"),
+                    "applied")
+                with open(path) as f:
+                    self.assertEqual(json.load(f)["inbounds"][0]["tag"],
+                                     "vless-in")
+            self.assertEqual(
+                s.load_existing_config(os.path.join(d, "absent.json")),
+                {})
+
+    def test_merge_shape_validation(self):
+        # Panel shape errors are clear ValueErrors, not crashes.
+        for bad_panel in ({"inbounds": "nope"},
+                          {"inbounds": ["nope"]},
+                          {"inbounds": [], "endpoints": "nope"},
+                          {"inbounds": [], "experimental": "nope"},
+                          "not-a-dict"):
+            with self.assertRaises(ValueError, msg=repr(bad_panel)):
+                s.merge_config(bad_panel, {})
+        # Malformed existing host entries are dropped, sync proceeds.
+        existing = {"inbounds": ["junk", {"type": "shadowsocks",
+                                          "tag": "ss-tcp"}],
+                    "endpoints": "junk",
+                    "experimental": "junk"}
+        m = s.merge_config(PANEL, existing,
+                           s.parse_allowlist("ss-tcp"))
+        self.assertIn("ss-tcp", [ib["tag"] for ib in m["inbounds"]])
+
+    def test_install_mode_600_and_repair(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "singbox.json")
+            merged = s.merge_config(PANEL, {})
+            self.assertEqual(
+                s.install_config(merged, path, restart_cmd="true"),
+                "applied")
+            self.assertEqual(oct(os.stat(path).st_mode & 0o777), "0o600")
+            os.chmod(path, 0o644)
+            self.assertEqual(
+                s.install_config(merged, path, restart_cmd="true"),
+                "unchanged")
+            self.assertEqual(oct(os.stat(path).st_mode & 0o777), "0o600")
+            # Rollback restore is also mode 600.
+            newer = json.loads(json.dumps(merged))
+            newer["inbounds"][0]["listen_port"] = 11099
+            with self.assertRaises(RuntimeError):
+                s.install_config(newer, path, restart_cmd="false")
+            self.assertEqual(oct(os.stat(path).st_mode & 0o777), "0o600")
+            with open(path) as f:
+                self.assertEqual(json.load(f), merged)
+
 
 if __name__ == "__main__":
     unittest.main()

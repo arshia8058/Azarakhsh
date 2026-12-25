@@ -77,7 +77,24 @@ function UserForm({ initial, onClose, onSaved }: { initial?: any; onClose: () =>
     setIbSel(next.length === all.length ? null : next);
   };
   const submit = async (e: React.FormEvent) => {
-    e.preventDefault(); setBusy(true); setError('');
+    e.preventDefault(); setError('');
+    // Client-side mirror of backend validation with a clear message:
+    // device_limit is a simultaneous-device COUNT (0/empty =
+    // unlimited), not a device/protocol compatibility setting. A
+    // fractional/NaN value used to reach the API as 1.5/null and
+    // fail with an opaque error.
+    const dl = deviceLimit.trim() === '' ? 0 : Number(deviceLimit);
+    if (!Number.isInteger(dl) || dl < 0 || dl > 10000) {
+      setError(t('deviceLimitInvalid')); return;
+    }
+    for (const [v, msg] of [[volumeGb, t('volumeInvalid')],
+                            [speedUp, t('speedInvalid')],
+                            [speedDown, t('speedInvalid')]] as const) {
+      if (v.trim() !== '' && (!Number.isFinite(Number(v)) || Number(v) < 0)) {
+        setError(msg); return;
+      }
+    }
+    setBusy(true);
     const body: any = {
       name, username: name, note, enabled, protocols: protos,
       volume_bytes: volumeGb ? Math.round(Number(volumeGb) * GB) : 0,
@@ -136,7 +153,7 @@ function UserForm({ initial, onClose, onSaved }: { initial?: any; onClose: () =>
         <div><label className={label}>{t('startAt')}</label>
           <input className={input} type="date" value={startAt} onChange={e => setStartAt(e.target.value)} dir="ltr" /></div>
         <div><label className={label}>{t('deviceLimit')}</label>
-          <input className={input} type="number" min="0" value={deviceLimit} onChange={e => setDeviceLimit(e.target.value)} dir="ltr" />
+          <input className={input} type="number" min="0" max="10000" step="1" value={deviceLimit} onChange={e => setDeviceLimit(e.target.value)} dir="ltr" />
           <p className="text-[11px] text-muted mt-1">{t('unlimitedHint')}</p></div>
       </div>
       <div className="grid grid-cols-2 gap-3">

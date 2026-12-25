@@ -31,16 +31,18 @@ import json
 import os
 import re
 import subprocess
-
-# Hard timeout for every sync subprocess: a hung restart/check must
-# never hold the sync lock and freeze all later syncs.
-CMD_TIMEOUT = float(os.environ.get("VIREON_SYNC_CMD_TIMEOUT", "25"))
 import sys
-import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from sync_inbounds import (file_lock, make_opener,  # noqa: E402
-                           warn_missing_cmd)
+from sync_inbounds import (atomic_write, clear_disable_pending,  # noqa: E402
+                           cmd_timeout_from_env, disable_pending_path,
+                           file_lock, make_opener, mark_disable_pending,
+                           repair_mode, warn_missing_cmd)
+
+# Hard timeout for every sync subprocess: a hung restart/check must
+# never hold the sync lock and freeze all later syncs. Hardened
+# parsing (garbage/0/huge env) lives in sync_inbounds.
+CMD_TIMEOUT = cmd_timeout_from_env()
 
 HTTPMASK_MODES = ("legacy", "stream", "poll", "ws", "auto")
 _HEX16 = re.compile(r"^[0-9a-fA-F]{16}$")
@@ -55,9 +57,13 @@ def fetch_sudoku_config(panel_url, opener):
     text = data.get("sudoku_config_json") or ""
     if not text and isinstance(data.get("config"), dict):
         text = json.dumps(data["config"], indent=2) + "\n"
-    if "enc:" in text:
+    enabled = bool(data.get("sudoku_enabled"))
+    # Ciphertext check only on the install path: when disabled,
+    # whatever stale/garbage body the panel emits must not block
+    # removing the config and stopping the sidecar.
+    if enabled and "enc:" in text:
         raise ValueError("ciphertext (enc:) in sudoku config; aborting")
-    return bool(data.get("sudoku_enabled")), text
+    return enabled, text
 
 
 def validate_sudoku_config(text):
@@ -70,6 +76,8 @@ def validate_sudoku_config(text):
         cfg = json.loads(text)
     except Exception as e:
         raise ValueError(f"sudoku config not json: {e}")
+    if not isinstance(cfg, dict):
+        raise ValueError("sudoku config must be a JSON object")
     if cfg.get("mode") != "server":
         raise ValueError("sudoku mode must be server")
     port = cfg.get("local_port")
@@ -82,7 +90,7 @@ def validate_sudoku_config(text):
         raise ValueError("sudoku users whitelist missing (open server refused)")
     seen = set()
     for u in users:
-        key = str((u or {}).get("key") or "")
+        key = str(u.get("key") or "") if isinstance(u, dict) else ""
         if not _HEX16.match(key):
             raise ValueError("sudoku whitelist key must be a 16-hex user hash")
         if key in seen:
@@ -110,52 +118,73 @@ def _run(cmd):
 
 
 def _atomic_write_600(dest, text):
-    directory = os.path.dirname(os.path.abspath(dest))
-    os.makedirs(directory, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".sudoku.",
-                               suffix=".json")
+    atomic_write(dest, text, 0o600)
+
+
+def _whitelist_is_empty(text):
+    """Lenient empty-whitelist probe for the disable path: True
+    only when the body parses as an object with users == [].
+    Anything else returns False and full validation decides."""
     try:
-        with os.fdopen(fd, "w") as f:
-            f.write(text)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, dest)
-    except BaseException:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
-        raise
+        cfg = json.loads(text)
+    except Exception:
+        return False
+    return isinstance(cfg, dict) and cfg.get("users") == []
+
+
+def _disable_sudoku(dest, restart_cmd, stop_cmd):
+    """Remove the config and stop the sidecar, retryably (same
+    disable-pending marker as sync_awg.py): a failed/missing stop
+    is retried on the next poll instead of forgotten once the
+    config file is gone."""
+    had_conf = os.path.exists(dest)
+    pending = os.path.exists(disable_pending_path(dest))
+    if not had_conf and not pending:
+        return "disabled"
+    mark_disable_pending(dest)
+    if had_conf:
+        os.unlink(dest)
+    cmd = stop_cmd or restart_cmd
+    if not cmd or not cmd.strip():
+        warn_missing_cmd(
+            "VIREON_SUDOKU_STOP_CMD (or VIREON_SUDOKU_RESTART_CMD)",
+            "stop",
+            "Sudoku config removed from disk (disabled in panel)")
+        return "disabled"  # marker stays: retried once a cmd exists
+    if _run(cmd) != 0 and stop_cmd:
+        raise RuntimeError(
+            "sudoku stop command failed after removing config; "
+            "will retry on next sync")
+    # With only a restart command, a non-zero exit is expected:
+    # the sidecar cannot start without its config, i.e. it stopped.
+    clear_disable_pending(dest)
+    return "disabled"
 
 
 def apply_sudoku_config(enabled, text, dest, restart_cmd="", stop_cmd=""):
     """Install config, or remove + stop when disabled/empty whitelist.
     Returns 'unchanged', 'applied' or 'disabled'. Raises ValueError
-    for a malformed config (file untouched) and RuntimeError when a
-    restart fails (after rolling back + restarting)."""
+    for a malformed ENABLED config (file untouched) and RuntimeError
+    when a restart fails (after rolling back + restarting) or a
+    stop fails (retryable via the disable-pending marker).
+
+    Disable is decided BEFORE full validation: a disabled panel
+    state (or an empty whitelist) must stop the sidecar even when
+    the emitted config body is malformed — validating first raised
+    and left the stale whitelist serving revoked users."""
+    if not enabled or not (text or "").strip() or _whitelist_is_empty(text):
+        return _disable_sudoku(dest, restart_cmd, stop_cmd)
+    validate_sudoku_config(text)
     old = None
     if os.path.exists(dest):
         with open(dest) as f:
             old = f.read()
-    users = validate_sudoku_config(text) if text else 0
-    if not enabled or users == 0:
-        # Disabled, or nobody whitelisted: remove the config and
-        # stop the sidecar. Only act when a config was present.
-        if old is None:
-            return "disabled"
-        os.unlink(dest)
-        cmd = stop_cmd or restart_cmd
-        if not cmd or not cmd.strip():
-            warn_missing_cmd(
-                "VIREON_SUDOKU_STOP_CMD (or VIREON_SUDOKU_RESTART_CMD)",
-                "stop",
-                "Sudoku config removed from disk (disabled in panel)")
-        if cmd and _run(cmd) != 0 and stop_cmd:
-            raise RuntimeError(
-                "sudoku stop command failed after removing config")
-        # With only a restart command, a non-zero exit is expected:
-        # the sidecar cannot start without its config, i.e. it stopped.
-        return "disabled"
     if old == text:
+        repair_mode(dest, 0o600)
+        clear_disable_pending(dest)
         return "unchanged"
     _atomic_write_600(dest, text)
+    clear_disable_pending(dest)
     if restart_cmd and _run(restart_cmd) != 0:
         if old is None:
             if os.path.exists(dest):

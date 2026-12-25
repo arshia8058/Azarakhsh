@@ -6,8 +6,9 @@ Domain inbounds share the front domain:VIREON_FRONT_PORT (default
 generates the nginx location blocks (GET /api/inbounds/nginx). This
 script installs them into the file included by the panel domain's
 nginx server block, then tests and reloads nginx. On any failure the
-previous file content is restored (rollback) and nginx is reloaded
-with the old config, so a bad route can never take the panel down.
+previous file content is restored (atomic rollback, mode preserved)
+and nginx is reloaded with the old config, so a bad route can never
+take the panel down. The whole sync runs under an flock.
 
 Auth: same as sync_inbounds.py (VIREON_PANEL_URL + session cookie or
 username/password file). Run it from the host sync watcher alongside
@@ -22,16 +23,18 @@ import argparse
 import json
 import os
 import re
+import stat
 import subprocess
-
-# Hard timeout for every sync subprocess: a hung restart/check must
-# never hold the sync lock and freeze all later syncs.
-CMD_TIMEOUT = float(os.environ.get("VIREON_SYNC_CMD_TIMEOUT", "25"))
 import sys
-import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from sync_inbounds import make_opener  # noqa: E402
+from sync_inbounds import (atomic_write, cmd_timeout_from_env,  # noqa: E402
+                           file_lock, make_opener)
+
+# Hard timeout for every sync subprocess: a hung restart/check must
+# never hold the sync lock and freeze all later syncs. Hardened
+# parsing (garbage/0/huge env) lives in sync_inbounds.
+CMD_TIMEOUT = cmd_timeout_from_env()
 
 # New panels emit the AZARAKHSH marker; pre-rebrand panels emit the
 # Vireon one. Accept both so an older panel (or a routes file it
@@ -49,7 +52,7 @@ def fetch_routes_conf(panel_url, opener):
     url = panel_url.rstrip("/") + "/api/inbounds/nginx"
     with opener.open(url, timeout=30) as resp:
         data = json.load(resp)
-    conf = data.get("conf")
+    conf = data.get("conf") if isinstance(data, dict) else None
     if not has_marker(conf):
         raise ValueError(f"unexpected nginx routes response from {url}")
     if "enc:" in conf:
@@ -122,34 +125,30 @@ def install_routes(conf, routes_file, test_cmd="", reload_cmd=""):
     if not has_marker(conf):
         raise ValueError("refusing to install non-AZARAKHSH nginx conf")
     old = None
+    old_mode = 0o644
     if os.path.exists(routes_file):
         with open(routes_file) as fh:
             old = fh.read()
+        # Preserve the operator's mode (nginx must be able to read
+        # the file; tightening to 600 could break a non-root
+        # master, loosening could expose route secrets in paths).
+        old_mode = stat.S_IMODE(os.stat(routes_file).st_mode)
     conf = merge_manual_locations(old or "", conf)
     if old == conf:
         return "unchanged"
-    directory = os.path.dirname(os.path.abspath(routes_file))
-    os.makedirs(directory, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=directory, suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w") as fh:
-            fh.write(conf)
-        os.replace(tmp, routes_file)
-    except BaseException:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
-        raise
+    atomic_write(routes_file, conf, old_mode)
     try:
         run_cmd(test_cmd)
         run_cmd(reload_cmd)
     except BaseException:
-        # Roll back to previous content and reload old config.
+        # Atomic rollback to previous content + reload old config:
+        # truncating in place left a corrupt routes file (panel
+        # down) if the process died mid-rollback.
         if old is None:
             if os.path.exists(routes_file):
                 os.unlink(routes_file)
         else:
-            with open(routes_file, "w") as fh:
-                fh.write(old)
+            atomic_write(routes_file, old, old_mode)
         try:
             run_cmd(reload_cmd)
         except Exception:
@@ -173,12 +172,17 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if not args.routes_file and not args.dry_run:
         raise SystemExit("set VIREON_NGINX_ROUTES_FILE or --routes-file")
-    conf = fetch_routes_conf(args.panel_url, make_opener(args.panel_url))
     if args.dry_run:
-        print(conf)
+        print(fetch_routes_conf(args.panel_url,
+                                make_opener(args.panel_url)))
         return 0
-    result = install_routes(conf, args.routes_file,
-                            args.test_cmd, args.reload_cmd)
+    # Whole sync under an flock: two watchers must not interleave
+    # fetch/install/test/reload/rollback on the same routes file.
+    with file_lock(args.routes_file):
+        conf = fetch_routes_conf(args.panel_url,
+                                 make_opener(args.panel_url))
+        result = install_routes(conf, args.routes_file,
+                                args.test_cmd, args.reload_cmd)
     print(f"nginx routes {result}: {args.routes_file}")
     return 0
 

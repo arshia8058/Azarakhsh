@@ -53,16 +53,17 @@ import json
 import os
 import re
 import subprocess
-
-# Hard timeout for every sync subprocess: a hung restart/check must
-# never hold the sync lock and freeze all later syncs.
-CMD_TIMEOUT = float(os.environ.get("VIREON_SYNC_CMD_TIMEOUT", "25"))
 import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from sync_inbounds import (file_lock, make_opener,  # noqa: E402
-                           warn_missing_cmd)
+from sync_inbounds import (cmd_timeout_from_env, file_lock,  # noqa: E402
+                           make_opener, warn_missing_cmd)
+
+# Hard timeout for every sync subprocess: a hung restart/check must
+# never hold the sync lock and freeze all later syncs. Hardened
+# parsing (garbage/0/huge env) lives in sync_inbounds.
+CMD_TIMEOUT = cmd_timeout_from_env()
 
 _HEX32 = re.compile(r"^[0-9a-fA-F]{32}$")
 _USER_LINE = re.compile(r'^([A-Za-z0-9_.-]+)\s*=\s*"([^"]*)"\s*$')

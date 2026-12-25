@@ -48,13 +48,61 @@ pub async fn last_ingest_at(pool: &SqlitePool) -> Option<i64> {
     settings::get(pool, LAST_INGEST_KEY).await.parse().ok()
 }
 
+pub async fn token_configured(pool: &SqlitePool) -> bool {
+    !settings::get(pool, TOKEN_HASH_KEY).await.is_empty()
+}
+
+/// Honest cause behind `ingest_stale`. "Stale" alone was misread as
+/// "the cores are outdated": in the Altare layout nothing launches
+/// the agent (no systemd; the startup command must start it), so the
+/// common case is never-reported, which is a wiring problem, not old
+/// cores and not old data.
+/// - `not_setup`: no ingest token was ever created, so no agent can
+///   report (agent not launched / token step skipped).
+/// - `never_reported`: token exists but no report ever arrived
+///   (agent process down, wrong panel URL/token, or not started).
+/// - `stale`: reported before, silent for > INGEST_STALE_SECS.
+/// - `fresh`: reporting normally.
+pub fn agent_state(last_ingest_at: Option<i64>, token_configured: bool, at: i64)
+    -> &'static str
+{
+    match last_ingest_at {
+        None if !token_configured => "not_setup",
+        None => "never_reported",
+        Some(last) if at - last > INGEST_STALE_SECS => "stale",
+        Some(_) => "fresh",
+    }
+}
+
+/// Operator-facing explanation for an agent_state (dashboard alert).
+pub fn agent_state_message(state: &str, age_seconds: Option<i64>) -> String {
+    match state {
+        "not_setup" => "telemetry agent is not set up: no ingest token exists, \
+            so no agent can report (online users/traffic counting need the \
+            agent running next to the core; this does not mean the cores \
+            are outdated)".to_string(),
+        "never_reported" => "telemetry token exists but the agent has never \
+            reported: check the agent process is actually launched (on \
+            Altare the startup command must start it), its panel URL and \
+            token file".to_string(),
+        "stale" => format!(
+            "telemetry agent stopped reporting (last report {}s ago; agents \
+             report every ~20s): check the agent process, not the cores",
+            age_seconds.unwrap_or(0)),
+        _ => "telemetry agent is reporting".to_string(),
+    }
+}
+
 /// Freshness fields shared by dashboard/users/connections responses.
 pub async fn freshness_json(pool: &SqlitePool) -> Value {
     let at = now();
     let last = last_ingest_at(pool).await;
+    let configured = token_configured(pool).await;
     json!({"generated_at": at, "last_ingest_at": last,
            "ingest_stale": ingest_is_stale(last, at),
-           "ingest_age_seconds": last.map(|l| (at - l).max(0))})
+           "ingest_age_seconds": last.map(|l| (at - l).max(0)),
+           "agent_state": agent_state(last, configured, at),
+           "telemetry_token_configured": configured})
 }
 
 /// Online = seen inside the window, allowing only small clock skew.
@@ -128,6 +176,7 @@ pub async fn status(State(state): State<AppState>, Extension(ctx): Extension<Adm
     let at = now();
     Ok(Json(json!({"token_configured": configured, "last_ingest_at": last,
                    "generated_at": at,
+                   "agent_state": agent_state(last, configured, at),
                    "ingest_stale": ingest_is_stale(last, at),
                    "ingest_age_seconds": last.map(|l| (at - l).max(0)),
                    "pending_disconnects": pending,
@@ -1189,7 +1238,8 @@ pub async fn list_connections(State(state): State<AppState>, Extension(ctx): Ext
                    "generated_at": fresh["generated_at"],
                    "last_ingest_at": fresh["last_ingest_at"],
                    "ingest_stale": fresh["ingest_stale"],
-                   "ingest_age_seconds": fresh["ingest_age_seconds"]})))
+                   "ingest_age_seconds": fresh["ingest_age_seconds"],
+                   "agent_state": fresh["agent_state"]})))
 }
 
 /// GET /api/users/{id}/connections — history, scoped like the user.
@@ -1209,7 +1259,8 @@ pub async fn user_connections(State(state): State<AppState>, Extension(ctx): Ext
                    "total": rows.len(),
                    "generated_at": fresh["generated_at"],
                    "last_ingest_at": fresh["last_ingest_at"],
-                   "ingest_stale": fresh["ingest_stale"]})))
+                   "ingest_stale": fresh["ingest_stale"],
+                   "agent_state": fresh["agent_state"]})))
 }
 
 /// POST /api/connections/{id}/disconnect — request a disconnect.
@@ -1409,6 +1460,18 @@ mod tests {
         assert!(ingest_is_stale(None, 1000));
         assert!(!ingest_is_stale(Some(1000), 1000 + INGEST_STALE_SECS));
         assert!(ingest_is_stale(Some(1000), 1000 + INGEST_STALE_SECS + 1));
+    }
+    #[test]
+    fn agent_state_distinguishes_wiring_from_stale() {
+        // No token + no report = agent never set up/launched, which
+        // must not be labelled as outdated cores/data.
+        assert_eq!(agent_state(None, false, 1000), "not_setup");
+        assert_eq!(agent_state(None, true, 1000), "never_reported");
+        assert_eq!(agent_state(Some(1000), true, 1000 + INGEST_STALE_SECS), "fresh");
+        assert_eq!(agent_state(Some(1000), true, 1000 + INGEST_STALE_SECS + 1), "stale");
+        assert!(agent_state_message("not_setup", None).contains("not set up"));
+        assert!(agent_state_message("never_reported", None).contains("never"));
+        assert!(agent_state_message("stale", Some(999)).contains("999s"));
     }
     #[test]
     fn device_key_prefers_device() {

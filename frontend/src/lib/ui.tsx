@@ -36,11 +36,21 @@ export function FreshnessBanner({ data }: { data: any }) {
   const { t, locale } = useI18n();
   if (!data || (data.generated_at === undefined && data.last_ingest_at === undefined)) return null;
   const stale = data.ingest_stale === true;
+  // Honest cause, not a generic "stale data" label (which read as
+  // "cores are outdated"): not_setup = no token/agent never
+  // launched, never_reported = token exists but agent silent since
+  // forever, stale = agent stopped after reporting.
+  const cause = data.agent_state === 'not_setup' ? t('agentNotSetup')
+    : data.agent_state === 'never_reported' ? t('agentNeverReported')
+    : data.agent_state === 'stale' ? t('agentStale')
+    : t('dataStale');
   return <div role={stale ? 'alert' : undefined} className={`flex flex-wrap items-center gap-x-4 gap-y-1 text-xs bolt-cut-sm px-3.5 py-2 border ${
       stale ? 'bg-warning/10 border-warning/40 text-warning'
             : 'bg-panel2/70 border-lineSoft text-muted'}`}>
     <span className={`w-2 h-2 rounded-full shrink-0 ${stale ? 'bg-warning' : 'bg-success animate-liveDot'}`} aria-hidden="true" />
-    {stale && <span className="font-bold inline-flex items-center gap-1.5"><BoltMark className="w-3.5 h-3.5" />{t('dataStale')}</span>}
+    {stale && <span className="font-bold inline-flex items-center gap-1.5"><BoltMark className="w-3.5 h-3.5" />{cause}</span>}
+    {stale && typeof data.ingest_age_seconds === 'number' &&
+      <span dir="auto">{Number(data.ingest_age_seconds).toLocaleString(locale)} {t('agentAge')}</span>}
     <span>{t('lastAgentReport')}: <span className="text-text/80">{data.last_ingest_at ? fmtDate(data.last_ingest_at, locale) : '—'}</span></span>
     {data.generated_at && <span>{t('generatedAt')}: <span className="text-text/80">{fmtDate(data.generated_at, locale)}</span></span>}
     <span className="ms-auto text-faint">{t('autoRefresh')}</span>

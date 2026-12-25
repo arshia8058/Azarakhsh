@@ -96,7 +96,8 @@ export default function Settings() {
     try {
       const r: any = await api.post('/server/geo/detect', { force: true });
       if (r?.error) setGeoMsg(r.error);
-      else setGeoMsg('✓ ' + (r?.geo?.flag ?? '') + ' ' + (r?.geo?.country_name ?? ''));
+      else setGeoMsg('✓ ' + (r?.geo?.flag ?? '') + ' ' + (r?.geo?.country_name ?? '')
+        + (r?.warning ? ' — ' + r.warning : ''));
       reload();
     } catch (e) { setGeoMsg(errMsg(e)); } finally { setBusy(false); }
   };
@@ -219,7 +220,16 @@ export default function Settings() {
               {geo.manual ? <span className="text-muted text-xs bg-ink/60"> ({t('manualCountry')})</span> : null}</>}
       </p>
       {geo?.ip ? <p className="text-xs text-muted mb-3" dir="ltr">{geo.ip}</p> : null}
-      <button className={`${btnGhost} ${ghostBtn}`} onClick={detectGeo} disabled={busy}>{t('detectCountry')}</button>
+      <div className="flex flex-wrap gap-2">
+        <button className={`${btnGhost} ${ghostBtn}`} onClick={detectGeo} disabled={busy}>{t('detectCountry')}</button>
+        {geo?.manual && <button className={`${btnGhost} ${ghostBtn}`} disabled={busy} onClick={async () => {
+          setBusy(true); setGeoMsg('');
+          try {
+            await api.put('/settings', { geo_manual: false, geo_country_code: '', geo_country_name: '' });
+            await detectGeo();
+          } catch (e) { setGeoMsg(errMsg(e)); } finally { setBusy(false); }
+        }}>{t('geoClearManual')}</button>}
+      </div>
       <h4 className={`${headBolt} mt-6 mb-3`}>{t('manualCountry')}</h4>
       <div className="grid grid-cols-2 gap-3">
         <div><label className={label}>{t('countryCode')}</label>

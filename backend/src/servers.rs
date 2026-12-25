@@ -359,9 +359,16 @@ pub async fn services_json(state: &AppState) -> Vec<Value> {
     let map = settings::get_all(&pool).await;
     PROTOCOLS.iter().map(|p| {
         let ps = settings::protocol_settings(&map, p);
+        // Per-core version, only as reported by that core's sync
+        // script (probed from the binary); null = not reported yet,
+        // never guessed and never the panel version.
+        let (engine, core) = crate::protocols::core_for_protocol(p);
+        let core_version = map.get(&format!("sync_{engine}_core_version"))
+            .map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
         json!({"id": p, "name": p, "enabled": ps.enabled,
                "status": if ps.enabled { "needs_review" } else { "disabled" },
                "health_state": if ps.enabled { "needs_review" } else { "disabled" },
+               "core": core, "core_version": core_version,
                "port": ps.port})
     }).collect()
 }

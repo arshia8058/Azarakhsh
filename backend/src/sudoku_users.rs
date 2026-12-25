@@ -237,9 +237,12 @@ pub async fn public_sub(State(state): State<AppState>, Path(token): Path<String>
         resp.headers_mut().insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
         return Ok(resp);
     }
-    let host = if !ps.host.is_empty() { ps.host.clone() }
-        else if !crate::inbounds::front_domain().is_empty() { crate::inbounds::front_domain() }
-        else { map.get("host").cloned().unwrap_or_default() };
+    // Direct TCP sidecar: host IP / own domain, never the
+    // go.altare proxy domain (same rule as main subscription).
+    let host = protocols::direct_endpoint_host(
+        &ps.host, map.get("host").map(|s| s.as_str()).unwrap_or(""),
+        &crate::inbounds::front_domain(),
+        map.get("entry_public_ip").map(|s| s.as_str()).unwrap_or(""));
     let key = secrets::decrypt_secret(&row.get::<String, _>("key_encrypted"))
         .map_err(|e| ApiError::internal(format!("sudoku key: {e}")))?;
     let name = format!("AZARAKHSH Sudoku · {}", user["name"].as_str().unwrap_or(""));

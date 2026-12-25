@@ -56,5 +56,17 @@ class Hysteria2CertTest(unittest.TestCase):
                     hysteria2_cert.ensure_cert(bad, cert + "2", key + "2")
 
 
+    def test_existing_cert_wrong_sni_refused(self):
+        # Stale cert from a previous host/domain: pin would match
+        # the file but SNI would not match the link. Refuse reuse
+        # instead of silently breaking QUIC clients.
+        with tempfile.TemporaryDirectory() as d:
+            cert = os.path.join(d, "cert.pem")
+            key = os.path.join(d, "key.pem")
+            hysteria2_cert.ensure_cert("old.example.org", cert, key)
+            with self.assertRaises(RuntimeError):
+                hysteria2_cert.ensure_cert("new.example.org", cert, key)
+
+
 if __name__ == "__main__":
     unittest.main()

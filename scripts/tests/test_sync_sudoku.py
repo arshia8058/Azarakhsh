@@ -2,6 +2,7 @@ import contextlib, io, json, os, stat, sys, tempfile, unittest
 from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import sync_sudoku
+from sync_inbounds import disable_pending_path
 
 
 def conf(users=("0123456789abcdef",), port=8447):
@@ -153,6 +154,57 @@ class SyncSudokuTest(unittest.TestCase):
                         False, conf(), dest), "disabled")
             self.assertIn("VIREON_SUDOKU_STOP_CMD", err.getvalue())
             self.assertFalse(os.path.exists(dest))
+
+
+    def test_disabled_malformed_config_still_disables(self):
+        # Disable before validation: a malformed body with
+        # enabled=False (or an empty whitelist with other fields
+        # broken) must still remove + stop, never raise and leave
+        # the stale whitelist serving.
+        with tempfile.TemporaryDirectory() as d:
+            dest = os.path.join(d, "sudoku.json")
+            marker = os.path.join(d, "stopped")
+            stop = _script(d, "stop.sh", f"touch {marker}\n")
+            for enabled, body in ((False, "garbage{{{"),
+                                  (False, '{"secret":"enc:v1:x"}'),
+                                  (True, '{"users": []}'),
+                                  (True, "")):
+                sync_sudoku.apply_sudoku_config(True, conf(), dest)
+                if os.path.exists(marker):
+                    os.unlink(marker)
+                self.assertEqual(
+                    sync_sudoku.apply_sudoku_config(
+                        enabled, body, dest, stop_cmd=stop),
+                    "disabled", (enabled, body))
+                self.assertFalse(os.path.exists(dest))
+                self.assertTrue(os.path.exists(marker))
+
+    def test_disable_retryable_and_mode_repair(self):
+        with tempfile.TemporaryDirectory() as d:
+            dest = os.path.join(d, "sudoku.json")
+            counter = os.path.join(d, "count")
+            stop = _script(
+                d, "stop.sh",
+                f"n=$(cat {counter} 2>/dev/null || echo 0)\n"
+                f"echo $((n+1)) > {counter}\n"
+                "[ \"$n\" -ge 1 ]\n")
+            sync_sudoku.apply_sudoku_config(True, conf(), dest)
+            os.chmod(dest, 0o644)
+            self.assertEqual(
+                sync_sudoku.apply_sudoku_config(True, conf(), dest),
+                "unchanged")
+            self.assertEqual(oct(os.stat(dest).st_mode & 0o777), "0o600")
+            with self.assertRaises(RuntimeError):
+                sync_sudoku.apply_sudoku_config(
+                    False, conf(), dest, stop_cmd=stop)
+            self.assertTrue(os.path.exists(disable_pending_path(dest)))
+            self.assertEqual(
+                sync_sudoku.apply_sudoku_config(
+                    False, conf(), dest, stop_cmd=stop),
+                "disabled")
+            self.assertFalse(os.path.exists(disable_pending_path(dest)))
+            with open(counter) as f:
+                self.assertEqual(f.read().strip(), "2")
 
 if __name__ == "__main__":
     unittest.main()

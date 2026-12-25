@@ -384,7 +384,9 @@ async fn build_targets(pool: &SqlitePool) -> (Vec<Target>, String) {
         // (VIREON_FRONT_PORT), never the internal port.
         let public_port = inbounds::public_port(ib);
         let plugin = if ib.protocol == "shadowsocks" && ib.transport == "ws" {
-            let ws_host = if front_ib || ib.sni.is_empty() { &public_host } else { &ib.sni };
+            // Exactly the subscription link's plugin host.
+            let ws_host = inbounds::ss_ws_plugin_host(
+                ib, &global_host, &front);
             let ws_path = if ib.path.is_empty() { "/" } else { &ib.path };
             format!("v2ray-plugin;mode=websocket;host={ws_host};path={ws_path};mux=0{}",
                 if ib.security == "tls" { ";tls" } else { "" })
@@ -418,7 +420,8 @@ async fn build_targets(pool: &SqlitePool) -> (Vec<Target>, String) {
                 p.security = "none".into();
             }
             if !p.plugin.is_empty() {
-                let ws_host = if ib.sni.is_empty() { &public_host } else { &ib.sni };
+                let ws_host = inbounds::ss_ws_plugin_host(
+                    ib, &global_host, &front);
                 let ws_path = if ib.path.is_empty() { "/" } else { &ib.path };
                 p.plugin = format!("v2ray-plugin;mode=websocket;host={ws_host};path={ws_path};mux=0");
             }

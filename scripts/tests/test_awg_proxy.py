@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import awg_proxy  # noqa: E402
@@ -68,7 +69,9 @@ class Translation(unittest.TestCase):
         self.assertIsNone(awg_proxy.wg_to_client(b"\x09" * 40, P))
 
     def test_parse_conf(self):
-        conf = ("[Interface]\nPrivateKey = x\nListenPort = 25410\n"
+        conf = ("[Interface]\nPrivateKey = "
+                + base64.b64encode(bytes(range(1, 33))).decode()
+                + "\nAddress = 10.66.0.1/16\nListenPort = 25410\n"
                 "# VireonWGUpstreamPort = 25235\n"
                 "Jc = 6\nJmin = 50\nJmax = 120\nS1 = 37\nS2 = 71\n"
                 "H1 = 111111\nH2 = 222222\nH3 = 333333\nH4 = 444444\n")
@@ -93,6 +96,22 @@ PK = awg_proxy.AwgParams(s1=37, s2=71, h1=111111, h2=222222,
                          h3=333333, h4=444444, listen_port=25410,
                          server_private=SERVER_PRIV,
                          peer_publics=[CLIENT_PUB])
+
+
+def make_conf(peer_pub=CLIENT_PUB, s1=37, listen_port=25410,
+              upstream_port=25235, server_priv=SERVER_PRIV):
+    """A complete, strictly-valid panel-shaped awg0.conf."""
+    return ("[Interface]\nPrivateKey = "
+            + base64.b64encode(server_priv).decode()
+            + "\nAddress = 10.66.0.1/16"
+            + f"\nListenPort = {listen_port}\n"
+            + f"# VireonWGUpstreamPort = {upstream_port}\n"
+            + "MTU = 1280\nJc = 6\nJmin = 50\nJmax = 120\n"
+            + f"S1 = {s1}\nS2 = 71\n"
+            + "H1 = 111111\nH2 = 222222\nH3 = 333333\nH4 = 444444\n"
+            + "\n[Peer]\nPublicKey = "
+            + base64.b64encode(peer_pub).decode()
+            + "\nAllowedIPs = 10.66.0.8/32\n")
 
 
 def build_init(client_pub=None):
@@ -165,7 +184,8 @@ class Mac1(unittest.TestCase):
     def test_parse_conf_keys(self):
         conf = ("[Interface]\nPrivateKey = "
                 + base64.b64encode(SERVER_PRIV).decode()
-                + "\nListenPort = 25410\nS1 = 37\nS2 = 71\n"
+                + "\nAddress = 10.66.0.1/16\nListenPort = 25410\n"
+                "Jc = 6\nJmin = 50\nJmax = 120\nS1 = 37\nS2 = 71\n"
                 "H1 = 111111\nH2 = 222222\nH3 = 333333\nH4 = 444444\n"
                 "\n[Peer]\nPublicKey = "
                 + base64.b64encode(CLIENT_PUB).decode()
@@ -245,7 +265,7 @@ class SimulatedHandshake(unittest.TestCase):
 
         threading.Thread(
             target=awg_proxy.serve,
-            args=(P, ("127.0.0.1", 0), mock.getsockname()),
+            args=(PK, ("127.0.0.1", 0), mock.getsockname()),
             kwargs={"ttl": 30, "ready": on_ready}, daemon=True).start()
         self.assertTrue(ready.wait(5))
 
@@ -298,7 +318,7 @@ class SimulatedHandshake(unittest.TestCase):
         proxy_addr = {}
         threading.Thread(
             target=awg_proxy.serve,
-            args=(P, ("127.0.0.1", 0), mock.getsockname()),
+            args=(PK, ("127.0.0.1", 0), mock.getsockname()),
             kwargs={"ttl": 30, "ready": lambda sock: (
                 proxy_addr.update(addr=sock.getsockname()), ready.set()),
                 "max_sessions": 1},
@@ -366,42 +386,65 @@ class PeerAcceptanceAndReload(unittest.TestCase):
         self.assertIsNone(session.peer_public)
 
     def test_reload_peers_on_mtime_change(self):
-        def conf(peer_pub, s1=37):
-            return ("[Interface]\nPrivateKey = "
-                    + base64.b64encode(SERVER_PRIV).decode()
-                    + f"\nListenPort = 25410\nS1 = {s1}\nS2 = 71\n"
-                    "H1 = 111111\nH2 = 222222\nH3 = 333333\n"
-                    "H4 = 444444\n\n[Peer]\nPublicKey = "
-                    + base64.b64encode(peer_pub).decode() + "\n")
-        other_pub = awg_proxy.x25519(bytes(range(51, 83)), BASE9)
+        # Full reload: peer list AND obfuscation params swap.
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "awg0.conf")
             with open(path, "w") as f:
-                f.write(conf(CLIENT_PUB))
-            params, _ = awg_proxy.parse_awg_conf(conf(CLIENT_PUB))
-            mtime = os.stat(path).st_mtime
-            # Unchanged mtime: no reload.
+                f.write(make_conf(CLIENT_PUB))
+            params, _ = awg_proxy.parse_awg_conf(make_conf(CLIENT_PUB))
+            sig = awg_proxy.conf_signature(path)
+            # Unchanged signature: no reload.
             self.assertEqual(
-                awg_proxy.maybe_reload_peers(params, path, mtime),
-                (mtime, False))
-            # Changed conf (new peer, different S1): only the peer
-            # list swaps; live obfuscation params stay put.
+                awg_proxy.maybe_reload_peers(params, path, sig),
+                (sig, False))
+            # Changed conf (new peer, different S1): both swap now.
+            other_pub = awg_proxy.x25519(bytes(range(51, 83)), BASE9)
             with open(path, "w") as f:
-                f.write(conf(other_pub, s1=99))
-            os.utime(path, (mtime + 10, mtime + 10))
-            new_mtime, reloaded = awg_proxy.maybe_reload_peers(
-                params, path, mtime)
+                f.write(make_conf(other_pub, s1=99))
+            new_sig, reloaded = awg_proxy.maybe_reload_peers(
+                params, path, sig)
             self.assertTrue(reloaded)
-            self.assertEqual(new_mtime, mtime + 10)
+            self.assertNotEqual(new_sig, sig)
             self.assertEqual(params.peer_publics, (other_pub,))
-            self.assertEqual(params.s1, 37)
-            # Broken conf raises and keeps the old list.
+            self.assertEqual(params.s1, 99)
+            # Broken conf raises and keeps the old config.
             with open(path, "w") as f:
                 f.write("garbage")
-            os.utime(path, (mtime + 20, mtime + 20))
             with self.assertRaises(Exception):
-                awg_proxy.maybe_reload_peers(params, path, new_mtime)
+                awg_proxy.maybe_reload_peers(params, path, new_sig)
             self.assertEqual(params.peer_publics, (other_pub,))
+            self.assertEqual(params.s1, 99)
+            # Deleted conf is its own signal (stop serving).
+            os.unlink(path)
+            with self.assertRaises(awg_proxy.ConfDeletedError):
+                awg_proxy.maybe_reload_config(params, path, new_sig)
+
+    def test_reload_material_vs_peer_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "awg0.conf")
+            params, _ = awg_proxy.parse_awg_conf(make_conf(CLIENT_PUB))
+            # Peer-only change: not material, sessions survive.
+            other_pub = awg_proxy.x25519(bytes(range(51, 83)), BASE9)
+            with open(path, "w") as f:
+                f.write(make_conf(other_pub))
+            _sig, fresh, upstream, material = \
+                awg_proxy.maybe_reload_config(params, path, None)
+            self.assertIsNotNone(fresh)
+            self.assertFalse(material)
+            self.assertEqual(upstream, 25235)
+            awg_proxy.apply_params(params, fresh)
+            # Port + upstream + key + params change: material.
+            with open(path, "w") as f:
+                f.write(make_conf(other_pub, s1=99, listen_port=25411,
+                                  upstream_port=25236,
+                                  server_priv=bytes(range(51, 83))))
+            _sig, fresh, upstream, material = \
+                awg_proxy.maybe_reload_config(params, path, _sig)
+            self.assertTrue(material)
+            self.assertEqual(fresh.listen_port, 25411)
+            self.assertEqual(upstream, 25236)
+            self.assertNotEqual(fresh.server_public,
+                                params.server_public)
 
     def test_format_stats_counts_only(self):
         line = awg_proxy.format_stats(
@@ -477,6 +520,208 @@ class PeerAcceptanceAndReload(unittest.TestCase):
         self.assertNotIn(base64.b64encode(CLIENT_PUB).decode(), joined)
         client.close()
         mock.close()
+
+class StrictValidationAndLifecycle(unittest.TestCase):
+    def test_parse_conf_strict_rejections(self):
+        good = make_conf()
+        awg_proxy.parse_awg_conf(good)  # baseline passes
+        bad_cases = [
+            good.replace(base64.b64encode(SERVER_PRIV).decode(), "x"),
+            good.replace("PrivateKey", "PrivateKye"),       # typo key
+            good.replace("Jc = 6\n", ""),                   # missing Jc
+            good.replace("Jmin = 50", "Jmin = 500"),        # jmin > jmax
+            good.replace("H2 = 222222", "H2 = 111111"),     # duplicate H
+            good.replace("H4 = 444444", "H4 = 4294967296"),  # > uint32
+            good.replace("S1 = 37", "S1 = 15"),             # S1+56 == S2
+            good.replace("ListenPort = 25410",
+                         "ListenPort = 25235"),             # == upstream
+            good.replace("Address = 10.66.0.1/16", "Address = nope"),
+            good + "\n[Peer]\nPublicKey = "
+            + base64.b64encode(CLIENT_PUB).decode()
+            + "\nAllowedIPs = 10.66.0.8/32\n",              # dup peer+IP
+            good.replace("AllowedIPs = 10.66.0.8/32",
+                         "AllowedIPs = garbage"),
+            good.replace("[Interface]", "[Interface]\nListenPort = 1"),
+            "enc:v1:abc\n" + good,
+            "",
+            "garbage",
+        ]
+        for bad in bad_cases:
+            with self.assertRaises(ValueError, msg=bad[:60]):
+                awg_proxy.parse_awg_conf(bad)
+
+    def test_serve_refuses_keyless_and_bad_args(self):
+        # No server key: mac1 impossible, refuse instead of
+        # silently failing every handshake.
+        with self.assertRaises(ValueError):
+            awg_proxy.serve(P, ("127.0.0.1", 0), ("127.0.0.1", 25235))
+        with self.assertRaises(ValueError):  # listen == upstream
+            awg_proxy.serve(PK, ("127.0.0.1", 25235),
+                            ("127.0.0.1", 25235))
+        for kwargs in ({"ttl": 0}, {"ttl": float("nan")},
+                       {"max_sessions": 0},
+                       {"stats_interval": -1},
+                       {"stats_interval": float("inf")}):
+            with self.assertRaises(ValueError, msg=str(kwargs)):
+                awg_proxy.serve(PK, ("127.0.0.1", 0),
+                                ("127.0.0.1", 25235), **kwargs)
+
+    def test_split_hostport_and_env_strict(self):
+        self.assertEqual(awg_proxy.split_hostport("127.0.0.1:25235"),
+                         ("127.0.0.1", 25235))
+        self.assertEqual(awg_proxy.split_hostport(":25410", "0.0.0.0"),
+                         ("0.0.0.0", 25410))
+        for bad in ("127.0.0.1", "127.0.0.1:0", "127.0.0.1:65536",
+                    "127.0.0.1:abc", "a b:1234"):
+            with self.assertRaises(ValueError, msg=bad):
+                awg_proxy.split_hostport(bad)
+        env = {"VIREON_AWG_SESSION_TTL": "abc"}
+        with unittest.mock.patch.dict(os.environ, env):
+            with self.assertRaises(ValueError):
+                awg_proxy._env_int("VIREON_AWG_SESSION_TTL", 180, 5, 86400)
+        env = {"VIREON_AWG_STATS_INTERVAL": "nan"}
+        with unittest.mock.patch.dict(os.environ, env):
+            with self.assertRaises(ValueError):
+                awg_proxy._env_float("VIREON_AWG_STATS_INTERVAL", 60, 0, 3600)
+
+    def test_format_stats_complete(self):
+        line = awg_proxy.format_stats(awg_proxy.new_stats(), 0)
+        for key in awg_proxy.STAT_KEYS:
+            self.assertIn(f"{key}=0", line)
+        self.assertIn("sessions_active=0", line)
+
+    def test_enlarged_buffers_and_drain_bound(self):
+        self.assertGreaterEqual(awg_proxy.SOCKET_BUFFER_BYTES,
+                                1024 * 1024)
+        self.assertTrue(1 < awg_proxy.DRAIN_LIMIT <= 256)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            before = sock.getsockopt(socket.SOL_SOCKET,
+                                     socket.SO_RCVBUF)
+            awg_proxy.enlarge_socket_buffers(sock)
+            after = sock.getsockopt(socket.SOL_SOCKET,
+                                    socket.SO_RCVBUF)
+            self.assertGreaterEqual(after, before)
+        finally:
+            sock.close()
+
+    def _serve_thread(self, params, conf_path, logs, stop,
+                      listen=("127.0.0.1", 0)):
+        ready = threading.Event()
+        addr = {}
+        result = {}
+
+        def run():
+            try:
+                result["stats"] = awg_proxy.serve(
+                    params, listen, ("127.0.0.1", 25235),
+                    ttl=30, stats_interval=0, log=logs.append,
+                    conf_path=conf_path, maintenance_interval=0.05,
+                    stop_event=stop,
+                    ready=lambda s: (addr.update(
+                        addr=s.getsockname()), ready.set()))
+            except Exception as e:  # surfaced by assertions below
+                result["error"] = e
+                ready.set()
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        self.assertTrue(ready.wait(5))
+        return thread, addr.get("addr"), result
+
+    def test_deleted_conf_stops_serving(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "awg0.conf")
+            with open(path, "w") as f:
+                f.write(make_conf())
+            params, _ = awg_proxy.parse_awg_conf(make_conf())
+            logs, stop = [], threading.Event()
+            thread, _addr, result = self._serve_thread(
+                params, path, logs, stop)
+            os.unlink(path)  # panel disabled AmneziaWG
+            thread.join(5)
+            self.assertFalse(thread.is_alive(),
+                             "proxy kept serving after conf deletion")
+            self.assertNotIn("error", result)
+            self.assertTrue(any("config removed" in line
+                                for line in logs), logs)
+
+    def test_duplicate_proxy_refused_lock_and_bind(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "awg0.conf")
+            with open(path, "w") as f:
+                f.write(make_conf())
+            params, _ = awg_proxy.parse_awg_conf(make_conf())
+            logs, stop = [], threading.Event()
+            thread, addr, _result = self._serve_thread(
+                params, path, logs, stop)
+            try:
+                # Same conf (lockfile) -> refused even on another port.
+                params2, _ = awg_proxy.parse_awg_conf(make_conf())
+                with self.assertRaises(RuntimeError):
+                    awg_proxy.serve(params2, ("127.0.0.1", 0),
+                                    ("127.0.0.1", 25235),
+                                    conf_path=path,
+                                    log=lambda line: None)
+                # Same port, no conf/lock -> exclusive bind refuses.
+                params3, _ = awg_proxy.parse_awg_conf(make_conf())
+                with self.assertRaises(RuntimeError):
+                    awg_proxy.serve(params3, addr,
+                                    ("127.0.0.1", 25235),
+                                    log=lambda line: None)
+            finally:
+                stop.set()
+                thread.join(5)
+            self.assertFalse(thread.is_alive())
+
+    def test_full_reload_rebinds_and_applies_params(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "awg0.conf")
+            # Pick a free listen port for the initial bind, then
+            # move to another free port via conf reload.
+            probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            probe.bind(("127.0.0.1", 0))
+            port1 = probe.getsockname()[1]
+            probe.close()
+            probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            probe.bind(("127.0.0.1", 0))
+            port2 = probe.getsockname()[1]
+            probe.close()
+            with open(path, "w") as f:
+                f.write(make_conf(listen_port=port1))
+            params, _ = awg_proxy.parse_awg_conf(
+                make_conf(listen_port=port1))
+            logs, stop = [], threading.Event()
+            thread, _addr, result = self._serve_thread(
+                params, path, logs, stop, listen=("127.0.0.1", port1))
+            try:
+                with open(path, "w") as f:
+                    f.write(make_conf(listen_port=port2, s1=99,
+                                      upstream_port=25236))
+                deadline = time.time() + 5
+                while time.time() < deadline and not any(
+                        "conf reloaded" in line for line in logs):
+                    time.sleep(0.05)
+                self.assertTrue(any("conf reloaded" in line
+                                    for line in logs), logs)
+                self.assertEqual(params.s1, 99)
+                self.assertEqual(params.listen_port, port2)
+                # Old port is free again, new port is bound.
+                check = socket.socket(socket.AF_INET,
+                                      socket.SOCK_DGRAM)
+                check.bind(("127.0.0.1", port1))
+                check.close()
+                check = socket.socket(socket.AF_INET,
+                                      socket.SOCK_DGRAM)
+                with self.assertRaises(OSError):
+                    check.bind(("127.0.0.1", port2))
+                check.close()
+            finally:
+                stop.set()
+                thread.join(5)
+            self.assertNotIn("error", result)
+            self.assertGreaterEqual(result["stats"]["conf_reloads"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

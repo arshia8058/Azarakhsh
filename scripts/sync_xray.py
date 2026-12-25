@@ -20,15 +20,18 @@ Rules enforced here:
   host (front domain) did not match the Host nginx forwards to
   the sidecar, so xray answered 404 and the phone config showed
   no ping; packet-up + empty host fixed it with real traffic.
-  The subscription link keeps mode=auto: an Xray client in auto
-  mode over TLS (non-Reality) selects packet-up, so link and
-  server agree (phone-verified). Direct inbounds (allocated
+  The subscription link for front inbounds now also carries
+  mode=packet-up (panel-generated, matching this normalisation;
+  IP-mode security=none auto clients would otherwise pick
+  stream-up and mismatch). This script keeps forcing it as a
+  safety net for older panels. Direct inbounds (allocated
   port, tls/reality security) are left exactly as generated —
   Reality auto clients pick stream-one and must not be forced
   to packet-up.
-- Atomic write, only when changed; `xray run -test` gate before
-  install when the binary is available; restart via
-  VIREON_XRAY_RESTART_CMD after a change, rollback on failure.
+- Atomic write (mode 600), only when changed; `xray run -test`
+  gate before install when the binary is available; restart via
+  VIREON_XRAY_RESTART_CMD after a change, atomic rollback on
+  failure; whole sync under an flock.
 - Honest fallback: if xhttp inbounds exist but the xray binary is
   missing, exit non-zero with install instructions and leave the
   previous config untouched — never pretend xhttp works. If no
@@ -51,27 +54,39 @@ import json
 import os
 import shutil
 import subprocess
-
-# Hard timeout for every sync subprocess: a hung restart/check must
-# never hold the sync lock and freeze all later syncs.
-CMD_TIMEOUT = float(os.environ.get("VIREON_SYNC_CMD_TIMEOUT", "25"))
 import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from sync_inbounds import assert_no_ciphertext, make_opener  # noqa: E402
+from sync_inbounds import (assert_no_ciphertext, atomic_write,  # noqa: E402
+                           cmd_timeout_from_env, file_lock, make_opener,
+                           repair_mode, warn_missing_cmd)
+
+# Hard timeout for every sync subprocess: a hung restart/check must
+# never hold the sync lock and freeze all later syncs. Hardened
+# parsing (garbage/0/huge env) lives in sync_inbounds.
+CMD_TIMEOUT = cmd_timeout_from_env()
 
 
 def fetch_xray_config(panel_url, opener):
     url = panel_url.rstrip("/") + "/api/inbounds/config?engine=xray"
     with opener.open(url, timeout=30) as resp:
         data = json.load(resp)
-    cfg = data.get("config") or data
+    cfg = (data.get("config") or data) if isinstance(data, dict) else None
     if not isinstance(cfg, dict) or "inbounds" not in cfg:
         raise ValueError(f"unexpected panel config response from {url}")
+    if not isinstance(cfg["inbounds"], list) or not all(
+            isinstance(ib, dict) for ib in cfg["inbounds"]):
+        raise ValueError("xray panel config inbounds must be a list "
+                         "of objects")
     assert_no_ciphertext(cfg, "xray panel config")
     for ib in cfg["inbounds"]:
-        net = (ib.get("streamSettings") or {}).get("network")
+        stream = ib.get("streamSettings")
+        if stream is not None and not isinstance(stream, dict):
+            raise ValueError(
+                f"inbound {ib.get('tag')}: streamSettings must be "
+                "an object")
+        net = (stream or {}).get("network")
         if net != "xhttp":
             raise ValueError(
                 f"inbound {ib.get('tag')}: network {net!r} in xray "
@@ -134,7 +149,13 @@ def run_cmd(cmd):
 
 def install_config(cfg, config_path, xray_bin="", restart_cmd=""):
     """Validate + atomically install cfg; restart sidecar on change
-    with rollback. Returns 'unchanged' or 'applied'."""
+    with atomic rollback. Returns 'unchanged' or 'applied'. The
+    file is mode 600 (carries client credentials); an unchanged
+    file with a looser mode is tightened in place."""
+    if not isinstance(cfg, dict) or not isinstance(
+            cfg.get("inbounds"), list):
+        raise ValueError("xray config must be an object with an "
+                         "inbounds list")
     assert_no_ciphertext(cfg, "xray config")
     rendered = json.dumps(cfg, indent=2) + "\n"
     old = None
@@ -142,6 +163,7 @@ def install_config(cfg, config_path, xray_bin="", restart_cmd=""):
         with open(config_path) as fh:
             old = fh.read()
     if old == rendered:
+        repair_mode(config_path, 0o600)
         return "unchanged"
     directory = os.path.dirname(os.path.abspath(config_path))
     os.makedirs(directory, exist_ok=True)
@@ -149,6 +171,9 @@ def install_config(cfg, config_path, xray_bin="", restart_cmd=""):
     try:
         with os.fdopen(fd, "w") as fh:
             fh.write(rendered)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
         if xray_bin:
             # xray validates the exact file that will go live.
             run_cmd(f"{xray_bin} run -test -c {tmp}")
@@ -160,17 +185,22 @@ def install_config(cfg, config_path, xray_bin="", restart_cmd=""):
     try:
         run_cmd(restart_cmd)
     except BaseException:
+        # Atomic rollback: truncating the live file in place left
+        # a corrupt config if the process died mid-rollback.
         if old is None:
             if os.path.exists(config_path):
                 os.unlink(config_path)
         else:
-            with open(config_path, "w") as fh:
-                fh.write(old)
+            atomic_write(config_path, old, 0o600)
         try:
             run_cmd(restart_cmd)
         except Exception:
             pass
         raise
+    if not restart_cmd or not restart_cmd.strip():
+        warn_missing_cmd(
+            "VIREON_XRAY_RESTART_CMD", "restart",
+            f"xray sidecar config {config_path} changed on disk")
     return "applied"
 
 
@@ -188,11 +218,20 @@ def main(argv=None):
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
 
-    cfg = fetch_xray_config(args.panel_url, make_opener(args.panel_url))
-    count = len(cfg["inbounds"])
     if args.dry_run:
+        cfg = fetch_xray_config(args.panel_url,
+                                make_opener(args.panel_url))
         print(json.dumps(cfg, indent=2))
         return 0
+    # Whole sync under an flock: two watchers must not interleave
+    # fetch/install/restart/rollback on the same config.
+    with file_lock(args.config):
+        return _main_locked(args)
+
+
+def _main_locked(args):
+    cfg = fetch_xray_config(args.panel_url, make_opener(args.panel_url))
+    count = len(cfg["inbounds"])
     xray_bin = find_xray_bin(args.xray_bin)
     if count and not xray_bin:
         print(

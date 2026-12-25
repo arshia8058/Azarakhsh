@@ -172,7 +172,15 @@ export default function Dashboard() {
           return <li key={i} className="flex items-center justify-between gap-2 bg-panel2/70 border border-lineSoft hover:border-line rounded-xl px-3 py-2.5 text-sm transition">
             <span className="flex items-center gap-2.5 min-w-0">
               <span aria-hidden className={`w-2 h-2 shrink-0 rotate-45 ${up ? 'bg-success shadow-[0_0_8px_rgba(52,211,153,.8)]' : 'bg-faint'}`} />
-              <span dir="ltr" className="font-semibold truncate">{pick(s, 'name', 'protocol', 'id') ?? '—'}</span>
+              <span className="min-w-0">
+                <span dir="ltr" className="font-semibold truncate block">{pick(s, 'name', 'protocol', 'id') ?? '—'}</span>
+                {/* Per-core version as reported by the sync script
+                    (probed from the binary); honest "not reported"
+                    until then — never the panel version. */}
+                <span className="text-[11px] text-faint truncate block" dir="auto">
+                  {t('coreVersion')}: <span dir="ltr">{s.core ? `${s.core} ` : ''}{s.core_version ?? t('coreVersionUnknown')}</span>
+                </span>
+              </span>
             </span>
             <Badge value={st} />
           </li>;

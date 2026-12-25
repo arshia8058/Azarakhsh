@@ -163,14 +163,14 @@ pub async fn dashboard(State(state): State<AppState>, Extension(ctx): Extension<
     let (online_users, active_connections) = telemetry::online_counts(&pool, &ctx).await;
     let last_ingest_at = telemetry::last_ingest_at(&pool).await;
     let ingest_stale = telemetry::ingest_is_stale(last_ingest_at, t);
+    let token_configured = telemetry::token_configured(&pool).await;
+    let agent_state = telemetry::agent_state(last_ingest_at, token_configured, t);
     if ingest_stale && ctx.is_full() {
         alerts.push(json!({"type": "telemetry_stale",
+            "agent_state": agent_state,
             "last_ingest_at": last_ingest_at,
-            "message": match last_ingest_at {
-                Some(last) => format!(
-                    "core agent telemetry is stale (last report {}s ago)", t - last),
-                None => "core agent has never reported telemetry".to_string(),
-            }}));
+            "message": telemetry::agent_state_message(
+                agent_state, last_ingest_at.map(|l| (t - l).max(0)))}));
     }
     // Host alerts (disk/RAM/TLS/core) only for non-operator roles;
     // operators get their scoped user alerts + online counts.
@@ -215,6 +215,8 @@ pub async fn dashboard(State(state): State<AppState>, Extension(ctx): Extension<
         "generated_at": t,
         "last_ingest_at": last_ingest_at,
         "ingest_stale": ingest_stale,
+        "agent_state": agent_state,
+        "telemetry_token_configured": token_configured,
         "ingest_age_seconds": last_ingest_at.map(|l| (t - l).max(0)),
         "role": ctx.role,
         "users": {"total": total, "active": active, "enabled": enabled,

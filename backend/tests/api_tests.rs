@@ -683,6 +683,136 @@ async fn dashboard_frontend_shape_and_alerts() {
 }
 
 #[tokio::test]
+async fn area_a_agent_state_core_version_user_create_geo() {
+    let t = test_app().await;
+    let (cookie, csrf) = setup_admin(&t.app).await;
+    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
+
+    // Fresh panel: agent never set up (no token) — honest cause,
+    // not a generic "stale/outdated cores" label.
+    let r = call(&t.app, "GET", "/api/dashboard", None, c, None).await;
+    assert_eq!(r.body["agent_state"], "not_setup", "{}", r.text);
+    assert_eq!(r.body["telemetry_token_configured"], false);
+    let alert = r.body["alerts"].as_array().unwrap().iter()
+        .find(|a| a["type"] == "telemetry_stale").unwrap().clone();
+    assert_eq!(alert["agent_state"], "not_setup");
+    assert!(alert["message"].as_str().unwrap().contains("not set up"),
+            "{}", alert["message"]);
+    // Per-core version: not reported yet -> null, core named.
+    let svc = &r.body["services"][0];
+    assert_eq!(svc["core"], "sing-box");
+    assert_eq!(svc["core_version"], Value::Null);
+    let mt = r.body["services"].as_array().unwrap().iter()
+        .find(|x| x["id"] == "mtproto").unwrap().clone();
+    assert_eq!(mt["core"], "telemt");
+
+    // Token created but agent never reports -> never_reported.
+    let _token = rotate_telemetry_token(&t.app, c, s).await;
+    let r = call(&t.app, "GET", "/api/telemetry/status", None, c, None).await;
+    assert_eq!(r.body["agent_state"], "never_reported", "{}", r.text);
+    let r = call(&t.app, "GET", "/api/dashboard", None, c, None).await;
+    assert_eq!(r.body["agent_state"], "never_reported");
+
+    // Sync script reports the probed core version; a later report
+    // without it must not erase it.
+    let r = call(&t.app, "POST", "/api/sync-status",
+        Some(json!({"engine": "singbox", "status": "unchanged",
+                    "core_version": "sing-box version 1.11.0\nEnvironment: go1.23"})),
+        c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = call(&t.app, "POST", "/api/sync-status",
+        Some(json!({"engine": "singbox", "status": "unchanged"})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = call(&t.app, "GET", "/api/dashboard", None, c, None).await;
+    assert_eq!(r.body["services"][0]["core_version"],
+               "sing-box version 1.11.0", "{}", r.text);
+    let r = call(&t.app, "GET", "/api/protocols/diagnostics", None, c, None).await;
+    let diag = r.body["items"].as_array().unwrap().iter()
+        .find(|x| x["protocol"] == "vless").unwrap().clone();
+    assert_eq!(diag["core"], "sing-box");
+    assert_eq!(diag["core_version"], "sing-box version 1.11.0");
+
+    // Exact default frontend payload (Users.tsx UserForm defaults),
+    // then the same with ALL protocols ticked incl. gated ones.
+    let default_payload = |name: &str, protos: Value| json!({
+        "name": name, "username": name, "note": "", "enabled": true,
+        "protocols": protos, "volume_bytes": 0, "expires_at": null,
+        "start_at": null, "device_limit": 0,
+        "speed_limit_up_mbps": 0, "speed_limit_down_mbps": 0,
+        "expiry_message": "", "inbound_ids": null,
+        "sponsor_enabled": true});
+    let r = call(&t.app, "POST", "/api/users",
+        Some(default_payload("defaultuser", json!(
+            ["vless", "vmess", "trojan", "shadowsocks", "wireguard", "mtproto"]))),
+        c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "default payload: {}", r.text);
+    let r = call(&t.app, "POST", "/api/users",
+        Some(default_payload("allproto", json!(
+            ["vless", "vmess", "trojan", "shadowsocks", "hysteria2",
+             "wireguard", "mtproto", "sudoku"]))), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "all protocols: {}", r.text);
+    assert_eq!(r.body["protocols"].as_array().unwrap().len(), 8);
+    // Device limit + speed limits set to real values also pass.
+    let mut p = default_payload("limited", json!(["vless"]));
+    p["device_limit"] = json!(3);
+    p["speed_limit_up_mbps"] = json!(5.5);
+    p["speed_limit_down_mbps"] = json!(20);
+    let r = call(&t.app, "POST", "/api/users", Some(p), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["device_limit"], 3);
+    // Out-of-range device limit: explicit range/unlimited message.
+    let mut p = default_payload("toomany", json!(["vless"]));
+    p["device_limit"] = json!(10001);
+    let r = call(&t.app, "POST", "/api/users", Some(p), c, s).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    assert!(r.text.contains("0 and 10000"), "{}", r.text);
+    assert!(r.text.contains("نامحدود"), "{}", r.text);
+
+    // Country cache invalidation: seed a detected country, change
+    // the host -> cache cleared to Unknown; manual override then
+    // survives a host change; clearing manual returns to Unknown.
+    let pool = t.state.pool().await;
+    for (k, v) in [("geo_country_code", "CZ"), ("geo_country_name", "Czechia"),
+                   ("geo_source", "geoip"), ("geo_ip", "203.0.113.10"),
+                   ("geo_manual", "0"), ("geo_checked_at", "999999999")] {
+        sqlx::query("INSERT INTO settings(key,value) VALUES(?,?) \
+                     ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+            .bind(k).bind(v).execute(&pool).await.unwrap();
+    }
+    let r = call(&t.app, "PUT", "/api/settings",
+        Some(json!({"host": "vpn.example.com"})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    // First host set (was unset/example) is a change: cache cleared.
+    assert_eq!(r.body["geo"]["status"], "unknown", "{}", r.text);
+    // Unchanged host re-save must not clear a fresh detection.
+    for (k, v) in [("geo_country_code", "DE"), ("geo_country_name", "Germany"),
+                   ("geo_source", "geoip"), ("geo_manual", "0")] {
+        sqlx::query("INSERT INTO settings(key,value) VALUES(?,?) \
+                     ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+            .bind(k).bind(v).execute(&pool).await.unwrap();
+    }
+    let r = call(&t.app, "PUT", "/api/settings",
+        Some(json!({"host": "vpn.example.com"})), c, s).await;
+    assert_eq!(r.body["geo"]["country_code"], "DE", "{}", r.text);
+    // Manual override survives a host change.
+    let r = call(&t.app, "PUT", "/api/settings",
+        Some(json!({"geo_country_code": "NL", "geo_country_name": "Netherlands",
+                    "geo_city": "Amsterdam"})), c, s).await;
+    assert_eq!(r.body["geo"]["manual"], true, "{}", r.text);
+    let r = call(&t.app, "PUT", "/api/settings",
+        Some(json!({"host": "other.example.com"})), c, s).await;
+    assert_eq!(r.body["geo"]["country_code"], "NL", "{}", r.text);
+    assert_eq!(r.body["geo"]["manual"], true);
+    // Clearing the manual override returns to Unknown (auto-detect
+    // can then run; maintenance does it when due).
+    let r = call(&t.app, "PUT", "/api/settings",
+        Some(json!({"geo_manual": false, "geo_country_code": "",
+                    "geo_country_name": ""})), c, s).await;
+    assert_eq!(r.body["geo"]["status"], "unknown", "{}", r.text);
+    assert_eq!(r.body["geo"]["manual"], false);
+}
+
+#[tokio::test]
 async fn settings_frontend_fields() {
     let t = test_app().await;
     let (cookie, csrf) = setup_admin(&t.app).await;
@@ -903,6 +1033,10 @@ async fn subscription_page_negotiation_and_geo_naming() {
     let t = test_app().await;
     let (cookie, csrf) = setup_admin(&t.app).await;
     let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
+    // Real endpoint host: .conf validation now rejects example.com/unset.
+    let r = call(&t.app, "PUT", "/api/settings",
+        Some(json!({"host": "203.0.113.10"})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "settings host: {}", r.text);
     let r = call(&t.app, "POST", "/api/users",
         Some(json!({"username": "sara", "days": 30, "volume_gb": 10})), c, s).await;
     let token = r.body["subscription_token"].as_str().unwrap().to_string();

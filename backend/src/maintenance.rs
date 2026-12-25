@@ -254,6 +254,11 @@ pub async fn run_maintenance(state: &AppState, force_backup: bool) -> Value {
         .unwrap_or_else(|e| json!({"error": e.1}));
     let warnings = warning_scan(state).await;
     let resources = resource_alerts(state).await;
+    // Country auto-detection: unknown/weekly refresh, manual
+    // override respected, attempts throttled (see geo.rs). Without
+    // this the cached country only ever changed when an admin
+    // pressed detect — a moved server kept the old flag forever.
+    let geo = crate::geo::auto_detect_if_due(&pool).await;
     // Stamp every completed pass (even with the backup disabled/not
     // due) so operators and the settings API can prove enforcement
     // ran; `backup_last_run_at` alone staying 0 proved nothing.
@@ -261,7 +266,7 @@ pub async fn run_maintenance(state: &AppState, force_backup: bool) -> Value {
     let _ = settings::set(&pool, "maintenance_last_run_at", &ran_at.to_string()).await;
     json!({"users_disabled": users_disabled, "backup": backup,
            "cleanup": cleanup, "warnings": warnings,
-           "resources": resources, "ran_at": ran_at})
+           "resources": resources, "geo": geo, "ran_at": ran_at})
 }
 
 /// One-line summary of a WHOLE pass for the hourly log. The old log

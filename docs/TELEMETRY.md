@@ -118,9 +118,16 @@ it is **not** an instant kill by the panel.
   — owner/admin: all; operator: own users only (including tombstones
   of their deleted users); viewer: **denied** (IPs/devices are
   sensitive). Responses carry `generated_at`, `last_ingest_at` and
-  `ingest_stale` (agent silent > 180s); dashboard and user list carry
-  the same freshness fields, and the UI auto-refreshes every 30s and
-  shows a stale banner.
+  `ingest_stale` (agent silent > 180s) plus `agent_state`, the honest
+  cause: `not_setup` (no ingest token exists — agent never launched/
+  configured), `never_reported` (token exists, no report ever arrived),
+  `stale` (reported before, now silent > 180s), `fresh`. Dashboard and
+  user list carry the same freshness fields, and the UI auto-refreshes
+  every 30s and shows the specific cause — never a generic "stale data"
+  label that reads as outdated cores. Per-core versions on the
+  dashboard/diagnostics come from `core_version` in `POST
+  /api/sync-status` (probed from the binary by the sync script, e.g.
+  `sing-box version`); until reported they show as not reported.
 - `GET /api/logs?level=INFO|WARN|ERROR|CRITICAL&protocol=&user=&service=&q=`
   — structured application log (request log + auth/quota/disconnect/
   telegram/telemetry events), owner/admin only. Secrets (Telegram bot

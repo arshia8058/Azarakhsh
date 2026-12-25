@@ -123,7 +123,8 @@ healthy (HY2 server-side E2E 179-197ms while the phone client got -1).
   is open from outside (on Altare, reuse an allocated port whose UDP
   side is free, e.g. the direct-Shadowsocks TCP port). Subscriptions
   then carry an extra `amneziawg://` config (same keypair/address,
-  MTU 1280, keepalive 25, endpoint on the front domain) plus a
+  MTU 1280, keepalive 25, endpoint on the same direct host as
+  plain WireGuard) plus a
   `/sub/<token>/amneziawg.conf` download (button on the
   subscription page and in the panel user detail, with guidance
   to import the .conf into the official AmneziaWG app); plain
@@ -187,9 +188,20 @@ sing-box inbound (active users, stats included) when enabled, so
 the core can run for the phone test before verification. UDP port
 must not collide with WireGuard/AmneziaWG (equal TCP ports are
 fine). Cert/key paths are settings (`cert_path`/`key_path`,
-generic `/etc/vireon/...` defaults); `scripts/hysteria2_cert.py`
-makes a persistent self-signed cert (CN/SAN=SNI) and prints only
-the `pinnedCA256` fingerprint. Clash carries the pin as
+generic `/etc/vireon/...` defaults); `scripts/sync_inbounds.py`
+now mints/verifies that persistent cert during sync (via
+`scripts/hysteria2_cert.py`, CN/SAN=SNI, existing certs checked
+for SAN/expiry/key match and never silently re-minted, since a
+new cert changes the pin), fails the sync before install on a
+pin mismatch, and reports the fingerprint back to diagnostics
+so the exact `pinned_ca256` to save is visible. A missing cert
+previously failed `sing-box check` for the WHOLE merged config,
+freezing every protocol on the stale host config. The sing-box
+sync merge is panel-authoritative: host `log`/`outbounds`/
+`route`/`dns`/`experimental` sections never override the panel
+(only allowlisted manual inbounds/endpoints and the clash API
+secret carry over), and dangling route/DNS references or
+duplicate TCP/UDP listen ports fail before install. Clash carries the pin as
 `fingerprint`; sing-box has no cert-fingerprint field (its SPKI
 pin is a different value), so the pin is not emitted there.
 WireGuard stays (move it to the new allocated port in protocol

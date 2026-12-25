@@ -38,6 +38,47 @@ def fingerprint(cert_path):
     return value
 
 
+def _cert_sans(cert_path):
+    out = subprocess.run(
+        ["openssl", "x509", "-in", cert_path, "-noout",
+         "-ext", "subjectAltName"],
+        capture_output=True, text=True).stdout
+    return [v.strip().lower() for v in
+            re.findall(r"DNS:([^,\s]+)", out)]
+
+
+def _verify_existing(sni, cert_path, key_path):
+    """Existing cert must match the requested SNI, be unexpired and
+    pair with the key. Reusing a cert minted for another domain
+    (stale host file after a move) leaves the pin correct but the
+    SNI wrong, so clients reject the QUIC handshake while the UDP
+    port still looks open. Never regenerate silently: the pin in
+    imported links would change without anyone noticing."""
+    sans = _cert_sans(cert_path)
+    if sni.lower() not in sans:
+        raise RuntimeError(
+            f"existing cert {cert_path} SAN {sans or 'none'} does not "
+            f"match hysteria2 SNI {sni}; refusing to reuse it "
+            "(remove cert+key and update pinned_ca256 to re-mint)")
+    proc = subprocess.run(
+        ["openssl", "x509", "-in", cert_path, "-noout",
+         "-checkend", "0"], capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"existing cert {cert_path} is expired; refusing to "
+            "reuse it (remove cert+key and update pinned_ca256)")
+    cert_pub = subprocess.run(
+        ["openssl", "x509", "-in", cert_path, "-noout", "-pubkey"],
+        capture_output=True, text=True, check=True).stdout
+    key_pub = subprocess.run(
+        ["openssl", "pkey", "-in", key_path, "-pubout"],
+        capture_output=True, text=True, check=True).stdout
+    if cert_pub.strip() != key_pub.strip():
+        raise RuntimeError(
+            "existing cert/key do not pair; refusing to reuse them "
+            "(remove both and update pinned_ca256 to re-mint)")
+
+
 def ensure_cert(sni, cert_path, key_path, days=3650):
     """Create the cert/key once; reuse when both already exist.
     Returns the pinnedCA256 fingerprint (64 lowercase hex)."""
@@ -48,6 +89,7 @@ def ensure_cert(sni, cert_path, key_path, days=3650):
     cert_exists = os.path.exists(cert_path)
     key_exists = os.path.exists(key_path)
     if cert_exists and key_exists:
+        _verify_existing(sni, cert_path, key_path)
         return fingerprint(cert_path)  # persistent: never regenerate
     if cert_exists != key_exists:
         raise RuntimeError(

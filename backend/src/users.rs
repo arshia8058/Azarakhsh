@@ -338,7 +338,8 @@ pub async fn list(State(state): State<AppState>, Extension(ctx): Extension<Admin
                    "generated_at": fresh["generated_at"],
                    "last_ingest_at": fresh["last_ingest_at"],
                    "ingest_stale": fresh["ingest_stale"],
-                   "ingest_age_seconds": fresh["ingest_age_seconds"]})))
+                   "ingest_age_seconds": fresh["ingest_age_seconds"],
+                   "agent_state": fresh["agent_state"]})))
 }
 
 #[derive(Deserialize)]
@@ -378,7 +379,15 @@ pub struct CreateUser {
 
 pub fn validate_lifecycle(device_limit: Option<i64>, expiry_message: Option<&str>) -> ApiResult<()> {
     if device_limit.is_some_and(|d| !(0..=10_000).contains(&d)) {
-        return Err(ApiError::bad("invalid device_limit"));
+        // Explicit range + meaning: a bare "invalid device_limit"
+        // was read as "device not compatible with user"
+        // (دستگاه با کاربر سازگار نیست). 0/empty = unlimited; the
+        // limit is a count of simultaneous devices, nothing about
+        // device/protocol compatibility.
+        return Err(ApiError::bad(
+            "invalid device_limit: must be an integer between 0 and 10000 \
+             (0 = unlimited) — سقف دستگاه باید عدد صحیح بین ۰ تا ۱۰۰۰۰ باشد \
+             (۰ یعنی نامحدود)"));
     }
     if expiry_message.is_some_and(|m| m.chars().count() > 500) {
         return Err(ApiError::bad("expiry_message too long"));

@@ -234,15 +234,23 @@ pub async fn build_links(pool: &SqlitePool, user: &Value) -> ApiResult<Vec<(Stri
         // phone test.
         if proto == "hysteria2" && !ps.hysteria2_verified { continue; }
         if let Some(r) = rows.iter().find(|r| r.get::<String, _>("protocol") == proto) {
-            // Plain WireGuard falls back to the front domain like
-            // AmneziaWG: the global host is often the HTTPS-proxy
-            // panel domain, which does not forward UDP. An
-            // explicit per-protocol host still wins.
-            let proto_host = if proto == "wireguard" {
-                protocols::wireguard_endpoint_host(
-                    &ps.host, &host, &crate::inbounds::front_domain())
-            } else if ps.host.is_empty() { host.clone() }
-            else { ps.host.clone() };
+            // Direct protocols (UDP WG/AWG/Hysteria2, raw Sudoku,
+            // non-shared MTProto) dial the host IP / own domain,
+            // never the go.altare HTTPS-proxy panel domain: it
+            // does not forward UDP or allocated raw ports.
+            // MTProto sharing the front port keeps the front
+            // domain (nginx stream SNI split).
+            let entry_ip = map.get("entry_public_ip").cloned()
+                .unwrap_or_default();
+            let proto_host = if proto == "mtproto" {
+                protocols::mtproto_endpoint_host(
+                    &ps.host, &host, &crate::inbounds::front_domain(),
+                    &entry_ip, ps.port, crate::inbounds::front_port())
+            } else {
+                protocols::direct_endpoint_host(
+                    &ps.host, &host, &crate::inbounds::front_domain(),
+                    &entry_ip)
+            };
             let extra: Value = serde_json::from_str(&r.get::<String, _>("extra_json"))
                 .map_err(|e| ApiError::internal(format!(
                     "corrupt extra_json for {proto}: {e}")))?;
@@ -253,7 +261,7 @@ pub async fn build_links(pool: &SqlitePool, user: &Value) -> ApiResult<Vec<(Stri
                 sni: &ps.sni, insecure: ps.insecure, pinned_ca256: &ps.pinned_ca256, mtu: ps.mtu,
                 keepalive: ps.keepalive, dns: &ps.dns,
                 up_mbps: ps.up_mbps, down_mbps: ps.down_mbps,
-                obfs_password: &ps.obfs_password, wg_ws: ps.wg_ws, reality_public_key: "", reality_short_id: "" };
+                obfs_password: &ps.obfs_password, wg_ws: ps.wg_ws, reality_public_key: "", reality_short_id: "", xhttp_mode: "" };
             // MTProto: secret GROUPS in telemt — the user's sponsor
             // channel group secret + sponsor SNI, or (sponsor active)
             // the direct instance's secret + direct SNI so nginx
@@ -286,8 +294,11 @@ pub async fn build_links(pool: &SqlitePool, user: &Value) -> ApiResult<Vec<(Stri
                     // front domain when one is configured. Plain
                     // WireGuard above stays untouched.
                     if proto == "wireguard" && ps.awg_enabled {
-                        let front = crate::inbounds::front_domain();
-                        let awg_host = if front.is_empty() { proto_host.clone() } else { front };
+                        // AWG is UDP like plain WG: same direct
+                        // host, never the proxy/front domain when
+                        // that is go.altare (proto_host already
+                        // resolved it).
+                        let awg_host = proto_host.clone();
                         let awg_name = format!("{name} AmneziaWG");
                         let awg_ctx = protocols::LinkCtx { host: &awg_host,
                             port: ps.awg_port, name: &awg_name, ..ctx };
@@ -760,6 +771,82 @@ pub async fn public_amneziawg_conf(
     state: State<AppState>, token: Path<String>,
 ) -> Result<Response, ApiError> { public_wg_conf(state, token, true).await }
 
+/// Download filename for a WG/AWG .conf. The AmneziaWG file MUST
+/// be distinguishable from the plain WireGuard one: both used to
+/// download as azarakhsh-<user>.conf, so the second download
+/// overwrote/confused the first and users imported the AWG file
+/// into plain WireGuard (or vice versa) and it silently failed.
+fn wg_conf_filename(username: &str, awg: bool) -> String {
+    let safe_name: String = username.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+            c
+        } else { '-' })
+        .collect();
+    let safe_name = if safe_name.is_empty() { "user" } else { &safe_name };
+    if awg {
+        format!("azarakhsh-{safe_name}-amneziawg.conf")
+    } else {
+        format!("azarakhsh-{safe_name}.conf")
+    }
+}
+
+/// Validate everything a WG/AWG client .conf embeds, so a broken
+/// setup returns an error instead of a downloadable file that can
+/// never connect (empty PublicKey when the server keypair is
+/// missing, fallback 10.66.0.2/32 address, example.com endpoint,
+/// port 0, AWG port colliding with plain WG, ...).
+fn validate_wg_conf(credential: &str, extra: &Value, host: &str,
+                    port: i64, wg_server_public: &str,
+                    awg: bool, wg_port: i64, awg_port: i64)
+    -> Result<(), String>
+{
+    let valid_key = |k: &str| {
+        B64.decode(k.trim()).map(|b| b.len() == 32).unwrap_or(false)
+    };
+    if !valid_key(credential) {
+        return Err("wireguard private key missing/invalid".into());
+    }
+    if !valid_key(wg_server_public) {
+        return Err("wireguard server public key missing/invalid \
+                    (server keypair not configured)".into());
+    }
+    if !extra.is_object() {
+        return Err("wireguard extra_json is not an object".into());
+    }
+    let addr = extra.get("address").and_then(|v| v.as_str())
+        .unwrap_or("").trim();
+    let ip: std::net::Ipv4Addr = addr.strip_suffix("/32")
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| format!(
+            "wireguard address {addr:?} is not a valid IPv4 /32"))?;
+    let o = ip.octets();
+    if o[0] != 10 || o[1] != 66
+        || ip == std::net::Ipv4Addr::new(10, 66, 0, 0)
+        || ip == std::net::Ipv4Addr::new(10, 66, 0, 1)
+        || ip == std::net::Ipv4Addr::new(10, 66, 255, 255) {
+        return Err(format!(
+            "wireguard address {addr} outside usable peer range"));
+    }
+    let host = host.trim();
+    if host.is_empty() || host == "example.com"
+        || host.chars().any(|c| c.is_whitespace() || c == ':' || c == '/') {
+        return Err("wireguard endpoint host not configured".into());
+    }
+    if !(1..=65535).contains(&port) {
+        return Err(format!("wireguard endpoint port {port} invalid"));
+    }
+    if awg {
+        if !(1..=65535).contains(&awg_port) {
+            return Err(format!("amneziawg port {awg_port} invalid"));
+        }
+        if awg_port == wg_port {
+            return Err("amneziawg port collides with plain \
+                        wireguard port".into());
+        }
+    }
+    Ok(())
+}
+
 async fn public_wg_conf(
     State(state): State<AppState>, Path(token): Path<String>, awg: bool,
 ) -> Result<Response, ApiError> {
@@ -782,41 +869,44 @@ async fn public_wg_conf(
     if awg && !ps.awg_enabled {
         return Err(ApiError::not_found("amneziawg not enabled"));
     }
-    // AmneziaWG always prefers the front domain; plain WireGuard
-    // falls back to it when no explicit host is set (same rule as
-    // build_links), instead of the HTTPS-proxy global host.
+    // Same direct-host rule as build_links for both WG and AWG:
+    // host IP / own domain, never the go.altare proxy domain.
     let front = crate::inbounds::front_domain();
-    let host = if awg && !front.is_empty() {
-        front
-    } else {
-        let global = map.get("host").cloned()
-            .unwrap_or_else(|| "example.com".into());
-        protocols::wireguard_endpoint_host(&ps.host, &global, &front)
-    };
+    let global = map.get("host").cloned()
+        .unwrap_or_else(|| "example.com".into());
+    let entry_ip = map.get("entry_public_ip").cloned()
+        .unwrap_or_default();
+    let host = protocols::direct_endpoint_host(
+        &ps.host, &global, &front, &entry_ip);
     let wg_pub = wg_server_public(&pool).await?;
     let credential = secrets::decrypt_secret(&row.get::<String, _>("credential"))
         .map_err(|e| ApiError::internal(format!("wireguard credential: {e}")))?;
     let extra: Value = serde_json::from_str(&row.get::<String, _>("extra_json"))
         .map_err(|e| ApiError::internal(
             format!("corrupt extra_json for wireguard: {e}")))?;
+    // Error instead of a broken .conf download.
+    validate_wg_conf(&credential, &extra, &host,
+        if awg { ps.awg_port } else { ps.port }, &wg_pub,
+        awg, ps.port, ps.awg_port)
+        .map_err(|e| ApiError::internal(
+            format!("wireguard config not ready: {e}")))?;
     let ctx = protocols::LinkCtx { host: &host,
         port: if awg { ps.awg_port } else { ps.port }, name: "",
         wg_server_public: &wg_pub, transport: "", security: "", path: &ps.path,
         sni: "", insecure: false, pinned_ca256: "", mtu: ps.mtu, keepalive: ps.keepalive,
-        dns: &ps.dns, up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: ps.wg_ws, reality_public_key: "", reality_short_id: "" };
+        dns: &ps.dns, up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: ps.wg_ws, reality_public_key: "", reality_short_id: "", xhttp_mode: "" };
     let conf = if awg {
         protocols::amneziawg_client_config(&credential, &extra, &ctx)
     } else {
         protocols::wireguard_client_config(&credential, &extra, &ctx)
     };
-    let safe_name: String = user["username"].as_str().unwrap_or("user").chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
-        .collect();
+    let filename = wg_conf_filename(
+        user["username"].as_str().unwrap_or("user"), awg);
     let mut resp = conf.into_response();
     resp.headers_mut().insert(header::CONTENT_TYPE,
         "text/plain; charset=utf-8".parse().unwrap());
     resp.headers_mut().insert(header::CONTENT_DISPOSITION,
-        format!("attachment; filename=\"azarakhsh-{safe_name}.conf\"").parse().unwrap());
+        format!("attachment; filename=\"{filename}\"").parse().unwrap());
     resp.headers_mut().insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
     Ok(resp)
 }
@@ -888,5 +978,55 @@ mod tests {
         let page = render_sub_page(&user, &links, &geo, "");
         assert!(!page.contains("amneziawg.conf"), "no token, no awg dl");
         assert!(!page.contains("wireguard.conf"), "no token, no wg dl");
+    }
+
+    #[test]
+    fn wg_and_awg_conf_filenames_are_distinct() {
+        assert_eq!(wg_conf_filename("alice", false),
+                   "azarakhsh-alice.conf");
+        assert_eq!(wg_conf_filename("alice", true),
+                   "azarakhsh-alice-amneziawg.conf");
+        assert_ne!(wg_conf_filename("alice", false),
+                   wg_conf_filename("alice", true));
+        // Unsafe username characters are sanitised in both.
+        assert_eq!(wg_conf_filename("a b/c", true),
+                   "azarakhsh-a-b-c-amneziawg.conf");
+        assert_eq!(wg_conf_filename("", false), "azarakhsh-user.conf");
+    }
+
+    #[test]
+    fn wg_conf_validation_errors_instead_of_broken_file() {
+        let key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+        let extra = json!({"address": "10.66.0.8/32",
+                           "public_key": key});
+        // Valid WG and AWG setups pass.
+        assert!(validate_wg_conf(key, &extra, "vpn.example.com",
+            25235, key, false, 25235, 25404).is_ok());
+        assert!(validate_wg_conf(key, &extra, "203.0.113.7",
+            25404, key, true, 25235, 25404).is_ok());
+        // Each broken input is an error, never a broken download.
+        for (cred, extra, host, port, pubkey, awg, wg, awg_port) in [
+            ("", extra.clone(), "vpn.example.com", 25235, key,
+             false, 25235, 25404),                       // no private key
+            (key, extra.clone(), "vpn.example.com", 25235, "",
+             false, 25235, 25404),                       // no server key
+            (key, json!({}), "vpn.example.com", 25235, key,
+             false, 25235, 25404),                       // no address
+            (key, json!({"address": "10.66.0.1/32"}),
+             "vpn.example.com", 25235, key,
+             false, 25235, 25404),                       // server address
+            (key, extra.clone(), "example.com", 25235, key,
+             false, 25235, 25404),                       // placeholder host
+            (key, extra.clone(), "", 25235, key,
+             false, 25235, 25404),                       // empty host
+            (key, extra.clone(), "vpn.example.com", 0, key,
+             false, 0, 25404),                           // port 0
+            (key, extra.clone(), "vpn.example.com", 25235, key,
+             true, 25235, 25235),                        // AWG/WG collision
+        ] {
+            assert!(validate_wg_conf(cred, &extra, host, port, pubkey,
+                awg, wg, awg_port).is_err(),
+                "must reject: cred={cred:?} host={host:?} port={port}");
+        }
     }
 }

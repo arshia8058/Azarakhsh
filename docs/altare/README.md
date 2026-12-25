@@ -205,7 +205,31 @@ curl http://127.0.0.1:18080/healthz   # باید ok برگردد
 1. پروسه SSH آلتار (`altare-sshd`) را بکشد تا پورت اصلی آزاد شود.
 2. وارد محیط proot شود و به‌ترتیب nginx، ‏sing-box، ‏telemt (هر دو نمونه اسپانسر و مستقیم)، پل
    Shadowsocks و خود AZARAKHSH را با `nohup` بالا بیاورد.
-3. سلامت را چک کند (`curl 127.0.0.1:18080/healthz`).
+3. **عامل گزارش‌دهی (telemetry agent) را هم بالا بیاورد** — بدون آن
+   آنلاین‌بودن کاربرها، شمارش مصرف و سقف دستگاه/سرعت کار نمی‌کند و
+   داشبورد هشدار «عامل راه‌اندازی نشده/گزارش نفرستاده» می‌دهد (این
+   یعنی عامل اجرا نمی‌شود، نه اینکه هسته‌ها قدیمی‌اند). روی Altare
+   systemd نیست و هیچ‌چیز عامل را خودکار اجرا نمی‌کند؛ Startup باید
+   خودش اجراش کند:
+   - یک‌بار در پنل توکن بسازید (تنظیمات/اتصال‌ها ← توکن گزارش هسته) و
+     در فایل با دسترسی 600 روی سندباکس بگذارید (مثلاً
+     `/opt/vireon-test/agent.token`)؛ توکن در چت/لاگ چاپ نشود. چرخش
+     توکن در پنل، توکن قبلی عامل را باطل می‌کند.
+   - env عامل: `VIREON_PANEL_URL=http://127.0.0.1:18080`،
+     `VIREON_INGEST_TOKEN_FILE=/opt/vireon-test/agent.token`،
+     `VIREON_CLASH_URL=http://127.0.0.1:9090` (همان clash_api داخل
+     کانفیگ sing-box؛ سکرتش اگر ست شده با
+     `VIREON_CLASH_SECRET_FILE`)، `VIREON_POLL_SECONDS=20` و
+     `VIREON_STATE_FILE=/opt/vireon-test/agent-state.json` (مسیر
+     ماندگار، نه /tmp).
+   - اجرا در Startup بعد از sing-box و پنل:
+     `nohup python3 /opt/vireon-test/agent/vireon_agent.py >> logs/agent.log 2>&1 &`
+     (فایل عامل از `agent/vireon_agent.py` ریپو روی سندباکس کپی شود).
+   - تأیید: ظرف ~۲۰ ثانیه هشدار داشبورد باید برود و «آخرین گزارش
+     عامل» تازه شود؛ اگر ماند، `logs/agent.log` را ببینید (401 یعنی
+     توکن اشتباه/چرخیده، connection refused یعنی پنل/Clash API بالا
+     نیست یا آدرس اشتباه است).
+4. سلامت را چک کند (`curl 127.0.0.1:18080/healthz`).
 
 قانون‌های طلایی ماندگاری:
 
