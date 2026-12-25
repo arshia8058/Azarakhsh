@@ -19,6 +19,10 @@ The sidecar is stopped (config removed, VIREON_SUDOKU_STOP_CMD or
 the restart command) when Sudoku is disabled in the panel OR the
 whitelist is empty: an empty `users` list must never risk an open
 server, and a stale config would keep revoked users connecting.
+A change/removal with empty VIREON_SUDOKU_RESTART_CMD/STOP_CMD
+logs a loud stderr WARNING and still exits 0 (watcher loop
+semantics unknown; see sync_inbounds.py) — the running sidecar
+keeps the old whitelist until restarted.
 
 Auth: same as sync_inbounds.py; the account must be owner/admin
 (server-config contains the master public key + controller secret).
@@ -31,7 +35,8 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from sync_inbounds import file_lock, make_opener  # noqa: E402
+from sync_inbounds import (file_lock, make_opener,  # noqa: E402
+                           warn_missing_cmd)
 
 HTTPMASK_MODES = ("legacy", "stream", "poll", "ws", "auto")
 _HEX16 = re.compile(r"^[0-9a-fA-F]{16}$")
@@ -128,6 +133,11 @@ def apply_sudoku_config(enabled, text, dest, restart_cmd="", stop_cmd=""):
             return "disabled"
         os.unlink(dest)
         cmd = stop_cmd or restart_cmd
+        if not cmd or not cmd.strip():
+            warn_missing_cmd(
+                "VIREON_SUDOKU_STOP_CMD (or VIREON_SUDOKU_RESTART_CMD)",
+                "stop",
+                "Sudoku config removed from disk (disabled in panel)")
         if cmd and _run(cmd) != 0 and stop_cmd:
             raise RuntimeError(
                 "sudoku stop command failed after removing config")
@@ -146,6 +156,10 @@ def apply_sudoku_config(enabled, text, dest, restart_cmd="", stop_cmd=""):
         if _run(restart_cmd) != 0:
             print("sudoku rollback restart also failed", file=sys.stderr)
         raise RuntimeError("sudoku restart failed; rolled back config")
+    if not restart_cmd or not restart_cmd.strip():
+        warn_missing_cmd(
+            "VIREON_SUDOKU_RESTART_CMD", "restart",
+            "Sudoku config changed on disk")
     return "applied"
 
 

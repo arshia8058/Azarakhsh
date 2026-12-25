@@ -11,10 +11,23 @@
 //! Model: each sponsor channel is a secret GROUP. The channel owns one
 //! proxy secret (registered in @MTProxybot -> its adtag); panel users
 //! assigned to the channel get tg:// links with that group's secret,
-//! everyone else keeps the default shared secret. One telemt instance
-//! serves all groups on the single MTProto port:
-//!   [access.users]       default + sponsor_<id> secrets
-//!   [access.user_ad_tags] sponsor_<id> = adtag
+//! everyone else keeps the default shared secret.
+//!
+//! Split instances (chunk 2): while a sponsor is ACTIVE, two telemt
+//! instances run behind the same public front port, split by FakeTLS
+//! SNI in nginx stream (ssl_preread):
+//!   sponsor instance (telemt.toml, middle-proxy): sponsor groups +
+//!     ad tags; the non-sponsor secret stays as a grace entry so
+//!     pre-split links keep working until subscription refresh.
+//!   direct instance (telemt-direct.toml, direct-DC): non-sponsor
+//!     (opted-out / non-assigned) users only, own SNI + loopback port,
+//!     no ad tags — they never pay the middle-proxy hop.
+//! With NO sponsor active there is a single direct-DC instance exactly
+//! as before (all groups, sponsor SNI); the direct instance config is
+//! absent and sync stops/removes it. The direct instance is prepared
+//! whenever a sponsor is active, even if nobody has opted out yet, so
+//! flipping a user's sponsor checkbox works after one subscription
+//! refresh + one sync poll, with no extra deploy step.
 //! Changing a channel secret invalidates its old links AND its
 //! @MTProxybot registration (new secret must be re-registered for a
 //! new adtag) — the API clears the adtag on rotation so the panel
@@ -30,6 +43,38 @@ pub const SYSTEM_KEY: &str = "proto_sponsor_system_enabled";
 /// Encrypted dedicated non-sponsor secret, generated lazily only
 /// when a legacy channel reuses the shared secret (see below).
 pub const DIRECT_SECRET_KEY: &str = "proto_mtproto_direct_secret";
+/// telemt control API loopback ports (stats endpoint). Sponsor keeps
+/// the historical 9091; the direct instance gets 9092 so both can run.
+pub const SPONSOR_API_PORT: i64 = 9091;
+pub const DIRECT_API_PORT: i64 = 9092;
+pub const DEFAULT_SPONSOR_SNI: &str = "dl.google.com";
+pub const DEFAULT_DIRECT_SNI: &str = "www.google.com";
+
+/// SNI the sponsor instance actually presents (config fallback).
+pub fn effective_sponsor_sni(sni: &str) -> &str {
+    if sni.is_empty() { DEFAULT_SPONSOR_SNI } else { sni }
+}
+
+/// Direct-instance SNI: the configured proto_mtproto_direct_sni, else
+/// a default DISTINCT from the sponsor SNI (nginx can only split the
+/// two instances if the SNIs differ). Returns (sni, conflict) where
+/// conflict means the configured value equalled the sponsor SNI and
+/// the panel fell back — surfaced as a warning, never silently routed
+/// to the wrong instance.
+pub fn effective_direct_sni(configured: &str, sponsor_sni: &str)
+    -> (String, bool)
+{
+    let sponsor = effective_sponsor_sni(sponsor_sni);
+    let fallback = if sponsor.eq_ignore_ascii_case(DEFAULT_DIRECT_SNI) {
+        DEFAULT_SPONSOR_SNI
+    } else { DEFAULT_DIRECT_SNI };
+    let configured = configured.trim();
+    if configured.is_empty() { return (fallback.to_string(), false); }
+    if configured.eq_ignore_ascii_case(sponsor) {
+        return (fallback.to_string(), true);
+    }
+    (configured.to_string(), false)
+}
 
 #[derive(Debug, Clone)]
 pub struct Channel {
@@ -196,22 +241,37 @@ async fn stored_direct_secret(pool: &SqlitePool) -> String {
         .unwrap_or_default()
 }
 
-/// Secret a user's tg:// link must carry.
+/// (secret, SNI) a user's tg:// link must carry. Sponsor users are
+/// unchanged (channel secret + sponsor SNI). While a sponsor is
+/// active, non-sponsor users get the direct instance: direct SNI +
+/// the direct secret (legacy shared-secret channel) or the shared
+/// secret (normal channels). With no sponsor active everyone stays
+/// on the single direct-DC instance with the sponsor SNI, as before.
+pub async fn effective_link(pool: &SqlitePool, user_id: i64, shared: &str,
+                            sponsor_sni: &str, direct_sni: &str)
+    -> ApiResult<(String, String)>
+{
+    if let Some(c) = effective_channel(pool, user_id).await? {
+        return Ok((c.secret, sponsor_sni.to_string()));
+    }
+    let map = settings::get_all(pool).await;
+    let channels = load_channels(pool).await?;
+    let system_on = system_enabled(&map);
+    if !sponsor_active(&channels, system_on) {
+        return Ok((shared.to_string(), sponsor_sni.to_string()));
+    }
+    if legacy_shared_active(&channels, system_on, shared) {
+        let secret = ensure_direct_secret(pool, shared, &channels).await?;
+        return Ok((secret, direct_sni.to_string()));
+    }
+    Ok((shared.to_string(), direct_sni.to_string()))
+}
+
+/// Secret only (kept for callers that do not build links).
 pub async fn effective_secret(pool: &SqlitePool, user_id: i64, shared: &str)
     -> ApiResult<String>
 {
-    if let Some(c) = effective_channel(pool, user_id).await? {
-        return Ok(c.secret);
-    }
-    // No sponsor for this user. Normally the shared default secret
-    // is sponsor-free; with a legacy shared-secret channel it is
-    // not, so hand out the dedicated direct secret instead.
-    let map = settings::get_all(pool).await;
-    let channels = load_channels(pool).await?;
-    if legacy_shared_active(&channels, system_enabled(&map), shared) {
-        return ensure_direct_secret(pool, shared, &channels).await;
-    }
-    Ok(shared.to_string())
+    Ok(effective_link(pool, user_id, shared, "", "").await?.0)
 }
 
 /// True only when a sponsored channel can actually show: system on
@@ -222,10 +282,12 @@ pub fn sponsor_active(channels: &[Channel], system_on: bool) -> bool {
         .any(|c| c.enabled && settings::valid_adtag(&c.adtag))
 }
 
-/// telemt config.toml for the whole MTProto service: default shared
-/// secret + one user per sponsor channel group, ad tags per group.
-/// Bind is loopback-agnostic (0.0.0.0:port); the sync script / nginx
-/// front decides exposure, exactly like the old mtg TOML.
+/// telemt config.toml for the sponsor/single instance: default
+/// shared secret + one user per sponsor channel group, ad tags per
+/// group. Bind is loopback-agnostic (0.0.0.0:port); the sync script /
+/// nginx front decides exposure, exactly like the old mtg TOML. The
+/// host-side port rewrite contract (public port -> loopback core
+/// port) applies to THIS config only; see docs/PROTOCOLS.md.
 ///
 /// Transport mode is automatic and honest about its cost:
 /// middle-proxy (ME) mode is REQUIRED to present an adtag, but it
@@ -239,7 +301,9 @@ pub fn sponsor_active(channels: &[Channel], system_on: bool) -> bool {
 /// The flip changes only this file: secrets, links and the
 /// @MTProxybot registration (host:port + secret) are unaffected,
 /// and the sync script restarts the core only when the file
-/// actually changed.
+/// actually changed. While a sponsor is active, non-sponsor users
+/// additionally get the separate direct instance below, so only
+/// sponsor traffic pays the ME hop.
 pub fn telemt_config_toml(port: i64, shared_secret: &str, sni: &str,
                           host: &str, channels: &[Channel],
                           system_on: bool) -> String {
@@ -251,32 +315,31 @@ pub fn telemt_config_toml(port: i64, shared_secret: &str, sni: &str,
 /// for opted-out users when a legacy channel reuses the shared
 /// secret. In that case the legacy adtag is scoped to the default
 /// user via [access.user_ad_tags] instead of the global ad_tag,
-/// so direct users really see no sponsored channel.
+/// so direct users really see no sponsored channel. The direct
+/// secret stays in this instance as a grace entry for pre-split
+/// links; refreshed links route to the direct instance by SNI.
 pub fn telemt_config_toml_direct(port: i64, shared_secret: &str, sni: &str,
                           host: &str, channels: &[Channel],
                           system_on: bool, direct_secret: &str) -> String {
+    telemt_sponsor_config_toml(port, shared_secret, sni, host, channels,
+                               system_on, direct_secret, 0)
+}
+
+/// Sponsor/single instance with the optional middle_proxy_pool_size
+/// A/B knob (0 = omit). Emitted only in middle mode; upstream
+/// (telemt docs/Config_params, CONFIG_PARAMS.en.md) documents it as
+/// a non-enforcing compatibility input normalized to max(v,1) —
+/// active ME writer targets come from the floor policy, so an A/B
+/// may show no difference. Never present it as a speed guarantee.
+pub fn telemt_sponsor_config_toml(port: i64, shared_secret: &str,
+                          sni: &str, host: &str, channels: &[Channel],
+                          system_on: bool, direct_secret: &str,
+                          middle_pool_size: i64) -> String {
     let middle = sponsor_active(channels, system_on);
-    let mut out = format!(
-        "# Azarakhsh MTProto (telemt) — generated by the panel, do not edit.\n\
-         [general]\nuse_middle_proxy = {middle}\n{}\
-         fast_mode = true\nlog_level = \"normal\"\n\n\
-         [general.modes]\nclassic = false\nsecure = false\ntls = true\n",
-        if middle { "middle_proxy_nat_probe = true\n" } else { "" });
-    if !host.is_empty() {
-        out.push_str(&format!(
-            "\n[general.links]\nshow = \"*\"\npublic_host = \"{host}\"\npublic_port = {port}\n"));
-    }
-    out.push_str(&format!(
-        "\n[server]\nport = {port}\nproxy_protocol = false\n\n\
-         [server.api]\nenabled = true\nlisten = \"127.0.0.1:9091\"\n\
-         whitelist = [\"127.0.0.1/32\", \"::1/128\"]\n\n\
-         [server.conntrack_control]\ninline_conntrack_control = false\n\n\
-         [censorship]\ntls_domain = \"{}\"\nmask = true\ntls_emulation = true\n",
-        if sni.is_empty() { "dl.google.com" } else { sni }));
-    out.push_str("\n[access.users]\n");
+    let mut users: Vec<(String, String)> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     if settings::valid_mtproto_secret(shared_secret) {
-        out.push_str(&format!("default = \"{}\"\n", shared_secret.to_ascii_lowercase()));
+        users.push(("default".into(), shared_secret.to_ascii_lowercase()));
         seen.push(shared_secret.to_ascii_lowercase());
     }
     let direct = direct_secret.to_ascii_lowercase();
@@ -284,39 +347,125 @@ pub fn telemt_config_toml_direct(port: i64, shared_secret: &str, sni: &str,
         && !direct.eq_ignore_ascii_case(shared_secret)
         && !channels.iter().any(|c| c.secret.eq_ignore_ascii_case(&direct));
     if has_direct {
-        out.push_str(&format!("direct = \"{direct}\"\n"));
+        users.push(("direct".into(), direct.clone()));
         seen.push(direct);
     }
-    let mut tags = String::new();
+    let mut tags: Vec<(String, String)> = Vec::new();
+    let mut global_tag = String::new();
     for c in channels {
         if !settings::valid_mtproto_secret(&c.secret) { continue; }
         let secret = c.secret.to_ascii_lowercase();
         // A group secret equal to the shared secret (legacy import)
-        // is the same telemt user; its adtag becomes the global tag.
+        // is the same telemt user; its adtag becomes the global tag,
+        // or is scoped to default when a direct secret exists.
         if seen.contains(&secret) {
             if system_on && c.enabled && settings::valid_adtag(&c.adtag) {
                 if has_direct {
-                    // Scope the tag to the default user only; a
-                    // global ad_tag would hit direct users too.
-                    tags.push_str(&format!("default = \"{}\"\n",
-                                           c.adtag.to_ascii_lowercase()));
+                    tags.push(("default".into(), c.adtag.to_ascii_lowercase()));
                 } else {
-                    out = out.replacen("[general]\n",
-                        &format!("[general]\nad_tag = \"{}\"\n",
-                                 c.adtag.to_ascii_lowercase()), 1);
+                    global_tag = c.adtag.to_ascii_lowercase();
                 }
             }
             continue;
         }
         seen.push(secret.clone());
-        out.push_str(&format!("{} = \"{secret}\"\n", c.telemt_user()));
+        users.push((c.telemt_user(), secret));
         if system_on && c.enabled && settings::valid_adtag(&c.adtag) {
-            tags.push_str(&format!("{} = \"{}\"\n", c.telemt_user(),
-                                   c.adtag.to_ascii_lowercase()));
+            tags.push((c.telemt_user(), c.adtag.to_ascii_lowercase()));
         }
     }
-    if !tags.is_empty() {
-        out.push_str(&format!("\n[access.user_ad_tags]\n{tags}"));
+    build_telemt_toml(&TelemtToml {
+        middle, pool_size: if middle { middle_pool_size } else { 0 },
+        global_tag: &global_tag, host, public_port: port,
+        listen_port: port, loopback_only: false,
+        api_port: SPONSOR_API_PORT, sni, users: &users, tags: &tags,
+        label: "sponsor/single instance",
+    })
+}
+
+/// Direct (non-sponsor) instance: direct-DC only, no ad tags ever,
+/// loopback-only listen on its own port, own FakeTLS SNI, own API
+/// port. `public_port` is the shared front port links carry; the
+/// core itself listens on `direct_port` behind nginx ssl_preread.
+pub fn telemt_direct_config_toml(direct_port: i64, public_port: i64,
+                          direct_secret: &str, direct_sni: &str,
+                          host: &str) -> String {
+    let users = if settings::valid_mtproto_secret(direct_secret) {
+        vec![("direct".to_string(), direct_secret.to_ascii_lowercase())]
+    } else { Vec::new() };
+    build_telemt_toml(&TelemtToml {
+        middle: false, pool_size: 0, global_tag: "", host,
+        public_port, listen_port: direct_port, loopback_only: true,
+        api_port: DIRECT_API_PORT, sni: direct_sni, users: &users,
+        tags: &[], label: "direct (non-sponsor) instance",
+    })
+}
+
+struct TelemtToml<'a> {
+    middle: bool,
+    pool_size: i64,
+    global_tag: &'a str,
+    host: &'a str,
+    public_port: i64,
+    listen_port: i64,
+    loopback_only: bool,
+    api_port: i64,
+    sni: &'a str,
+    users: &'a [(String, String)],
+    tags: &'a [(String, String)],
+    label: &'a str,
+}
+
+/// Overhead keys, verified against upstream telemt config reference
+/// (docs/Config_params/CONFIG_PARAMS.en.md on telemt/telemt):
+/// `beobachten` ([general], default true) keeps per-IP forensic
+/// observation buckets and appends JA3/JA4 snapshots to a file —
+/// pure overhead here, emitted false. `[general.telemetry]
+/// me_level = "silent"` lowers ME telemetry verbosity; core/user
+/// counters stay at their default (enabled) so the stats API keeps
+/// working. No other tuning keys are emitted: unverified keys are
+/// omitted rather than guessed.
+fn build_telemt_toml(o: &TelemtToml) -> String {
+    let mut out = format!(
+        "# Azarakhsh MTProto (telemt) {} — generated by the panel, do not edit.\n\
+         [general]\n{}{}use_middle_proxy = {}\n{}\
+         fast_mode = true\nbeobachten = false\nlog_level = \"normal\"\n\n\
+         [general.modes]\nclassic = false\nsecure = false\ntls = true\n\n\
+         [general.telemetry]\nme_level = \"silent\"\n",
+        o.label,
+        if o.global_tag.is_empty() { String::new() }
+            else { format!("ad_tag = \"{}\"\n", o.global_tag) },
+        if o.pool_size > 0 {
+            format!("middle_proxy_pool_size = {}\n", o.pool_size)
+        } else { String::new() },
+        o.middle,
+        if o.middle { "middle_proxy_nat_probe = true\n" } else { "" });
+    if !o.host.is_empty() {
+        out.push_str(&format!(
+            "\n[general.links]\nshow = \"*\"\npublic_host = \"{}\"\npublic_port = {}\n",
+            o.host, o.public_port));
+    }
+    out.push_str(&format!(
+        "\n[server]\nport = {}\n{}proxy_protocol = false\n\n\
+         [server.api]\nenabled = true\nlisten = \"127.0.0.1:{}\"\n\
+         whitelist = [\"127.0.0.1/32\", \"::1/128\"]\n\n\
+         [server.conntrack_control]\ninline_conntrack_control = false\n\n\
+         [censorship]\ntls_domain = \"{}\"\nmask = true\ntls_emulation = true\n",
+        o.listen_port,
+        if o.loopback_only {
+            "listen_addr_ipv4 = \"127.0.0.1\"\nlisten_addr_ipv6 = \"::1\"\n"
+        } else { "" },
+        o.api_port,
+        if o.sni.is_empty() { DEFAULT_SPONSOR_SNI } else { o.sni }));
+    out.push_str("\n[access.users]\n");
+    for (name, secret) in o.users {
+        out.push_str(&format!("{name} = \"{secret}\"\n"));
+    }
+    if !o.tags.is_empty() {
+        out.push_str("\n[access.user_ad_tags]\n");
+        for (name, tag) in o.tags {
+            out.push_str(&format!("{name} = \"{tag}\"\n"));
+        }
     }
     out
 }
@@ -329,19 +478,42 @@ pub async fn server_config(pool: &SqlitePool) -> ApiResult<Value> {
         else { map.get("host").cloned().unwrap_or_default() };
     let channels = load_channels(pool).await?;
     let system_on = system_enabled(&map);
-    // Opted-out users + legacy shared-secret channel: the core must
-    // serve their direct secret before their links can use it.
-    let direct = if legacy_shared_active(&channels, system_on, &ps.mtproto_secret) {
-        let opted_out: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM users WHERE sponsor_enabled=0")
-            .fetch_one(pool).await.unwrap_or(0);
-        if opted_out > 0 {
-            ensure_direct_secret(pool, &ps.mtproto_secret, &channels).await?
-        } else { stored_direct_secret(pool).await }
-    } else { String::new() };
-    let toml = telemt_config_toml_direct(ps.port, &ps.mtproto_secret, &ps.sni,
-                                  &host, &channels, system_on, &direct);
     let active = sponsor_active(&channels, system_on);
+    let (direct_sni, sni_conflict) =
+        effective_direct_sni(&ps.mtproto_direct_sni, &ps.sni);
+    // Split instance preparation: whenever a sponsor is active the
+    // direct instance is emitted (even with nobody opted out yet) so
+    // a checkbox toggle works after refresh+sync. Legacy channel:
+    // the direct secret is generated now, once, encrypted at rest.
+    let direct_secret = if active {
+        if legacy_shared_active(&channels, system_on, &ps.mtproto_secret) {
+            ensure_direct_secret(pool, &ps.mtproto_secret, &channels).await?
+        } else { ps.mtproto_secret.clone() }
+    } else { stored_direct_secret(pool).await };
+    // Grace entry in the sponsor instance only when it is a distinct
+    // secret (legacy); the shared secret is already `default` there.
+    let grace = if legacy_shared_active(&channels, system_on, &ps.mtproto_secret) {
+        direct_secret.clone()
+    } else { String::new() };
+    let toml = telemt_sponsor_config_toml(ps.port, &ps.mtproto_secret,
+        &ps.sni, &host, &channels, system_on, &grace,
+        ps.mtproto_middle_pool_size);
+    let direct_toml = if active {
+        Some(telemt_direct_config_toml(ps.mtproto_direct_port, ps.port,
+            &direct_secret, &direct_sni, &host))
+    } else { None };
+    let mut warnings: Vec<String> = Vec::new();
+    if sni_conflict {
+        warnings.push(format!(
+            "proto_mtproto_direct_sni equals the sponsor SNI; direct \
+             instance fell back to {direct_sni} so nginx can split them"));
+    }
+    if active && ps.mtproto_direct_port == ps.port {
+        warnings.push(
+            "proto_mtproto_direct_port equals port_mtproto; the direct \
+             instance would collide with the front/sponsor listener"
+                .to_string());
+    }
     Ok(json!({
         "type": "mtproto", "tag": "mtproto-in", "listen": "::",
         "listen_port": ps.port, "engine": "telemt",
@@ -351,7 +523,22 @@ pub async fn server_config(pool: &SqlitePool) -> ApiResult<Value> {
         "sponsor_active": active,
         // direct = fast path (no sponsor to show); middle = ME hop
         // required to present the adtag. Derived, never stored.
+        // Kept for backward compat; with the split, non-sponsor
+        // users are direct even while this reads "middle".
         "mtproto_mode": if active { "middle" } else { "direct" },
+        "mtproto_split": active,
+        "sponsor_sni": effective_sponsor_sni(&ps.sni),
+        "direct_sni": direct_sni,
+        "direct_port": ps.mtproto_direct_port,
+        "direct_api_port": DIRECT_API_PORT,
+        "sponsor_api_port": SPONSOR_API_PORT,
+        "middle_proxy_pool_size": ps.mtproto_middle_pool_size,
+        "warnings": warnings,
+        "subscription_refresh_note": if active {
+            "non-sponsor users must refresh their subscription to get \
+             the direct-instance link (direct SNI); pre-split links \
+             keep working via the sponsor instance until then"
+        } else { "" },
         "sponsor_channels": channels.iter().map(|c| json!({
             "id": c.id, "username": c.username,
             "status": c.status(system_on),
@@ -361,6 +548,25 @@ pub async fn server_config(pool: &SqlitePool) -> ApiResult<Value> {
         // Legacy field name kept for older sync scripts; content is
         // now the telemt config (mtg v2 cannot do sponsored channels).
         "mtg_config_toml": toml,
+        // Split direct instance; null when no sponsor is active
+        // (single direct-DC instance as before). Sync removes/stops
+        // the direct instance when this is null.
+        "telemt_direct_config_toml": direct_toml,
+        "instances": {
+            "sponsor": {
+                "mode": if active { "middle" } else { "direct" },
+                "sni": effective_sponsor_sni(&ps.sni),
+                "listen_port": ps.port, "public_port": ps.port,
+                "api_port": SPONSOR_API_PORT,
+                "config_toml": toml,
+            },
+            "direct": direct_toml.as_ref().map(|t| json!({
+                "mode": "direct", "sni": direct_sni,
+                "listen_port": ps.mtproto_direct_port,
+                "public_port": ps.port, "api_port": DIRECT_API_PORT,
+                "config_toml": t,
+            })),
+        },
     }))
 }
 
@@ -457,6 +663,10 @@ pub async fn list(State(state): State<AppState>) -> ApiResult<Json<Value>> {
                      "sni": ps.sni,
                      "mode": if sponsor_active(&channels, system_on)
                              { "middle" } else { "direct" },
+                     "split": sponsor_active(&channels, system_on),
+                     "direct_sni": effective_direct_sni(
+                         &ps.mtproto_direct_sni, &ps.sni).0,
+                     "direct_port": ps.mtproto_direct_port,
                      "default_secret_configured":
                          settings::valid_mtproto_secret(&ps.mtproto_secret) },
         "channels": out,
@@ -606,6 +816,137 @@ pub async fn set_assignments(State(state): State<AppState>, Path(id): Path<i64>,
     Ok(Json(json!({ "assigned": input.user_ids.len() })))
 }
 
+// ---------- MTProto group stats (telemt control API) ----------
+//
+// Paths verified for telemt 3.5.17 from its own /v1/capabilities
+// listing (upstream issue telemt/telemt#980, software_version
+// 3.5.17): GET /v1/stats/summary and GET /v1/users (alias
+// /v1/stats/users). Response FIELD names are best-effort: only an
+// allowlist of numeric counters is copied out, so secrets/links/IPs
+// from /v1/users can never leak through this endpoint, and an
+// unrecognized shape reports unavailable instead of fake numbers.
+// Live field verification on the deploy host is still required.
+//
+// Honest scope: telemt counts per secret GROUP (default/direct/
+// sponsor_<id>), never per panel user. MTProto traffic is not
+// counted toward user volume, and disabling/expiring a panel user
+// does NOT revoke MTProto access (shared group secrets).
+
+const STATS_SUMMARY_KEYS: &[&str] = &[
+    "uptime_secs", "uptime_seconds", "current_connections",
+    "active_connections", "total_connections", "connects_all",
+    "connects_bad", "current_connections_direct",
+    "current_connections_me", "total_octets",
+    "octets_from_client", "octets_to_client",
+];
+const STATS_GROUP_KEYS: &[&str] = &[
+    "current_connections", "active_connections", "total_octets",
+    "active_unique_ips", "connects", "total_connections",
+    "octets_from_client", "octets_to_client",
+];
+
+fn numeric_fields(obj: &Value, keys: &[&str]) -> Value {
+    let mut out = serde_json::Map::new();
+    // telemt wraps payloads in {"ok":true,"data":...}; accept both.
+    let src = obj.get("data").unwrap_or(obj);
+    if let Some(map) = src.as_object() {
+        for k in keys {
+            if let Some(v) = map.get(*k).filter(|v| v.is_number()) {
+                out.insert(k.to_string(), v.clone());
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+fn group_stats(obj: &Value) -> Vec<Value> {
+    let src = obj.get("data").unwrap_or(obj);
+    let Some(items) = src.as_array() else { return Vec::new() };
+    items.iter().filter_map(|item| {
+        let name = item.get("username").or_else(|| item.get("name"))
+            .and_then(|v| v.as_str())?;
+        // Group names only (default/direct/sponsor_<id> shape);
+        // anything else is dropped rather than echoed.
+        if name.is_empty() || name.len() > 64
+            || !name.chars().all(|c| c.is_ascii_alphanumeric()
+                || c == '_' || c == '-') {
+            return None;
+        }
+        let mut row = numeric_fields(item, STATS_GROUP_KEYS);
+        row["group"] = json!(name);
+        Some(row)
+    }).collect()
+}
+
+async fn fetch_instance_stats(client: &reqwest::Client, base: &str,
+                              api_port: i64) -> Value {
+    let get = |path: &str| {
+        let url = format!("{base}{path}");
+        let client = client.clone();
+        async move {
+            let resp = client.get(&url).send().await.ok()?;
+            if !resp.status().is_success() { return None; }
+            resp.json::<Value>().await.ok()
+        }
+    };
+    let (summary, users) = tokio::join!(
+        get("/v1/stats/summary"), get("/v1/users"));
+    let summary = summary.map(|v| numeric_fields(&v, STATS_SUMMARY_KEYS))
+        .unwrap_or_else(|| json!({}));
+    let groups = users.as_ref().map(group_stats).unwrap_or_default();
+    let available = !summary.as_object().is_some_and(|m| m.is_empty())
+        || groups.iter().any(|g| g.as_object()
+            .is_some_and(|m| m.len() > 1));
+    json!({
+        "available": available,
+        "api_port": api_port,
+        "summary": summary,
+        "groups": groups,
+        "reason": if available { "" } else {
+            "telemt API unreachable or unrecognized response shape" },
+    })
+}
+
+/// GET /api/sponsor-channels/mtproto-stats — owner/admin only (the
+/// sponsor-channels prefix is owner/admin in auth::authorize).
+/// Short timeout, graceful unavailable, never fake numbers.
+pub async fn mtproto_stats(State(state): State<AppState>)
+    -> ApiResult<Json<Value>>
+{
+    let pool = state.pool().await;
+    ensure_legacy_import(&pool).await?;
+    let map = settings::get_all(&pool).await;
+    let ps = settings::protocol_settings(&map, "mtproto");
+    let channels = load_channels(&pool).await?;
+    let split = sponsor_active(&channels, system_enabled(&map));
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(1500))
+        .build().map_err(|e| ApiError::internal(e.to_string()))?;
+    let sponsor_base = std::env::var("VIREON_TELEMT_API_URL")
+        .unwrap_or_else(|_| format!("http://127.0.0.1:{SPONSOR_API_PORT}"));
+    let direct_base = std::env::var("VIREON_TELEMT_DIRECT_API_URL")
+        .unwrap_or_else(|_| format!("http://127.0.0.1:{DIRECT_API_PORT}"));
+    let sponsor = fetch_instance_stats(&client, &sponsor_base,
+                                       SPONSOR_API_PORT).await;
+    let direct = if split {
+        Some(fetch_instance_stats(&client, &direct_base,
+                                  DIRECT_API_PORT).await)
+    } else { None };
+    let available = sponsor["available"].as_bool().unwrap_or(false)
+        || direct.as_ref().and_then(|d| d["available"].as_bool())
+            .unwrap_or(false);
+    Ok(Json(json!({
+        "available": available,
+        "mtproto_enabled": ps.enabled,
+        "split": split,
+        "instances": { "sponsor": sponsor, "direct": direct },
+        "group_counted_only": true,
+        "per_user_volume_counted": false,
+        "disable_expiry_revokes_mtproto": false,
+        "note": "group-level counters from the telemt loopback API                  (/v1/stats/summary, /v1/users; paths verified for                  3.5.17, field names best-effort — verify live).                  Not per-user volume; disabling/expiring a user                  does not revoke MTProto (shared group secrets).",
+    })))
+}
+
 #[derive(Deserialize, Default)]
 pub struct SystemInput { pub enabled: bool }
 
@@ -680,6 +1021,84 @@ mod tests {
                         enabled: true, apply_to_all: true }], false);
         assert!(!off.contains("user_ad_tags"));
         assert!(off.contains("use_middle_proxy = false"), "{off}");
+    }
+
+    #[test]
+    fn direct_sni_defaults_distinct_and_conflict_falls_back() {
+        assert_eq!(effective_direct_sni("", "dl.google.com"),
+                   ("www.google.com".into(), false));
+        assert_eq!(effective_direct_sni("", "www.google.com"),
+                   ("dl.google.com".into(), false));
+        assert_eq!(effective_direct_sni("", ""),
+                   ("www.google.com".into(), false));
+        assert_eq!(effective_direct_sni("cdn.example.com", "dl.google.com"),
+                   ("cdn.example.com".into(), false));
+        assert_eq!(effective_direct_sni("DL.GOOGLE.COM", "dl.google.com"),
+                   ("www.google.com".into(), true));
+    }
+
+    #[test]
+    fn telemt_direct_instance_toml_is_direct_only() {
+        let secret = "22".repeat(16);
+        let toml = telemt_direct_config_toml(10005, 25235, &secret,
+            "www.google.com", "front.example.com");
+        assert!(toml.contains("use_middle_proxy = false"), "{toml}");
+        assert!(!toml.contains("ad_tag"), "{toml}");
+        assert!(!toml.contains("middle_proxy_nat_probe"), "{toml}");
+        assert!(!toml.contains("middle_proxy_pool_size"), "{toml}");
+        assert!(toml.contains("port = 10005"), "{toml}");
+        assert!(toml.contains("public_port = 25235"), "{toml}");
+        assert!(toml.contains("listen_addr_ipv4 = \"127.0.0.1\""), "{toml}");
+        assert!(toml.contains("listen = \"127.0.0.1:9092\""), "{toml}");
+        assert!(toml.contains("tls_domain = \"www.google.com\""), "{toml}");
+        assert!(toml.contains(&format!("direct = \"{secret}\"")), "{toml}");
+        // Verified overhead keys only.
+        assert!(toml.contains("beobachten = false"), "{toml}");
+        assert!(toml.contains("me_level = \"silent\""), "{toml}");
+    }
+
+    #[test]
+    fn telemt_pool_size_only_in_middle_mode() {
+        let shared = "00".repeat(16);
+        let ch = Channel { id: 3, name: "x".into(), username: "mychannel".into(),
+            secret: "11".repeat(16), adtag: "ab".repeat(16),
+            enabled: true, apply_to_all: true };
+        let middle = telemt_sponsor_config_toml(25235, &shared,
+            "dl.google.com", "", &[ch.clone()], true, "", 4);
+        assert!(middle.contains("middle_proxy_pool_size = 4"), "{middle}");
+        let omitted = telemt_sponsor_config_toml(25235, &shared,
+            "dl.google.com", "", &[ch.clone()], true, "", 0);
+        assert!(!omitted.contains("middle_proxy_pool_size"), "{omitted}");
+        // No sponsor active: direct mode, pool knob never emitted.
+        let direct = telemt_sponsor_config_toml(25235, &shared,
+            "dl.google.com", "", &[ch], false, "", 4);
+        assert!(direct.contains("use_middle_proxy = false"), "{direct}");
+        assert!(!direct.contains("middle_proxy_pool_size"), "{direct}");
+        assert!(direct.contains("beobachten = false"), "{direct}");
+    }
+
+    #[test]
+    fn stats_parser_allowlist_never_leaks_secrets() {
+        let users = json!({"ok": true, "data": [
+            {"username": "sponsor_3", "current_connections": 2,
+             "total_octets": 12345, "secret": "ab".repeat(16),
+             "links": {"tls": ["tg://proxy?secret=x"]},
+             "active_unique_ips_list": ["203.0.113.9"]},
+            {"username": "bad name!", "current_connections": 9},
+        ]});
+        let groups = group_stats(&users);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0]["group"], "sponsor_3");
+        assert_eq!(groups[0]["current_connections"], 2);
+        let text = groups[0].to_string();
+        assert!(!text.contains("secret"), "{text}");
+        assert!(!text.contains("203.0.113"), "{text}");
+        let summary = numeric_fields(
+            &json!({"data": {"uptime_secs": 60, "ad_tag": "x"}}),
+            STATS_SUMMARY_KEYS);
+        assert_eq!(summary["uptime_secs"], 60);
+        assert!(summary.get("ad_tag").is_none());
+        assert!(group_stats(&json!({"nope": 1})).is_empty());
     }
 
     #[test]

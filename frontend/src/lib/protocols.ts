@@ -3,7 +3,9 @@ export const PROTOCOLS = [
   { id: 'vmess', name: 'VMess' },
   { id: 'trojan', name: 'Trojan' },
   { id: 'shadowsocks', name: 'Shadowsocks' },
+  { id: 'hysteria2', name: 'Hysteria2' },
   { id: 'wireguard', name: 'WireGuard' },
+  { id: 'amneziawg', name: 'AmneziaWG' },
   { id: 'mtproto', name: 'MTProto' },
   { id: 'sudoku', name: 'Sudoku' },
 ] as const;

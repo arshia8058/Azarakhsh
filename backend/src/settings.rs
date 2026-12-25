@@ -81,16 +81,30 @@ pub struct ProtocolSettings {
     /// AmneziaWG UDP listen port. On Altare reuse an allocated port
     /// whose UDP side is free (e.g. the direct-Shadowsocks TCP port).
     pub awg_port: i64,
-    /// MTProto SHARED secret (32 hex). mtg serves exactly ONE secret;
-    /// per-user secrets can never match the core (root cause of
-    /// "Telegram proxy doesn't work" for every user). All tg:// links
-    /// use this; encrypted at rest, never returned via protocol_json.
+    /// MTProto SHARED secret (32 hex) for the non-sponsor group on the
+    /// telemt core; sponsor channels carry their own group secrets
+    /// (see docs/PROTOCOLS.md). Encrypted at rest, never returned
+    /// via protocol_json.
     pub mtproto_secret: String,
     /// Sponsor-channel adtag from @MTProxybot (32 hex); empty = off.
     pub adtag: String,
     /// Sponsor channel display name/@username shown in panel only;
     /// Telegram shows the channel bound to the adtag by MTProxybot.
     pub sponsor_channel: String,
+    /// MTProto split instance: FakeTLS SNI for the DIRECT (non-sponsor)
+    /// telemt instance. Empty = panel default distinct from the sponsor
+    /// SNI (see sponsor::effective_direct_sni). nginx stream routes by
+    /// this SNI to the direct instance loopback port.
+    pub mtproto_direct_sni: String,
+    /// MTProto split instance: loopback listen port of the direct
+    /// telemt instance (default 10005). The public/front port stays
+    /// port_mtproto for both instances; only SNI differs in links.
+    pub mtproto_direct_port: i64,
+    /// Optional telemt middle_proxy_pool_size for the sponsor (ME)
+    /// instance; 0 = omit (telemt default). Deploy-time A/B knob only:
+    /// upstream documents it as a non-enforcing compatibility input,
+    /// so it may change nothing observable.
+    pub mtproto_middle_pool_size: i64,
     /// Sudoku (independent SUDOKU-ASCII sidecar, NOT sing-box/Xray):
     /// httpmask mode legacy|stream|poll|ws|auto|off.
     pub sudoku_httpmask_mode: String,
@@ -109,6 +123,15 @@ pub struct ProtocolSettings {
     /// private key is encrypted in settings and never returned.
     pub sudoku_master_public: String,
     pub sudoku_configured: bool,
+    /// Hysteria2 verified gate (re-added gated like Sudoku): set by
+    /// admin ONLY after a real phone test. Default off; links are
+    /// withheld from subscriptions until enabled AND verified.
+    pub hysteria2_verified: bool,
+    /// Hysteria2 core TLS cert/key paths on the server. Empty =
+    /// generic defaults (/etc/vireon/cert.pem, /etc/vireon/key.pem);
+    /// a deployment sets its own persistent paths here.
+    pub cert_path: String,
+    pub key_path: String,
 }
 
 /// Normalize a cert SHA256 fingerprint to 64 lowercase hex chars.
@@ -124,10 +147,14 @@ pub fn normalize_pinned_ca256(v: &str) -> Option<String> {
 pub fn protocol_settings(map: &HashMap<String, String>, p: &str) -> ProtocolSettings {
     let get = |k: String| map.get(&k).cloned().unwrap_or_default();
     ProtocolSettings {
-        // Sudoku is experimental and defaults OFF; every other
-        // protocol keeps the historical default-on behaviour.
+        // Sudoku and Hysteria2 are gated/experimental and default
+        // OFF; every other protocol keeps default-on behaviour.
+        // NOTE: a legacy proto_hysteria2_enabled=1 row from before
+        // the 2026-12-20 removal would re-enable it on upgrade;
+        // ensure_defaults seeds 0 only when absent, so deploy must
+        // check/reset that row (see docs/altare/README.md).
         enabled: map.get(&format!("proto_{p}_enabled")).map(|v| v != "0")
-            .unwrap_or(p != "sudoku"),
+            .unwrap_or(!matches!(p, "sudoku" | "hysteria2")),
         port: map.get(&format!("port_{p}")).and_then(|s| s.parse().ok())
             .unwrap_or_else(|| default_port(p)),
         transport: {
@@ -186,6 +213,13 @@ pub fn protocol_settings(map: &HashMap<String, String>, p: &str) -> ProtocolSett
         adtag: { let v = get(format!("proto_{p}_adtag"));
             if valid_adtag(&v) { v.to_ascii_lowercase() } else { String::new() } },
         sponsor_channel: get(format!("proto_{p}_sponsor_channel")),
+        mtproto_direct_sni: get(format!("proto_{p}_direct_sni")),
+        mtproto_direct_port: map.get(&format!("proto_{p}_direct_port"))
+            .and_then(|s| s.parse().ok())
+            .filter(|v| (1..=65535).contains(v)).unwrap_or(10005),
+        mtproto_middle_pool_size: map.get(&format!("proto_{p}_middle_pool_size"))
+            .and_then(|s| s.parse().ok())
+            .filter(|v| (0..=128).contains(v)).unwrap_or(0),
         sudoku_httpmask_mode: {
             let v = get(format!("proto_{p}_httpmask_mode"));
             if crate::protocols::valid_sudoku_httpmask_mode(&v) { v }
@@ -205,7 +239,21 @@ pub fn protocol_settings(map: &HashMap<String, String>, p: &str) -> ProtocolSett
         },
         sudoku_configured: map.get("proto_sudoku_master_private")
             .is_some_and(|v| !v.is_empty()),
+        hysteria2_verified: matches!(
+            map.get(&format!("proto_{p}_verified")).map(|v| v.as_str()),
+            Some("1") | Some("true")) && p == "hysteria2",
+        cert_path: get(format!("proto_{p}_cert_path")),
+        key_path: get(format!("proto_{p}_key_path")),
     }
+}
+
+/// Effective Hysteria2 core cert/key paths (settings override,
+/// generic defaults otherwise).
+pub fn hysteria2_cert_paths(s: &ProtocolSettings) -> (String, String) {
+    (if s.cert_path.trim().is_empty() { "/etc/vireon/cert.pem".into() }
+     else { s.cert_path.trim().to_string() },
+     if s.key_path.trim().is_empty() { "/etc/vireon/key.pem".into() }
+     else { s.key_path.trim().to_string() })
 }
 
 /// MTProto core secret: exactly 16 bytes hex (FakeTLS ee… form is
@@ -248,6 +296,9 @@ pub fn protocol_json(map: &HashMap<String, String>, p: &str) -> serde_json::Valu
             "awg_port": s.awg_port,
             "adtag": s.adtag,
             "sponsor_channel": s.sponsor_channel,
+            "mtproto_direct_sni": s.mtproto_direct_sni,
+            "mtproto_direct_port": s.mtproto_direct_port,
+            "mtproto_middle_pool_size": s.mtproto_middle_pool_size,
             "sponsor_active": valid_adtag(&s.adtag),
             "mtproto_secret_configured": valid_mtproto_secret(&s.mtproto_secret),
             "httpmask_mode": s.sudoku_httpmask_mode,
@@ -255,7 +306,10 @@ pub fn protocol_json(map: &HashMap<String, String>, p: &str) -> serde_json::Valu
             "sudoku_packed_downlink": s.sudoku_packed_downlink,
             "sudoku_master_public": s.sudoku_master_public,
             "sudoku_configured": s.sudoku_configured,
-            "experimental": p == "sudoku",
+            "hysteria2_verified": s.hysteria2_verified,
+            "cert_path": s.cert_path,
+            "key_path": s.key_path,
+            "experimental": matches!(p, "sudoku" | "hysteria2"),
         },
     })
 }
@@ -273,6 +327,9 @@ pub async fn ensure_defaults(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         ("backup_interval_hours".into(), "24".into()),
         ("backup_retention_count".into(), "7".into()),
         ("backup_last_run_at".into(), "0".into()),
+        // Last completed hourly maintenance pass (enforcement proof;
+        // independent of the backup schedule above).
+        ("maintenance_last_run_at".into(), "0".into()),
         ("data_retention_days".into(), "90".into()),
         ("update_url".into(), "".into()),
     ];
@@ -287,6 +344,11 @@ pub async fn ensure_defaults(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     // Packed downlink default ON: pure downlink costs ~4x wire bytes
     // and was the main download-speed ceiling (see PROTOCOLS.md).
     defaults.push(("proto_sudoku_packed_downlink".into(), "1".into()));
+    // Hysteria2 re-added gated: disabled + unverified by default.
+    // INSERT OR IGNORE: a legacy enabled=1 row is NOT overwritten
+    // here (deploy checks it); verified defaults off regardless.
+    defaults.push(("proto_hysteria2_enabled".into(), "0".into()));
+    defaults.push(("proto_hysteria2_verified".into(), "0".into()));
     for (k, v) in defaults {
         sqlx::query("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)")
             .bind(k).bind(v).execute(pool).await?;
@@ -302,7 +364,7 @@ pub async fn ensure_defaults(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         sqlx::query("INSERT OR IGNORE INTO settings(key,value) VALUES('wg_server_private',?)")
             .bind(stored).execute(pool).await?;
     }
-    // Shared MTProto secret (mtg = one secret for all users).
+    // Shared MTProto secret (telemt non-sponsor group secret).
     let exists: Option<String> = sqlx::query_scalar(
         "SELECT value FROM settings WHERE key='proto_mtproto_secret'")
         .fetch_optional(pool).await?;
@@ -429,6 +491,8 @@ pub fn public_view(map: &HashMap<String, String>, fallback_panel_port: u16) -> s
             .and_then(|v| v.parse::<i64>().ok()).filter(|v| (1..=100).contains(v)).unwrap_or(7),
         "backup_last_run_at": map.get("backup_last_run_at")
             .and_then(|v| v.parse::<i64>().ok()).unwrap_or(0),
+        "maintenance_last_run_at": map.get("maintenance_last_run_at")
+            .and_then(|v| v.parse::<i64>().ok()).unwrap_or(0),
         "backup_encryption_configured": crate::secrets::backup_encryption_configured(),
         "secret_encryption_configured": crate::secrets::secret_encryption_configured(),
         "data_retention_days": map.get("data_retention_days")
@@ -544,13 +608,27 @@ pub async fn update_settings(
     ] {
         if let Some(port) = port { port_updates.push((proto, port)); }
     }
-    // AWG/WG UDP port collision via the generic ports map: same
-    // rejection as PUT /api/protocols/wireguard.
-    if let Some((_, wg_port)) = port_updates.iter().find(|(p, _)| *p == "wireguard") {
-        let cur = protocol_settings(&get_all(&pool).await, "wireguard");
-        if cur.awg_enabled && cur.awg_port == *wg_port {
+    // AWG/WG/Hysteria2 UDP port collisions via the generic ports
+    // map: same rejection as PUT /api/protocols/{protocol}. Only
+    // UDP listeners collide; equal TCP ports are fine.
+    {
+        let map = get_all(&pool).await;
+        let wg = protocol_settings(&map, "wireguard");
+        let hy2 = protocol_settings(&map, "hysteria2");
+        let new_port = |name: &str, cur: i64| port_updates.iter()
+            .find(|(p, _)| *p == name).map(|(_, v)| *v).unwrap_or(cur);
+        let eff_wg = new_port("wireguard", wg.port);
+        let eff_hy2 = new_port("hysteria2", hy2.port);
+        if wg.awg_enabled && wg.awg_port == eff_wg {
             return Err(ApiError::bad(format!(
-                "wireguard port {wg_port} collides with awg_port;                  set a distinct awg_port")));
+                "wireguard port {eff_wg} collides with awg_port; \
+                 set a distinct awg_port")));
+        }
+        if hy2.enabled {
+            if let Some(msg) = crate::protocols::hysteria2_udp_collision(
+                eff_hy2, wg.enabled, eff_wg, wg.awg_enabled, wg.awg_port) {
+                return Err(ApiError::bad(msg));
+            }
         }
     }
     for (proto, port) in port_updates {

@@ -197,7 +197,7 @@ async fn user_crud_bulk_search_extend_volume() {
     let r = call(&t.app, "POST", &format!("/api/users/{alice}/enable"), None, c, s).await;
     assert_eq!(r.body["status"], "active");
     let r = call(&t.app, "GET", &format!("/api/users/{alice}"), None, c, None).await;
-    assert_eq!(r.body["protocols"].as_array().unwrap().len(), 7);
+    assert_eq!(r.body["protocols"].as_array().unwrap().len(), 8);
     assert_eq!(r.body["subscription"]["exists"], true);
 
     // Links for the 6 enabled link-based protocols (Sudoku is
@@ -312,9 +312,9 @@ async fn protocols_settings_dashboard_backup_restore() {
     call(&t.app, "POST", "/api/users", Some(json!({"username": "erin", "days": 5})), c, s).await;
     call(&t.app, "POST", "/api/users", Some(json!({"username": "frank"})), c, s).await;
 
-    // Protocol list (7 incl. experimental Sudoku) + server configs
+    // Protocol list (8 incl. gated Sudoku + Hysteria2) + server configs
     let r = call(&t.app, "GET", "/api/protocols", None, c, None).await;
-    assert_eq!(r.body["items"].as_array().unwrap().len(), 7);
+    assert_eq!(r.body["items"].as_array().unwrap().len(), 8);
     for proto in ["vless", "vmess", "trojan", "shadowsocks", "wireguard", "mtproto"] {
         let r = call(&t.app, "GET", &format!("/api/protocols/{proto}/server-config"), None, c, None).await;
         assert_eq!(r.status, StatusCode::OK, "{proto}: {}", r.text);
@@ -507,7 +507,7 @@ async fn healthz_and_frontend_aliases() {
     assert!(r.body["tx_bytes"].as_u64().is_some());
     assert!(r.body["system"]["memory_total_bytes"].as_u64().unwrap() > 0);
     let services = r.body["services"].as_array().unwrap();
-    assert_eq!(services.len(), 7);
+    assert_eq!(services.len(), 8);
     assert_eq!(services[0]["name"], "vless");
     assert_eq!(services[0]["status"], "enabled");
 
@@ -656,8 +656,8 @@ async fn dashboard_frontend_shape_and_alerts() {
     assert!(r.body["system"]["cpu_percent"].is_number());
     assert!(r.body["system"]["memory_total_bytes"].as_u64().unwrap() > 0);
     assert!(r.body["system"]["disk_total_bytes"].as_u64().unwrap() > 0);
-    assert_eq!(r.body["services"].as_array().unwrap().len(), 7);
-    assert_eq!(r.body["protocols"].as_array().unwrap().len(), 7);
+    assert_eq!(r.body["services"].as_array().unwrap().len(), 8);
+    assert_eq!(r.body["protocols"].as_array().unwrap().len(), 8);
     assert_eq!(r.body["services"][0]["name"], "vless");
     assert_eq!(r.body["services"][0]["enabled"], true);
 
@@ -752,7 +752,7 @@ async fn user_create_frontend_aliases() {
     // Detail: configs + activity in frontend shape.
     let r = call(&t.app, "GET", &format!("/api/users/{gina}"), None, c, None).await;
     let configs = r.body["configs"].as_array().unwrap();
-    assert_eq!(configs.len(), 7);
+    assert_eq!(configs.len(), 8);
     let vless_cfg = configs.iter().find(|x| x["protocol"] == "vless").unwrap();
     assert!(vless_cfg["config"].as_str().unwrap().starts_with("vless://"));
     assert_eq!(vless_cfg["status"], "enabled");
@@ -936,6 +936,7 @@ async fn subscription_page_negotiation_and_geo_naming() {
     assert!(decoded.contains("vless://"), "{decoded}");
     // Unknown geo until detected: 🌐 Unknown | VLESS, percent-encoded.
     assert!(decoded.contains("%F0%9F%8C%90%20Unknown%20%7C%20VLESS"), "{decoded}");
+    // Hysteria2 gated: default off + unverified, no link issued.
     assert!(!decoded.contains("hysteria2://"), "{decoded}");
     // WG link must carry allowedips or clients import a routeless peer.
     let wg = decoded.lines().find(|l| l.starts_with("wireguard://")).unwrap();
@@ -1030,7 +1031,7 @@ async fn health_check_shape_and_auth() {
     assert_eq!(r.body["test_type"], "tcp_connect");
     assert_eq!(r.body["timeout_seconds"], 3);
     let items = r.body["items"].as_array().unwrap();
-    assert_eq!(items.len(), 7);
+    assert_eq!(items.len(), 8);
     for item in items {
         // UDP protocols must not be TCP-probed (false offline).
         if matches!(item["protocol"].as_str(), Some("wireguard")) {
@@ -1053,7 +1054,11 @@ async fn health_check_shape_and_auth() {
     let r = call(&t.app, "GET", "/api/protocols/diagnostics", None, c, None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     let ditems = r.body["items"].as_array().unwrap();
-    assert_eq!(ditems.len(), 7);
+    assert_eq!(ditems.len(), 8);
+    let hy2diag = ditems.iter().find(|i| i["protocol"] == "hysteria2").unwrap();
+    assert_eq!(hy2diag["enabled"], false);
+    assert_eq!(hy2diag["hysteria2_verified"], false);
+    assert_eq!(hy2diag["experimental"], true);
     let hy2 = ditems.iter().find(|i| i["protocol"] == "wireguard").unwrap();
     assert!(hy2["last_checked"].as_i64().unwrap() > 0);
     assert_eq!(hy2["test_type"], "udp_icmp");
@@ -1105,7 +1110,8 @@ async fn inbounds_crud_config_and_sub_links() {
     let r = call(&t.app, "POST", "/api/inbounds",
         Some(json!({"protocol": "hysteria2"})), c, s).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
-    // Sub carries xhttp + reality + ss, no hysteria2
+    // Sub carries xhttp + reality + ss; hysteria2 stays gated
+    // (default off/unverified) and is not inbound CRUD (above).
     let r = call_accept(&t.app, &format!("/sub/{token}"), "*/*").await;
     let decoded = String::from_utf8(B64.decode(r.text.trim()).unwrap()).unwrap();
     assert!(decoded.contains("type=xhttp") && decoded.contains("mode=auto"), "{decoded}");
@@ -2393,8 +2399,18 @@ async fn mtproto_shared_secret_and_sponsor_channel() {
     let cfg = &r.body["config"];
     assert_eq!(cfg["engine"], "telemt");
     assert_eq!(cfg["sponsor_active"], true);
+    // Split: direct instance prepared, so the legacy adtag is scoped
+    // to the default user instead of the global ad_tag.
+    assert_eq!(cfg["mtproto_split"], true);
     assert!(cfg["telemt_config_toml"].as_str().unwrap()
-        .contains(&format!("ad_tag = \"{}\"", "ab".repeat(16))), "{cfg}");
+        .contains(&format!("default = \"{}\"", "ab".repeat(16))), "{cfg}");
+    let direct_toml = cfg["telemt_direct_config_toml"].as_str().unwrap();
+    assert!(direct_toml.contains("use_middle_proxy = false"), "{direct_toml}");
+    assert!(!direct_toml.contains("ad_tag"), "{direct_toml}");
+    assert!(direct_toml.contains("port = 10005"), "{direct_toml}");
+    assert_eq!(cfg["direct_sni"], "www.google.com");
+    assert_eq!(r.body["telemt_direct_config_toml"],
+               cfg["telemt_direct_config_toml"]);
     assert!(cfg["telemt_config_toml"].as_str().unwrap()
         .contains("use_middle_proxy = true"), "{cfg}");
     assert!(cfg["secret"].as_str().unwrap().starts_with("ee"));
@@ -2479,7 +2495,11 @@ async fn sponsor_channels_multi_assign_rotate_delete() {
     assert!(link_secret(&r.body).contains(&ch_secret), "{}", r.text);
     let r = call(&t.app, "GET", &format!("/api/users/{}/links", ids[1]),
         None, c, None).await;
-    assert_eq!(link_secret(&r.body), default_secret);
+    // Non-assigned user: same shared bare secret, direct-instance SNI.
+    let direct_form = format!("ee{}{}", &default_secret[2..34],
+        "www.google.com".bytes().map(|b| format!("{b:02x}"))
+            .collect::<String>());
+    assert_eq!(link_secret(&r.body), direct_form);
     // Server config carries both groups + per-group tag.
     let r = call(&t.app, "GET", "/api/protocols/mtproto/server-config",
         None, c, None).await;
@@ -2530,6 +2550,12 @@ async fn sponsor_channels_multi_assign_rotate_delete() {
     let r = call(&t.app, "GET", &format!("/api/users/{}/links", ids[0]),
         None, c, None).await;
     assert_eq!(link_secret(&r.body), default_secret);
+    // No sponsor active: no direct instance config (single core).
+    let r = call(&t.app, "GET", "/api/protocols/mtproto/server-config",
+        None, c, None).await;
+    assert_eq!(r.body["config"]["mtproto_split"], false);
+    assert!(r.body["config"]["telemt_direct_config_toml"].is_null());
+    assert!(r.body["telemt_direct_config_toml"].is_null());
 }
 
 
@@ -2637,10 +2663,45 @@ async fn sponsor_opt_out_legacy_shared_secret_gets_direct_secret() {
     assert!(toml.contains(&format!("default = \"{}\"", "ab".repeat(16))),
         "{toml}");
     assert!(!toml.contains(&format!("direct = \"{}\"", "ab".repeat(16))));
+    // Direct link carries the direct SNI; direct instance config
+    // serves the same secret direct-DC with no ad tags.
+    let direct_sni_hex: String = "www.google.com".bytes()
+        .map(|b| format!("{b:02x}")).collect();
+    assert!(direct_link.ends_with(&direct_sni_hex), "{direct_link}");
+    let dtoml = r.body["config"]["telemt_direct_config_toml"]
+        .as_str().unwrap().to_string();
+    assert!(dtoml.contains(&format!("direct = \"{direct_bare}\"")), "{dtoml}");
+    assert!(dtoml.contains("use_middle_proxy = false"), "{dtoml}");
+    assert!(!dtoml.contains("ad_tag"), "{dtoml}");
     // Stable across refreshes (stored, not regenerated per link).
     let r = call(&t.app, "GET", &format!("/api/users/{off_id}/links"),
         None, c, None).await;
     assert_eq!(link_secret(&r.body), direct_link);
+}
+
+#[tokio::test]
+async fn mtproto_stats_admin_only_graceful_unavailable() {
+    // No telemt core in tests: point the API base at a closed
+    // loopback port; endpoint must report unavailable, never numbers.
+    std::env::set_var("VIREON_TELEMT_API_URL", "http://127.0.0.1:9");
+    std::env::set_var("VIREON_TELEMT_DIRECT_API_URL", "http://127.0.0.1:9");
+    let t = test_app().await;
+    let r = call(&t.app, "GET", "/api/sponsor-channels/mtproto-stats",
+        None, None, None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.text);
+    let (cookie, _csrf) = setup_admin(&t.app).await;
+    let r = call(&t.app, "GET", "/api/sponsor-channels/mtproto-stats",
+        None, Some(cookie.as_str()), None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["available"], false);
+    assert_eq!(r.body["group_counted_only"], true);
+    assert_eq!(r.body["per_user_volume_counted"], false);
+    assert_eq!(r.body["disable_expiry_revokes_mtproto"], false);
+    assert_eq!(r.body["instances"]["sponsor"]["available"], false);
+    assert!(r.body["instances"]["sponsor"]["groups"]
+        .as_array().unwrap().is_empty());
+    std::env::remove_var("VIREON_TELEMT_API_URL");
+    std::env::remove_var("VIREON_TELEMT_DIRECT_API_URL");
 }
 
 #[tokio::test]
@@ -3197,4 +3258,174 @@ async fn agent_report_idempotency_and_structured_logs() {
     assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.text);
     let r = call(&t.app, "GET", "/api/users?search=noaudit", None, c, None).await;
     assert_eq!(r.body["total"], 0, "mutation rolled back without audit");
+}
+
+#[tokio::test]
+async fn hysteria2_gated_backfill_collision_core_and_subscription() {
+    let t = test_app().await;
+    let (cookie, csrf) = setup_admin(&t.app).await;
+    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "hyuser", "days": 30})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let uid = r.body["id"].as_i64().unwrap();
+    let token = r.body["subscription_token"].as_str().unwrap().to_string();
+    // New-user defaults exclude gated hysteria2 (and sudoku).
+    let protos: Vec<&str> = r.body["protocols"].as_array().unwrap()
+        .iter().filter_map(|v| v.as_str()).collect();
+    assert!(!protos.contains(&"hysteria2"), "{protos:?}");
+    assert!(!protos.contains(&"sudoku"), "{protos:?}");
+
+    // Listed, default OFF + unverified + experimental, udp/tls.
+    let r = call(&t.app, "GET", "/api/protocols", None, c, None).await;
+    let hy2 = r.body["items"].as_array().unwrap().iter()
+        .find(|i| i["id"] == "hysteria2").expect("hysteria2 listed").clone();
+    assert_eq!(hy2["enabled"], false);
+    assert_eq!(hy2["settings"]["hysteria2_verified"], false);
+    assert_eq!(hy2["settings"]["experimental"], true);
+    assert_eq!(hy2["settings"]["transport"], "udp");
+    assert_eq!(hy2["settings"]["security"], "tls");
+
+    // Allowlist: udp/tls only.
+    for body in [json!({"settings": {"transport": "ws"}}),
+                 json!({"settings": {"transport": "tcp"}}),
+                 json!({"settings": {"security": "none"}}),
+                 json!({"settings": {"security": "reality"}})] {
+        let r = call(&t.app, "PUT", "/api/protocols/hysteria2",
+            Some(body), c, s).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    }
+    let r = call(&t.app, "PUT", "/api/protocols/hysteria2",
+        Some(json!({"settings": {"transport": "udp", "security": "tls"}})),
+        c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+
+    // UDP collision vs WireGuard (51820) rejected; equal TCP port
+    // (MTProto 8446) allowed.
+    let r = call(&t.app, "PUT", "/api/protocols/hysteria2",
+        Some(json!({"enabled": true, "settings": {"port": 51820}})), c, s).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    assert!(r.text.contains("wireguard"), "{}", r.text);
+    let r = call(&t.app, "PUT", "/api/protocols/hysteria2",
+        Some(json!({"enabled": true, "settings": {"port": 8446}})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["enabled"], true);
+    assert_eq!(r.body["settings"]["hysteria2_verified"], false);
+
+    // Backfill on enable: row exists, disabled (opt-in per user).
+    let r = call(&t.app, "GET", &format!("/api/users/{uid}"), None, c, None).await;
+    let row = r.body["protocols"].as_array().unwrap().iter()
+        .find(|p| p["protocol"] == "hysteria2").expect("backfilled row").clone();
+    assert_eq!(row["enabled"], false);
+
+    // Core config: inbound present when enabled, no users yet,
+    // stats inbound included; generic cert defaults.
+    let r = call(&t.app, "GET", "/api/inbounds/config?engine=singbox",
+        None, c, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let inb = r.body["config"]["inbounds"].as_array().unwrap().iter()
+        .find(|i| i["tag"] == "hysteria2-in").expect("hy2 inbound").clone();
+    assert_eq!(inb["type"], "hysteria2");
+    assert_eq!(inb["listen_port"], 8446);
+    assert_eq!(inb["users"].as_array().unwrap().len(), 0);
+    assert_eq!(inb["tls"]["certificate_path"], "/etc/vireon/cert.pem");
+    assert_eq!(inb["tls"]["key_path"], "/etc/vireon/key.pem");
+    assert!(r.body["config"]["experimental"]["v2ray_api"]["stats"]["inbounds"]
+        .as_array().unwrap().iter().any(|v| v == "hysteria2-in"));
+
+    // AWG UDP collision from the WireGuard side is rejected too.
+    let r = call(&t.app, "PUT", "/api/protocols/wireguard",
+        Some(json!({"settings": {"awg_enabled": true, "awg_port": 8446}})),
+        c, s).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    assert!(r.text.contains("amneziawg"), "{}", r.text);
+
+    // Admin opts the user in; subscription still withholds the
+    // link in every format until verified.
+    let r = call(&t.app, "PUT", &format!("/api/users/{uid}"),
+        Some(json!({"protocols": ["vless", "vmess", "trojan",
+            "shadowsocks", "hysteria2", "wireguard", "mtproto"]})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = call_accept(&t.app, &format!("/sub/{token}"), "*/*").await;
+    let decoded = String::from_utf8(B64.decode(r.text.trim()).unwrap()).unwrap();
+    assert!(!decoded.contains("hysteria2://"),
+        "unverified hy2 leaked: {decoded}");
+    let r = call_accept(&t.app, &format!("/sub/{token}?format=clash"), "*/*").await;
+    assert!(!r.text.contains("hysteria2"), "unverified hy2 in clash: {}", r.text);
+    let r = call_accept(&t.app, &format!("/sub/{token}?format=singbox"), "*/*").await;
+    assert!(!r.text.contains("hysteria2"), "unverified hy2 in singbox: {}", r.text);
+    let r = call_accept(&t.app, &format!("/sub/{token}"), "text/html").await;
+    assert!(!r.text.contains("hysteria2://"), "unverified hy2 on page");
+
+    // Core now carries the active user (phone-testable pre-verify).
+    let r = call(&t.app, "GET", "/api/inbounds/config?engine=singbox",
+        None, c, None).await;
+    let inb = r.body["config"]["inbounds"].as_array().unwrap().iter()
+        .find(|i| i["tag"] == "hysteria2-in").unwrap().clone();
+    assert_eq!(inb["users"].as_array().unwrap().len(), 1);
+    assert_eq!(inb["users"][0]["name"], "hyuser");
+    assert!(!inb["users"][0]["password"].as_str().unwrap().is_empty());
+    assert!(r.body["config"]["experimental"]["v2ray_api"]["stats"]["users"]
+        .as_array().unwrap().iter().any(|v| v == "hyuser"));
+
+    // Configure cert paths/pin/obfs/rates and verify: links flow.
+    let pin = "ab".repeat(32);
+    let r = call(&t.app, "PUT", "/api/protocols/hysteria2",
+        Some(json!({"settings": {
+            "sni": "example.org", "insecure": true,
+            "pinned_ca256": pin, "obfs_password": "obfspw",
+            "up_mbps": 50, "down_mbps": 100,
+            "cert_path": "/opt/vireon-test/tls/cert.pem",
+            "key_path": "/opt/vireon-test/tls/key.pem",
+            "hysteria2_verified": true}})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["settings"]["hysteria2_verified"], true);
+    assert_eq!(r.body["settings"]["cert_path"], "/opt/vireon-test/tls/cert.pem");
+
+    let r = call_accept(&t.app, &format!("/sub/{token}"), "*/*").await;
+    let decoded = String::from_utf8(B64.decode(r.text.trim()).unwrap()).unwrap();
+    let link = decoded.lines().find(|l| l.starts_with("hysteria2://"))
+        .expect("verified hy2 link");
+    for needle in ["@example.com:8446", "sni=example.org", "insecure=1",
+                   "alpn=h3", "obfs=salamander", "obfs-password=obfspw",
+                   "upmbps=50", "downmbps=100"] {
+        assert!(link.contains(needle), "link missing {needle}: {link}");
+    }
+    assert!(link.contains(&format!("pinnedCA256={pin}")), "{link}");
+    vireon::protocols::validate_link("hysteria2", link).unwrap();
+    let r = call_accept(&t.app, &format!("/sub/{token}?format=clash"), "*/*").await;
+    for needle in ["type: hysteria2", "skip-cert-verify: true",
+                   "obfs: salamander", "up: \"50 Mbps\""] {
+        assert!(r.text.contains(needle), "clash missing {needle}: {}", r.text);
+    }
+    assert!(r.text.contains(&format!("fingerprint: \"{pin}\"")), "{}", r.text);
+    let r = call_accept(&t.app, &format!("/sub/{token}?format=singbox"), "*/*").await;
+    assert!(r.text.contains("\"type\":\"hysteria2\""), "{}", r.text);
+    assert!(!r.text.contains(&pin), "pin invented in singbox: {}", r.text);
+    let r = call_accept(&t.app, &format!("/sub/{token}"), "text/html").await;
+    assert!(r.text.contains("hysteria2://"), "verified hy2 on page");
+
+    // Core config picks up cert paths + obfs + rates.
+    let r = call(&t.app, "GET", "/api/inbounds/config?engine=singbox",
+        None, c, None).await;
+    let inb = r.body["config"]["inbounds"].as_array().unwrap().iter()
+        .find(|i| i["tag"] == "hysteria2-in").unwrap().clone();
+    assert_eq!(inb["tls"]["certificate_path"], "/opt/vireon-test/tls/cert.pem");
+    assert_eq!(inb["tls"]["key_path"], "/opt/vireon-test/tls/key.pem");
+    assert_eq!(inb["tls"]["server_name"], "example.org");
+    assert_eq!(inb["obfs"]["type"], "salamander");
+    assert_eq!(inb["up_mbps"], 50);
+    assert_eq!(inb["down_mbps"], 100);
+
+    // Disabling removes the inbound and the links again.
+    let r = call(&t.app, "PUT", "/api/protocols/hysteria2",
+        Some(json!({"enabled": false})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = call(&t.app, "GET", "/api/inbounds/config?engine=singbox",
+        None, c, None).await;
+    assert!(!r.body["config"]["inbounds"].as_array().unwrap().iter()
+        .any(|i| i["tag"] == "hysteria2-in"), "disabled hy2 in core");
+    let r = call_accept(&t.app, &format!("/sub/{token}"), "*/*").await;
+    let decoded = String::from_utf8(B64.decode(r.text.trim()).unwrap()).unwrap();
+    assert!(!decoded.contains("hysteria2://"), "disabled hy2 leaked");
 }

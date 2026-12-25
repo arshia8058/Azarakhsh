@@ -123,11 +123,11 @@ curl http://127.0.0.1:18080/healthz   # باید ok برگردد
 رمز مدیر را در فایل با دسترسی 600 نگه دارید و در چت/لاگ چاپ نکنید.
 
 4. هسته‌ها را جدا نصب کنید (پنل هسته نصب نمی‌کند): **sing-box** برای
-   VLESS/VMess/Trojan/Shadowsocks/WireGuard و **mtg** برای پروکسی
-   تلگرام. کانفیگ sing-box را از پنل (بخش اینباندها/پروتکل‌ها) بگیرید
+   VLESS/VMess/Trojan/Shadowsocks/WireGuard/Hysteria2 و **telemt** برای
+   پروکسی تلگرام (هسته MTProto همین telemt است). کانفیگ sing-box را از پنل (بخش اینباندها/پروتکل‌ها) بگیرید
    و با `sing-box check` اعتبارسنجی کنید.
 5. nginx: یک لایه stream روی پورت اصلی TCP (مسیریابی SNI: دامنه
-   FakeTLS پروکسی تلگرام به mtg، بقیه به HTTP داخلی) و یک لایه HTTP
+   FakeTLS پروکسی تلگرام به telemt، بقیه به HTTP داخلی) و یک لایه HTTP
    داخلی که مسیرهای WebSocket هر پروتکل (`/vireon-vless` و…) را به
    اینباند محلی sing-box و بقیه را به پنل (18080) می‌رساند. مسیر
    `/sub/` حتماً باید به خود AZARAKHSH برسد، نه فایل استاتیک.
@@ -142,7 +142,7 @@ curl http://127.0.0.1:18080/healthz   # باید ok برگردد
 | MTProto (پروکسی تلگرام) | پورت اصلی TCP + مسیریابی SNI | ✅ کار می‌کند |
 | Shadowsocks | UDP پورت اصلی + TCP از راه WebSocket bridge | ✅ روی سرور تست شده |
 | WireGuard | UDP پورت دوم (مستقیم، بدون دمux) | ⚠️ سرور سالم است؛ بعضی اینترنت‌های ایران UDP پورت‌های بالا را می‌بندند و فقط با VPN دیگر پینگ می‌دهد |
-| Hysteria2 | — | ❌ به درخواست صاحب پروژه از پنل حذف شده |
+| Hysteria2 | UDP پورت 25167 (همان شماره MTProto روی TCP اشکالی ندارد) | ⚠️ برگشته ولی **قفل‌دار (gated)**: پیش‌فرض خاموش و تأییدنشده؛ تا تست واقعی روی گوشی و تیک «تأیید شده» هیچ لینکی در اشتراک نمی‌آید — هنوز کارکردش روی گوشی ثابت نشده |
 
 نکته‌های مهم:
 
@@ -153,15 +153,48 @@ curl http://127.0.0.1:18080/healthz   # باید ok برگردد
   هرکس خواست از همان‌جا عوض می‌کند. کانفیگ هسته را از
   `GET /api/inbounds/config?engine=singbox` (یا `engine=xray` برای
   xhttp) بگیرید.
-- **WireGuard:** شبکه داخلی `10.66.0.0/16` و آدرس سرور `10.66.0.1`
-  است؛ زیرشبکه endpoint هسته باید دقیقاً همین باشد. فایل `.conf`
-  آماده از صفحه اشتراک کاربر دانلود می‌شود. اگر روی اینترنت مستقیم
-  پینگ نداد ولی با VPN دیگر داد، مشکل فیلتر UDP همان اینترنت است، نه
-  سرور.
-- **MTProto:** سکرت FakeTLS و دامنه SNI در mtg و پنل باید دقیقاً یکی
-  باشند؛ لینک آماده از صفحه اشتراک کپی می‌شود.
+- **WireGuard/AmneziaWG:** شبکه داخلی `10.66.0.0/16` و آدرس سرور
+  `10.66.0.1` است؛ زیرشبکه endpoint هسته باید دقیقاً همین باشد.
+  endpoint لینک‌ها از هاست اختصاصی پروتکل، وگرنه دامنه front، وگرنه
+  هاست عمومی می‌آید (دامنه HTTPS پنل UDP رد نمی‌کند؛ بخش تشخیص پنل
+  اگر endpoint اشتباه باشد هشدار می‌دهد). فایل `.conf` آماده
+  (WireGuard و AmneziaWG) از صفحه اشتراک کاربر و جزئیات کاربر در پنل
+  دانلود می‌شود. پروکسی AmneziaWG حالا لاگ جلسه/آمار دوره‌ای دارد
+  (فقط اندازه/جهت/شمارش، بدون کلید و IP کاربر) و لیست peer را با
+  تغییر فایل conf دوباره می‌خواند. اگر روی اینترنت مستقیم پینگ نداد
+  ولی با VPN دیگر داد، مشکل فیلتر UDP همان اینترنت است، نه سرور.
+  مصرف و آنلاین‌بودن WG/AWG در حجم کاربر حساب نمی‌شود؛ سقف حجم از
+  این مسیر قابل دورزدن است.
+- **MTProto (telemt، دو نمونه جدا):** وقتی کانال اسپانسری فعال است،
+  دو نمونه telemt پشت همان پورت اصلی کار می‌کنند و nginx stream با
+  SNI آن‌ها را جدا می‌کند: نمونه اسپانسر (مسیر سرورهای میانی تلگرام،
+  کانال نمایش داده می‌شود، کندتر) و نمونه مستقیم `telemt-direct.toml`
+  (اتصال مستقیم، سریع، بدون کانال) برای کاربرانی که تیک اسپانسرشان
+  خاموش است. کاربر بدون اسپانسر بعد از دیپلوی باید اشتراکش را تازه
+  کند تا لینک مستقیم را بگیرد؛ لینک قبلی تا آن موقع از مسیر اسپانسر
+  کار می‌کند. سکرت FakeTLS و SNI هر نمونه در telemt و پنل باید دقیقاً
+  یکی باشند. آمار پروکسی فقط گروهی است؛ مصرف MTProto در حجم کاربر
+  حساب نمی‌شود و غیرفعال/منقضی‌کردن کاربر دسترسی پروکسی تلگرامش را
+  قطع نمی‌کند (سکرت بین گروه مشترک است). این چیدمان هنوز روی هاست
+  زنده و گوشی واقعی ثابت نشده — چک‌لیست دیپلوی پایین را اجرا کنید.
 - کانفیگی که روی این هاست کار نمی‌کند را در ساب‌لینک نگذارید؛ کاربر
   کانفیگ خراب می‌بیند و گیج می‌شود.
+- **Hysteria2 (قفل‌دار، هنوز تأیید نشده):** روی Altare پورتش را
+  **25167** بگذارید (UDP آن آزاد است؛ MTProto روی TCP همان شماره
+  مشکلی ندارد، ولی با پورت UDP وایرگارد/AmneziaWG نباید یکی شود —
+  پنل خودش جلویش را می‌گیرد). گواهی خودامضا را یک‌بار با
+  `scripts/hysteria2_cert.py --sni <دامنه> --cert /opt/vireon-test/tls/cert.pem --key /opt/vireon-test/tls/key.pem`
+  بسازید (دوباره اجرا کردنش گواهی را عوض نمی‌کند) و خروجی
+  `pinnedCA256=...` را در کارت Hysteria2 پنل بگذارید؛ مسیر گواهی/کلید
+  را هم همان `/opt/vireon-test/tls/...` ست کنید، SNI همان دامنه،
+  رمز obfs (salamander) بگذارید و سرعت بالا/پایین را ۰ نگه دارید
+  (پیش‌فرض BBR). بعد پروتکل را روشن و برای کاربر تست تیکش را بزنید؛
+  لینک هنوز در اشتراک نمی‌آید. اول روی گوشی واقعی تست کنید؛ فقط
+  اگر واقعاً وصل شد و سرعت داشت، تیک «تأیید شده» را بزنید تا لینک
+  برای همه بیاید. قبل از آن هیچ ادعای «کار می‌کند» نکنید. توجه:
+  اگر در دیتابیس قدیمی ردیف `proto_hysteria2_enabled=1` از قبل از
+  حذف ۲۰۲۶-۱۲-۲۰ مانده باشد، موقع دیپلوی چک و خاموشش کنید تا
+  ناخواسته روشن بالا نیاید (تأییدشده پیش‌فرض خاموش می‌ماند).
 
 ## قدم ۶ — دستور شروع (Startup) و ماندگاری
 
@@ -170,7 +203,7 @@ curl http://127.0.0.1:18080/healthz   # باید ok برگردد
 خودکار بالا بیاورد:
 
 1. پروسه SSH آلتار (`altare-sshd`) را بکشد تا پورت اصلی آزاد شود.
-2. وارد محیط proot شود و به‌ترتیب nginx، ‏sing-box، ‏mtg، پل
+2. وارد محیط proot شود و به‌ترتیب nginx، ‏sing-box، ‏telemt (هر دو نمونه اسپانسر و مستقیم)، پل
    Shadowsocks و خود AZARAKHSH را با `nohup` بالا بیاورد.
 3. سلامت را چک کند (`curl 127.0.0.1:18080/healthz`).
 
@@ -203,6 +236,67 @@ curl http://127.0.0.1:18080/healthz   # باید ok برگردد
 5. قبل از اعلام «درست شد»، با کلاینت واقعی و اینترنت مستقیم تست
    کنید؛ پینگ TCP کلاینت سلامت پروتکل UDP را ثابت نمی‌کند.
 
+## چک‌لیست دیپلوی تغییرات اخیر (قبل از ادعای «کار می‌کند»)
+
+این موارد در کد آماده و تست شده‌اند ولی روی هاست زنده/گوشی واقعی
+ثابت نشده‌اند؛ نسخه پنل هم بدون تأیید صاحب اکانت بالا نمی‌رود.
+ترتیب اجرا روی سندباکس (اول بکاپ، بعد هر قدم با بررسی):
+
+1. **Hysteria2 (قفل‌دار):** در دیتابیس ردیف قدیمی
+   `proto_hysteria2_enabled` را چک کنید؛ اگر از قبل از حذف
+   ۲۰۲۶-۱۲-۲۰ مقدار ۱ مانده، خاموشش کنید تا ناخواسته روشن بالا
+   نیاید (`proto_hysteria2_verified` پیش‌فرض خاموش می‌ماند).
+   پورت UDP را **25167** بگذارید (با UDP وایرگارد/AmneziaWG یکی
+   نشود؛ MTProto روی TCP همان شماره اشکالی ندارد). گواهی ماندگار
+   را یک‌بار با `scripts/hysteria2_cert.py` در
+   `/opt/vireon-test/tls/cert.pem` و `key.pem` بسازید، مسیرها و
+   `pinnedCA256` خروجی را در کارت Hysteria2 پنل بگذارید، obfs
+   بگذارید، سرعت‌ها ۰. فقط بعد از تست واقعی روی گوشی تیک
+   «تأیید شده» را بزنید؛ قبل از آن لینکی در اشتراک نمی‌آید.
+2. **MTProto مستقیم/اسپانسر:** نمونه دوم telemt را برای
+   `telemt-direct.toml` در Startup بالا بیاورید (پوشه state/cache
+   جدا، فقط loopback روی پورت مستقیم پنل، پیش‌فرض 10005). در
+   nginx stream هر دو SNI را map کنید (اسپانسر به هسته اسپانسر،
+   مستقیم به 10005، بقیه به front HTTPS داخلی؛ قالب
+   `installer/nginx-front-stream.conf.example`). در env سینک:
+   `VIREON_MTPROTO_CONFIG`، `VIREON_MTPROTO_DIRECT_CONFIG` و
+   دستورهای ری‌استارت/توقف هر دو نمونه
+   (`VIREON_MTPROTO_RESTART_CMD`/`STOP_CMD` و
+   `VIREON_MTPROTO_DIRECT_RESTART_CMD`/`STOP_CMD`) را ست کنید؛
+   بازنویسی پورت front به loopback فقط روی کانفیگ اسپانسر اعمال
+   شود، کانفیگ مستقیم دست نخورد. بعد از سینک، کاربران بدون
+   اسپانسر اشتراک را تازه کنند و سرعت واقعی دانلود تلگرام (نه
+   پینگ نمایشی) روی گوشی سنجیده شود.
+3. **پورت‌های تخصیصی:** `25599` (Sudoku) را به
+   `VIREON_ALLOCATED_PORTS` / تنظیم `allocated_ports` اضافه کنید
+   تا تشخیص پنل درباره پورت‌های باز صادقانه باشد؛ بقیه پورت‌های
+   تخصیصی فعلی هم همان‌جا کامل باشند.
+4. **نگهداری ساعتی و لاگ:** اولین پاس حدود ۶۰ ثانیه بعد از بالا
+   آمدن پنل اجرا می‌شود و بعد ساعتی؛ در لاگ خط
+   `maintenance pass ran_at=... users_disabled=... backup_ran=...
+   backup_reason=...` را ببینید و `maintenance_last_run_at` را در
+   تنظیمات چک کنید. `backup_ran=false backup_reason=disabled`
+   یعنی فقط بکاپ خودکار خاموش است (پیش‌فرض)، نه اینکه نگهداری
+   اجرا نشده. سطح لاگ را روی info نگه دارید (debug فقط موقت برای
+   عیب‌یابی) و برای `vireon.log` چرخش/سقف اندازه بگذارید تا دیسک
+   سندباکس پر نشود.
+5. **هشدارهای سینک و بکاپ:** اگر اسکریپت سینکی WARNING بلند داد
+   ولی exit=0 برگشت، یعنی کانفیگ روی دیسک عوض شده ولی دستور
+   ری‌استارت/توقفش خالی است و هسته قدیمی هنوز با کانفیگ قبلی
+   کار می‌کند؛ env را درست کنید، هشدار را نادیده نگیرید (exit 0
+   عمدی است تا watcher سینک نمیرد). بکاپ‌های `singbox.json`
+   کنار کانفیگ خودکار تا ۱۰ تای آخر نگه داشته می‌شوند.
+6. **پوشه قدیمی OpenVPN:** اگر روی سندباکس پوشه/فایل باقی‌مانده
+   OpenVPN هست، پاک‌کردنش فقط با تأیید صاحب اکانت و بعد از بکاپ
+   انجام شود؛ در کد و کانفیگ فعلی هیچ اثری از OpenVPN نیست و
+   نباید برگردد.
+7. **حدهای صادقانه باقی‌مانده:** مصرف WG/AWG و MTProto در حجم
+   کاربر حساب نمی‌شود (سقف حجم از این مسیرها قابل دورزدن است)،
+   غیرفعال/منقضی‌کردن کاربر دسترسی MTProto او را قطع نمی‌کند،
+   محدودیت سرعت هر کاربر تا وقتی عامل اجرای واقعی‌اش را گزارش
+   ندهد فعال حساب نمی‌شود، و Hysteria2/مسیر مستقیم MTProto تا
+   تست گوشی صاحب اکانت «کار می‌کند» حساب نمی‌شوند.
+
 ## رفع اشکال Altare
 
 - **پنل روی دامنه باز نمی‌شود ولی healthz محلی ok است:** مسیریابی
@@ -232,12 +326,31 @@ header). Proven layout: VLESS/VMess/Trojan over WS/TLS on the domain,
 MTProto via SNI routing on the primary TCP port, Shadowsocks on the
 primary port, WireGuard direct on a second allocation's UDP (some
 Iranian ISPs block high-port UDP — server-healthy but no direct ping).
-Hysteria2 was removed from the panel by owner request. Files persist
+Hysteria2 is back but gated (default off + unverified; no
+subscription link until an admin confirms a real phone test —
+not yet proven working). On Altare set its port to 25167/UDP
+(MTProto TCP on the same number is fine), generate the persistent
+self-signed cert with `scripts/hysteria2_cert.py` under
+`/opt/vireon-test/tls/`, and set cert/key paths + pinnedCA256 in
+the panel. Files persist
 across restarts, processes do not: the Startup Command must kill
-`altare-sshd` and relaunch nginx/sing-box/mtg/AZARAKHSH from local files
+`altare-sshd` and relaunch nginx/sing-box/telemt (sponsor + direct instances)/AZARAKHSH from local files
 only (never an expiring download link), and never delete the live
 binary before a verified replacement exists. Use `bsdtar` for
-extraction inside proot. Full protocol status:
+extraction inside proot. MTProto runs as two telemt instances
+(sponsor middle-proxy + direct) split by FakeTLS SNI in nginx
+stream once a sponsor is active; non-sponsor users refresh their
+subscription for the direct link. WG/AWG and MTProto traffic is
+not counted toward per-user volume, and disabling a user does not
+revoke MTProto access. Hourly maintenance runs ~60s after start,
+then hourly (`maintenance_last_run_at` in settings proves it;
+`backup_ran=false backup_reason=disabled` only means the
+scheduled backup is off). Before claiming any of this works live,
+run the deploy checklist above (legacy Hysteria2 enabled-row
+check, UDP 25167, cert under `/opt/vireon-test/tls`, direct telemt
+startup + nginx SNI map + sync env, `25599` in allocated ports,
+log rotation/info level; old OpenVPN folder cleanup only with
+owner approval). Full protocol status:
 [docs/PROTOCOLS.md](../PROTOCOLS.md).
 
 

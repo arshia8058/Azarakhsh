@@ -1,4 +1,4 @@
-import os, stat, sys, tempfile, unittest
+import contextlib, io, os, stat, sys, tempfile, unittest
 from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import sync_awg
@@ -85,6 +85,31 @@ class SyncAwgTest(unittest.TestCase):
                 sync_awg.apply_awg_config("garbage", dest)
             self.assertFalse(os.path.exists(dest))
 
+
+
+    def test_empty_restart_and_stop_cmd_warn_loudly(self):
+        with tempfile.TemporaryDirectory() as d:
+            dest = os.path.join(d, "awg0.conf")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(
+                    sync_awg.apply_awg_config(CONF, dest), "applied")
+            self.assertIn("WARNING", err.getvalue())
+            self.assertIn("VIREON_AWG_RESTART_CMD", err.getvalue())
+            # Unchanged: silent.
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(
+                    sync_awg.apply_awg_config(CONF, dest), "unchanged")
+            self.assertNotIn("WARNING", err.getvalue())
+            # Disabled removal with no stop/restart cmd: warns,
+            # still removes and reports disabled (exit stays 0).
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(
+                    sync_awg.apply_awg_config("", dest), "disabled")
+            self.assertIn("VIREON_AWG_STOP_CMD", err.getvalue())
+            self.assertFalse(os.path.exists(dest))
 
 if __name__ == "__main__":
     unittest.main()

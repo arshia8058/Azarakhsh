@@ -164,8 +164,11 @@ export default function UserDetail({ id, back, role = 'owner' }: { id: string | 
           </div>
           {text
             ? <><p className="text-xs break-all leading-relaxed text-muted bg-ink/80 border border-lineSoft rounded-xl p-2.5 max-h-28 overflow-y-auto" dir="ltr">{text}</p>
-                <div className="flex gap-2 mt-3"><CopyBtn text={text} small />
-                  <button className={`${btnGhost} !px-2.5 !py-1.5 text-xs`} onClick={() => setQr(text)}>{t('qr')}</button></div></>
+                {proto === 'amneziawg' && <p className="text-xs text-muted leading-relaxed mt-2.5">{t('awgConfHint')}</p>}
+                <div className="flex flex-wrap gap-2 mt-3"><CopyBtn text={text} small />
+                  <button className={`${btnGhost} !px-2.5 !py-1.5 text-xs`} onClick={() => setQr(text)}>{t('qr')}</button>
+                  {proto === 'amneziawg' && subLink &&
+                    <a className={`${btnGhost} !px-2.5 !py-1.5 text-xs inline-flex items-center`} href={`${subLink}/amneziawg.conf`} download>{t('awgConfDownload')}</a>}</div></>
             : <p className="text-muted text-sm">{t('empty')}</p>}
         </div>;
       })}</div>}

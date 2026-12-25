@@ -4,12 +4,35 @@
 //! /api/settings/maintenance`, owner/admin) and run hourly in-process
 //! from `serve` (lightweight: a few indexed queries + at most one
 //! backup copy when due). No external cron/systemd timer required.
+//!
+//! Scheduling contract (do not regress): the FIRST pass runs
+//! `FIRST_PASS_DELAY_SECS` after `serve` starts — promptly after an
+//! upgrade/restart, never gated on the backup interval or on
+//! `backup_last_run_at` — then one pass per `PASS_INTERVAL_SECS`.
+//! Expiry/volume auto-disable runs on EVERY pass, including when the
+//! scheduled backup is disabled (its default) or not due; only the
+//! backup copy itself is gated by `backup_schedule_enabled` +
+//! `backup_interval_hours`. Every completed pass stamps
+//! `maintenance_last_run_at` and logs a one-line summary of the whole
+//! pass, so a disabled backup (`backup_ran=false
+//! backup_reason=disabled backup_last_run_at=0`) can no longer be
+//! misread as "maintenance never ran". A panicking pass is caught by
+//! the supervisor and the hourly loop continues (still one pass per
+//! interval — no retry hammering on weak servers).
 use crate::{audit, auth::AdminCtx, backup, dashboard, now, servers, settings,
             telegram, users, ApiResult, AppState};
 use axum::{extract::State, Extension, Json};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::{Row, SqlitePool};
+
+/// Delay before the first pass after `serve` starts: long enough for
+/// startup/migrations to settle on a weak VPS, short enough that an
+/// upgrade enforces expiry/volume within about a minute instead of
+/// waiting out a backup interval.
+pub const FIRST_PASS_DELAY_SECS: u64 = 60;
+/// Steady-state cadence: one pass per hour.
+pub const PASS_INTERVAL_SECS: u64 = 3600;
 
 /// Pure due-check for the scheduled backup.
 pub fn backup_due(enabled: bool, interval_hours: i64, last_run_at: i64, at: i64) -> bool {
@@ -231,21 +254,72 @@ pub async fn run_maintenance(state: &AppState, force_backup: bool) -> Value {
         .unwrap_or_else(|e| json!({"error": e.1}));
     let warnings = warning_scan(state).await;
     let resources = resource_alerts(state).await;
+    // Stamp every completed pass (even with the backup disabled/not
+    // due) so operators and the settings API can prove enforcement
+    // ran; `backup_last_run_at` alone staying 0 proved nothing.
+    let ran_at = now();
+    let _ = settings::set(&pool, "maintenance_last_run_at", &ran_at.to_string()).await;
     json!({"users_disabled": users_disabled, "backup": backup,
            "cleanup": cleanup, "warnings": warnings,
-           "resources": resources, "ran_at": now()})
+           "resources": resources, "ran_at": ran_at})
 }
 
-/// Hourly in-process loop started by `serve`. First check after a
-/// short delay so startup stays fast; each pass is cheap when nothing
-/// is due. Never runs a proxy/core — panel maintenance only.
+/// One-line summary of a WHOLE pass for the hourly log. The old log
+/// printed only `report["backup"]` under a "maintenance pass" label,
+/// so the default-disabled scheduled backup made every hourly pass
+/// look like maintenance itself never ran (`ran:false`,
+/// `last_run_at:0`, `interval_hours:24` are backup fields).
+pub fn pass_log_line(report: &Value) -> String {
+    let d = &report["users_disabled"];
+    let b = &report["backup"];
+    let backup_reason = b["reason"].as_str()
+        .or_else(|| if b["ran"].as_bool() == Some(true) { Some("ran") } else { None })
+        .unwrap_or("error");
+    format!(
+        "maintenance pass ran_at={} users_disabled={} (expired={} \
+         volume_exceeded={}) backup_ran={} backup_reason={} \
+         backup_last_run_at={} backup_interval_hours={} warnings={}",
+        report["ran_at"].as_i64().unwrap_or(0),
+        d["disabled"].as_i64().unwrap_or(0),
+        d["expired"].as_i64().unwrap_or(0),
+        d["volume_exceeded"].as_i64().unwrap_or(0),
+        b["ran"].as_bool().unwrap_or(false),
+        backup_reason,
+        b["last_run_at"].as_i64().unwrap_or(0),
+        b["interval_hours"].as_i64().unwrap_or(0),
+        report["warnings"]["warnings"].as_array().map(|a| a.len()).unwrap_or(0),
+    )
+}
+
+/// Run one pass in a child task so a panic in any sub-step cannot
+/// kill the hourly loop for the rest of the process lifetime
+/// (previously one panic silently ended expiry/volume enforcement
+/// until the next restart). `Err` carries the join error text.
+pub async fn supervised_pass<F>(pass: F) -> Result<Value, String>
+where
+    F: std::future::Future<Output = Value> + Send + 'static,
+{
+    tokio::spawn(pass).await.map_err(|e| e.to_string())
+}
+
+/// Hourly in-process loop started by `serve`. First pass
+/// `FIRST_PASS_DELAY_SECS` after startup (prompt enforcement after
+/// an upgrade/restart, independent of the backup schedule), then
+/// hourly; each pass is cheap when nothing is due and a panicking
+/// pass is logged and survived, never retried in a tight loop.
+/// Never runs a proxy/core — panel maintenance only.
 pub fn spawn_hourly(state: AppState) {
     tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        tokio::time::sleep(std::time::Duration::from_secs(FIRST_PASS_DELAY_SECS)).await;
         loop {
-            let report = run_maintenance(&state, false).await;
-            tracing::info!("maintenance pass: {}", report["backup"]);
-            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            let pass_state = state.clone();
+            match supervised_pass(async move { run_maintenance(&pass_state, false).await }).await {
+                Ok(report) => tracing::info!("{}", pass_log_line(&report)),
+                Err(e) => tracing::error!(
+                    "maintenance pass failed ({e}); hourly loop continues, \
+                     next pass in {PASS_INTERVAL_SECS}s"),
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(PASS_INTERVAL_SECS)).await;
         }
     });
 }
@@ -320,5 +394,96 @@ mod tests {
         assert!(user_warnings(true, None, 100, 90, at).is_empty());
         assert!(user_warnings(false, Some(at + 86_400), 100, 99, at).is_empty());
         assert_eq!(user_warnings(true, Some(at + 86_400), 100, 99, at).len(), 2);
+    }
+
+    #[test]
+    fn first_pass_is_prompt_not_backup_interval() {
+        // Regression: the first pass after serve/upgrade must not
+        // wait out the 24h backup interval, but also must not fire
+        // during startup on a weak VPS.
+        assert!((10..=300).contains(&FIRST_PASS_DELAY_SECS));
+        assert_eq!(PASS_INTERVAL_SECS, 3600);
+        assert!(FIRST_PASS_DELAY_SECS < PASS_INTERVAL_SECS);
+    }
+
+    #[test]
+    fn pass_log_line_distinguishes_disabled_backup_from_no_pass() {
+        // The live-log shape that was misread as "maintenance never
+        // ran": backup disabled (default), last backup run 0.
+        let report = json!({
+            "ran_at": 1_700_000_000,
+            "users_disabled": {"disabled": 2, "expired": 1, "volume_exceeded": 1},
+            "backup": {"ran": false, "reason": "disabled",
+                       "last_run_at": 0, "interval_hours": 24},
+            "warnings": {"warnings": [], "deduped": 0},
+        });
+        let line = pass_log_line(&report);
+        assert!(line.contains("maintenance pass ran_at=1700000000"), "{line}");
+        assert!(line.contains("users_disabled=2"), "{line}");
+        assert!(line.contains("backup_ran=false"), "{line}");
+        assert!(line.contains("backup_reason=disabled"), "{line}");
+        assert!(line.contains("backup_last_run_at=0"), "{line}");
+    }
+
+    #[tokio::test]
+    async fn supervised_pass_survives_panic() {
+        // One panicking pass must not kill hourly enforcement.
+        let err = supervised_pass(async { panic!("boom") }).await;
+        assert!(err.is_err());
+        let ok = supervised_pass(async { json!({"ran_at": 1}) }).await.unwrap();
+        assert_eq!(ok["ran_at"], 1);
+    }
+
+    #[tokio::test]
+    async fn pass_enforces_and_stamps_even_with_backup_disabled() {
+        // Regression for the live report (interval_hours:24,
+        // last_run_at:0, ran:false every pass): those are BACKUP
+        // fields with the schedule at its disabled default. The
+        // pass itself must still auto-disable expired/volume users
+        // and stamp maintenance_last_run_at as proof it ran.
+        let dir = std::env::temp_dir().join(format!(
+            "vireon-maint-test-{}-{}", std::process::id(), crate::random_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = crate::make_state(dir.join("test.db"), dir.join("backups"))
+            .await.unwrap();
+        let pool = state.pool().await;
+        // Defaults exactly as live: backup schedule off, never run.
+        assert_eq!(settings::get(&pool, "backup_schedule_enabled").await, "0");
+        assert_eq!(settings::get(&pool, "backup_last_run_at").await, "0");
+        let at = now();
+        sqlx::query("INSERT INTO users(username,enabled,expires_at,created_at,updated_at) \
+                     VALUES('expired-user',1,?,?,?)")
+            .bind(at - 10).bind(at).bind(at).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO users(username,enabled,volume_limit_bytes,upload_bytes,\
+                     created_at,updated_at) VALUES('volume-user',1,100,100,?,?)")
+            .bind(at).bind(at).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO users(username,enabled,expires_at,created_at,updated_at) \
+                     VALUES('active-user',1,?,?,?)")
+            .bind(at + 86_400).bind(at).bind(at).execute(&pool).await.unwrap();
+
+        let report = run_maintenance(&state, false).await;
+        assert_eq!(report["backup"]["ran"], false);
+        assert_eq!(report["backup"]["reason"], "disabled");
+        assert_eq!(report["users_disabled"]["disabled"], 2);
+        assert_eq!(report["users_disabled"]["expired"], 1);
+        assert_eq!(report["users_disabled"]["volume_exceeded"], 1);
+        let enabled: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT username,enabled FROM users ORDER BY username")
+            .fetch_all(&pool).await.unwrap();
+        assert_eq!(enabled, vec![
+            ("active-user".to_string(), 1),
+            ("expired-user".to_string(), 0),
+            ("volume-user".to_string(), 0),
+        ]);
+        // Proof-of-pass stamp set; backup stamp honestly untouched.
+        let stamp: i64 = settings::get(&pool, "maintenance_last_run_at").await
+            .parse().unwrap_or(0);
+        assert!(stamp >= at, "maintenance_last_run_at={stamp} at={at}");
+        assert_eq!(report["ran_at"].as_i64().unwrap(), stamp);
+        assert_eq!(settings::get(&pool, "backup_last_run_at").await, "0");
+        // Idempotent: a second pass disables nobody new.
+        let report2 = run_maintenance(&state, false).await;
+        assert_eq!(report2["users_disabled"]["disabled"], 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,4 +1,4 @@
-import json, os, stat, sys, tempfile, unittest
+import contextlib, io, json, os, stat, sys, tempfile, unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import sync_inbounds as s
 
@@ -136,6 +136,71 @@ class SyncTest(unittest.TestCase):
             path = os.path.join(d, "singbox.json")
             with s.file_lock(path):
                 self.assertTrue(os.path.exists(path + ".lock"))
+
+
+    def test_prune_backups_keeps_newest_10(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "singbox.json")
+            with open(path, "w") as f:
+                f.write("{}")
+            names = []
+            for i in range(15):
+                name = f"singbox.json.bak-{i:02d}"
+                names.append(name)
+                p = os.path.join(d, name)
+                with open(p, "w") as f:
+                    f.write("{}")
+                os.utime(p, (1000 + i, 1000 + i))
+            # Other backup shapes count too; unrelated files, the
+            # lock and symlinks never do.
+            for name in ("singbox.json.backup", "other.json.bak",
+                         "singbox.json.lock", "notes.txt"):
+                p = os.path.join(d, name)
+                with open(p, "w") as f:
+                    f.write("x")
+                os.utime(p, (500, 500))
+            os.symlink(path, os.path.join(d, "singbox.json.bak-link"))
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                removed = s.prune_config_backups(path, keep=10)
+            # 16 backups (15 .bak-NN + .backup), keep newest 10.
+            self.assertEqual(removed, 6)
+            left = sorted(n for n in os.listdir(d)
+                          if n.startswith("singbox.json.bak-"))
+            self.assertEqual(left, names[-10:] + ["singbox.json.bak-link"])
+            for name in ("singbox.json", "singbox.json.lock",
+                         "other.json.bak", "notes.txt"):
+                self.assertTrue(os.path.exists(os.path.join(d, name)),
+                                name)
+            self.assertIn("pruned 6", err.getvalue())
+            # Second run: nothing left to prune.
+            self.assertEqual(s.prune_config_backups(path, keep=10), 0)
+
+    def test_changed_without_restart_cmd_warns_loudly(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "singbox.json")
+            merged = s.merge_config(PANEL, {})
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(s.install_config(merged, path),
+                                 "applied")
+            self.assertIn("WARNING", err.getvalue())
+            self.assertIn("VIREON_SINGBOX_RESTART_CMD", err.getvalue())
+            self.assertIn("NOT live", err.getvalue())
+            # Unchanged: no warning. Changed with a command: none.
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(s.install_config(merged, path),
+                                 "unchanged")
+            self.assertNotIn("WARNING", err.getvalue())
+            newer = json.loads(json.dumps(merged))
+            newer["inbounds"][0]["listen_port"] = 11099
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(
+                    s.install_config(newer, path, restart_cmd="true"),
+                    "applied")
+            self.assertNotIn("WARNING", err.getvalue())
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,6 +10,9 @@ use serde_json::{json, Value};
 use sqlx::{Row, SqlitePool};
 use std::collections::{BTreeSet, HashMap};
 
+// Hysteria2 is deliberately NOT here: it is a gated protocol
+// setting (like WireGuard/MTProto/Sudoku), not inbound CRUD. Its
+// sing-box inbound is emitted by core_config when enabled.
 pub const INBOUND_PROTOCOLS: [&str; 4] = ["vless", "vmess", "trojan", "shadowsocks"];
 pub const TRANSPORTS: [&str; 5] = ["tcp", "ws", "grpc", "httpupgrade", "xhttp"];
 pub const SECURITIES: [&str; 3] = ["none", "tls", "reality"];
@@ -1492,6 +1495,29 @@ pub async fn core_config(State(state): State<crate::AppState>,
                 wg_ps.port, &wg_users, &wg_priv, wg_ps.mtu)
                 .map_err(ApiError::bad)?]
         } else { vec![] };
+        // Hysteria2 (gated): sing-box inbound from protocol
+        // settings, NOT the inbounds table. Emitted only when the
+        // protocol is enabled (verified gate controls subscription
+        // links, not the core: the admin must be able to run the
+        // core for the real phone test before verifying). Active
+        // users only; stats users+inbound included like WG.
+        let hy2_ps = settings::protocol_settings(&map, "hysteria2");
+        if hy2_ps.enabled {
+            let hy2_users = protocols::active_server_users(
+                &pool, "hysteria2", None).await?;
+            for u in &hy2_users {
+                if !stat_users.contains(&u.username) {
+                    stat_users.push(u.username.clone());
+                }
+            }
+            let hy2_inbound = protocols::server_config_with_settings(
+                "hysteria2", hy2_ps.port, &hy2_users, "", Some(&hy2_ps))
+                .map_err(ApiError::bad)?;
+            protocols::validate_server_config("hysteria2", &hy2_inbound)
+                .map_err(ApiError::internal)?;
+            stat_inbounds.push("hysteria2-in".to_string());
+            inbounds.push(hy2_inbound);
+        }
         let clash_secret = secrets::decrypt_secret(
             map.get("clash_secret").map(|s| s.as_str()).unwrap_or(""))
             .unwrap_or_default();

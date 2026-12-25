@@ -34,6 +34,7 @@ may be read as "this protocol works end to end".
 | WireGuard | config generation | validated (unit/structural) | server-healthy; owner ISP filters UDP | No |
 | MTProto | config generation | validated (unit/structural) | E2E on Altare (owner-confirmed) | No |
 | Sudoku (experimental) | official SUDOKU-ASCII/sudoku sidecar config generation | validated (unit/structural) | **not phone-tested yet; links withheld until admin verifies** | No (separate pinned install script) |
+| Hysteria2 (gated) | sing-box inbound via core_config (not inbound CRUD) | validated (unit/structural) | **re-added gated; not phone-tested yet; links withheld until admin verifies** | No |
 
 ## What "validated" means here
 
@@ -123,7 +124,18 @@ healthy (HY2 server-side E2E 179-197ms while the phone client got -1).
   side is free, e.g. the direct-Shadowsocks TCP port). Subscriptions
   then carry an extra `amneziawg://` config (same keypair/address,
   MTU 1280, keepalive 25, endpoint on the front domain) plus a
-  `/sub/<token>/amneziawg.conf` download; plain WireGuard stays.
+  `/sub/<token>/amneziawg.conf` download (button on the
+  subscription page and in the panel user detail, with guidance
+  to import the .conf into the official AmneziaWG app); plain
+  WireGuard stays. Plain WireGuard endpoint host resolution:
+  explicit per-protocol host, else `VIREON_FRONT_DOMAIN`, else the
+  global host setting — the global host is often the HTTPS-proxy
+  panel domain, which does not forward UDP. Diagnostics
+  (`/api/protocols/diagnostics`) warns when the effective WG host
+  is empty/`example.com`/a `*.go.altare.global` HTTPS-proxy
+  domain, when WG/AWG ports collide (AWG enabled), or when either
+  UDP port is absent from `VIREON_ALLOCATED_PORTS` (only when that
+  env is set; unset = allocations unknown, no warning invented).
   Obfuscation params (Jc/Jmin/Jmax/S1/S2/H1-H4) are derived from the
   server public key, so links, .conf and server config always agree.
   Server side: `scripts/install_amneziawg.sh` (pinned official
@@ -139,7 +151,15 @@ healthy (HY2 server-side E2E 179-197ms while the phone client got -1).
   over the obfuscated packet, so the proxy recomputes mac1 after
   stripping (server public key) and on replies after re-adding
   S2/H2 (peer public key, peer identified by decrypting the
-  initiation static key); keys are read from awg0.conf. Session
+  initiation static key); keys are read from awg0.conf. The
+  decrypted peer key is accepted for reply mac1 even when absent
+  from the conf [Peer] list (sing-box is the authenticator; a
+  stale list must not break legitimate peers), every new
+  initiation replaces/clears the session peer key, the conf peer
+  list reloads on awg0.conf mtime change, and the proxy logs
+  first-packet-per-session plus periodic stats
+  (`VIREON_AWG_STATS_INTERVAL`, default 60s) with sizes/direction/
+  counts only — no keys, no client IPs. Session
   crypto stays end-to-end client <-> sing-box. Force with
   `VIREON_AWG_MODE=proxy|tun`. Client must support AmneziaWG
   (ZedSecure and the official AmneziaWG app do; plain WireGuard
@@ -156,12 +176,24 @@ healthy (HY2 server-side E2E 179-197ms while the phone client got -1).
 - WS/TLS protocols (VLESS/VMess/Trojan on 443) remain the most reliable
   on Iranian networks; UDP protocols are best-effort per ISP.
 
-## Inbounds (professional panels) / Hysteria2 removed
+## Inbounds (professional panels) / Hysteria2 gated
 
-Hysteria2 was removed by owner request: it is no longer listed,
-generated for new users, diagnosed, or included in subscriptions
-(legacy code remains disabled). WireGuard stays (move it to the new
-allocated port in protocol settings).
+Hysteria2 was removed 2026-12-20 and re-added gated (like Sudoku):
+listed, default OFF + unverified, new users get it disabled, and no
+link reaches any subscription format (raw/HTML/Clash/sing-box)
+until an admin sets `hysteria2_verified` after a real phone test.
+It is NOT inbound CRUD; `core_config` emits the `hysteria2-in`
+sing-box inbound (active users, stats included) when enabled, so
+the core can run for the phone test before verification. UDP port
+must not collide with WireGuard/AmneziaWG (equal TCP ports are
+fine). Cert/key paths are settings (`cert_path`/`key_path`,
+generic `/etc/vireon/...` defaults); `scripts/hysteria2_cert.py`
+makes a persistent self-signed cert (CN/SAN=SNI) and prints only
+the `pinnedCA256` fingerprint. Clash carries the pin as
+`fingerprint`; sing-box has no cert-fingerprint field (its SPKI
+pin is a different value), so the pin is not emitted there.
+WireGuard stays (move it to the new allocated port in protocol
+settings).
 
 **Inbounds** page/API (`/api/inbounds` CRUD): multiple inbounds for
 VLESS/VMess/Trojan/Shadowsocks with transports
@@ -231,12 +263,24 @@ sing-box binary is present (`VIREON_SINGBOX_BIN`), and restarts via
 (`VIREON_AWG_STOP_CMD`, else the restart command) when AWG/WG is
 disabled, and rolls back + restarts on restart failure. The hourly
 maintenance pass auto-disables expired/volume-exceeded users, so
-they drop out of the next sync. `awg_port` must differ from the
+they drop out of the next sync (see "Enforcement, counting and
+housekeeping" below for the exact schedule and its honest limits). `awg_port` must differ from the
 plain WireGuard port (rejected in the panel). WG/AWG client links
 carry `dns=` and `allowedips=0.0.0.0/0` only — no `::/0`, the WG
 subnet has no IPv6. The AWG proxy translates H2 handshake
 responses from clients and caps sessions
-(`VIREON_AWG_MAX_SESSIONS`, default 1024).
+(`VIREON_AWG_MAX_SESSIONS`, default 1024). Every sync script
+(`sync_inbounds.py`, `sync_awg.py`, `sync_mtproto.py`,
+`sync_sudoku.py`) logs a loud stderr WARNING when a config
+changed/was removed on disk but its `*_RESTART_CMD`/`*_STOP_CMD`
+is empty — the running core keeps the old config/peers until
+restarted. Exit stays 0 deliberately: the host sync watcher is
+not in this repo, so its loop semantics are unknown and a
+non-zero exit could kill a `set -e`-style watcher (stopping all
+other syncs), while the next poll is "unchanged" either way.
+`sync_inbounds.py` also prunes old singbox.json backups next to
+the config to the newest 10 (`VIREON_SINGBOX_BACKUP_KEEP`) on
+every successful sync.
 VMess links carry `aid=0` + `scy=aes-128-gcm` (AEAD); the sing-box
 inbound user field is spelled `alterId` (`alter_id` is rejected).
 
@@ -268,17 +312,41 @@ form, default ON = previous behaviour): unchecking a user wins over
 assignment and apply-to-all — their link always carries a
 non-sponsor secret. With a legacy channel that reuses the shared
 secret, opted-out users get a dedicated `direct` telemt secret
-(`proto_mtproto_direct_secret`, encrypted, generated lazily) and
-the legacy adtag is scoped to the `default` user via
-`[access.user_ad_tags]` instead of the global `ad_tag`, so the
-opt-out is real there too. One telemt instance serves all groups on
-the single MTProto port:
+(`proto_mtproto_direct_secret`, encrypted) and the legacy adtag is
+scoped to the `default` user via `[access.user_ad_tags]` instead
+of the global `ad_tag`, so the opt-out is real there too.
 
-- `[access.users]` — `default` + `sponsor_<id>` bare 32-hex secrets
-- `[access.user_ad_tags]` — `sponsor_<id>` -> adtag (only for
-  enabled channels with a valid adtag, system on)
-- FakeTLS form in links: `ee<secret><hex(sni)>`, SNI in
-  `[censorship] tls_domain`
+**Split instances.** While a sponsor is active, TWO telemt
+instances run behind the same public front port, split by FakeTLS
+SNI in nginx stream (`ssl_preread`), so only sponsor traffic pays
+the middle-proxy hop:
+
+- **Sponsor instance** (`telemt.toml`, middle-proxy): `default` +
+  `sponsor_<id>` groups, `[access.user_ad_tags]` per group, sponsor
+  SNI (`proto_mtproto_sni`), API on `127.0.0.1:9091`. Secret, port,
+  SNI and the @MTProxybot registration are unchanged. The
+  non-sponsor secret stays as a grace entry so pre-split links keep
+  working until the user refreshes their subscription.
+- **Direct instance** (`telemt-direct.toml`, direct-DC): only the
+  non-sponsor secret (`direct` group; the dedicated direct secret
+  for a legacy channel, else the shared secret), NO ad tags, own
+  FakeTLS SNI (`proto_mtproto_direct_sni`, default `www.google.com`,
+  always distinct from the sponsor SNI — a configured equal value
+  falls back with a warning), loopback-only listen
+  (`proto_mtproto_direct_port`, default 10005), API on
+  `127.0.0.1:9092`. Links still carry the public front host/port;
+  only the SNI (and secret, for legacy) differs.
+- The direct instance is prepared whenever a sponsor is active,
+  even if nobody has opted out yet, so flipping a user's checkbox
+  works after one subscription refresh + one sync poll.
+  **Non-sponsor users must refresh their subscription** after the
+  split is deployed to get the direct-SNI link.
+- No sponsor active: single direct-DC instance exactly as before
+  (all groups, sponsor SNI); `telemt_direct_config_toml` is null
+  and sync removes/stops the direct instance.
+
+FakeTLS form in links: `ee<secret><hex(sni)>`, SNI in
+`[censorship] tls_domain`.
 
 Honest status: a channel is `active` only when enabled with a valid
 adtag; without an adtag it is `incomplete` and links do not change.
@@ -289,29 +357,68 @@ Legacy single sponsor settings (`proto_mtproto_sponsor_channel` /
 reusing the shared secret, so an existing registration keeps
 working. `GET /api/protocols/mtproto/server-config` returns the
 telemt shape plus ready `telemt_config_toml` (legacy field name
-`mtg_config_toml` carries the same text for older tooling).
+`mtg_config_toml` carries the same text for older tooling),
+`telemt_direct_config_toml` (null when no sponsor is active),
+`mtproto_split`, `direct_sni`/`direct_port`, per-instance detail
+under `instances`, and a `subscription_refresh_note`.
 
 Transport mode is automatic: middle-proxy (ME) mode costs an extra
 hop through Telegram middle-end servers, so it is enabled ONLY
 while a sponsor adtag is actually active (system on + enabled
-channel + valid adtag). With no active sponsor the generated
-config uses direct-DC mode (`use_middle_proxy = false`, telemt
-docs: straight TCP to Telegram DCs, simple and fast; no ad_tag or
-CDN-DC support) plus `fast_mode = true`. Saving the first valid
-adtag flips the config to middle mode; disabling/removing the
-last one flips back. Secrets, tg:// links and the @MTProxybot
-registration are unaffected by the flip; the sync script restarts
-the core only when the config file actually changed, and refuses a
+channel + valid adtag) — and then only on the sponsor instance.
+With no active sponsor the generated config uses direct-DC mode
+(`use_middle_proxy = false`, telemt docs: straight TCP to Telegram
+DCs, simple and fast; no ad_tag or CDN-DC support) plus
+`fast_mode = true`. Saving the first valid adtag flips the sponsor
+instance to middle mode and prepares the direct instance;
+disabling/removing the last one flips back and removes it.
+Sponsor secrets, links and the @MTProxybot registration are
+unaffected; non-sponsor links change SNI (refresh required, old
+links keep working via the grace entry). The sync script restarts
+a core only when its config file actually changed, and refuses a
 direct config that carries ad tags (the channel could never show).
+
+Overhead keys (verified against upstream telemt
+`docs/Config_params/CONFIG_PARAMS.en.md`; unverified keys are never
+emitted): `beobachten = false` (per-IP forensic buckets + JA3/JA4
+file appends off) and `[general.telemetry] me_level = "silent"`;
+core/user counters stay enabled so stats work. Optional
+`proto_mtproto_middle_pool_size` (0 = omit) emits
+`middle_proxy_pool_size` on the sponsor instance for deploy A/B —
+upstream documents it as a non-enforcing compatibility input
+(normalized to `max(v,1)`; ME writer targets come from the floor
+policy), so it may change nothing observable. Never present it as
+a speed guarantee.
+
+**Stats.** `GET /api/sponsor-channels/mtproto-stats` (owner/admin)
+proxies the telemt loopback API (`127.0.0.1:9091`, direct `:9092`
+when split) with a 1.5s timeout and graceful unavailable. Paths
+`/v1/stats/summary` + `/v1/users` are verified for telemt 3.5.17
+via its `/v1/capabilities` listing (upstream issue #980); response
+field names are best-effort — only an allowlist of numeric counters
+is copied (secrets/links/IPs never pass through), unrecognized
+shapes report unavailable, and live field verification on the
+deploy host is still required. Counters are per secret **group**
+only: MTProto traffic is NOT counted toward per-user volume, and
+disabling/expiring a panel user does NOT revoke MTProto access
+(shared group secrets).
 
 Deploy: `scripts/install_telemt.sh [dest]` installs pinned telemt
 3.5.17 (musl, release .sha256 verified). `scripts/sync_mtproto.py`
 fetches the server-config (owner/admin only), rejects `enc:`
-ciphertext, validates mode/tag consistency + 32-hex secrets/tags,
-writes atomically mode 600 (`VIREON_MTPROTO_CONFIG`), restarts via
-`VIREON_MTPROTO_RESTART_CMD` only on change and rolls back on
-failure; MTProto disabled removes the config and stops the core.
-telemt needs writable state dirs (proxy-secret cache, tlsfront) and
+ciphertext, validates the pair (sponsor middle while a direct
+sibling exists, direct direct-DC with no ad tags, distinct listen
+port/SNI/API port) + 32-hex secrets/tags, writes both files
+atomically mode 600 (`VIREON_MTPROTO_CONFIG`,
+`VIREON_MTPROTO_DIRECT_CONFIG` default `telemt-direct.toml` beside
+it), restarts changed instances via `VIREON_MTPROTO_RESTART_CMD`
+and `VIREON_MTPROTO_DIRECT_RESTART_CMD` (direct falls back to the
+sponsor pair), rolls BOTH files back on restart failure, and warns
+loudly (exit 0) on an empty effective command. MTProto disabled
+removes both configs and stops both cores. The host must run a
+SECOND telemt process for `telemt-direct.toml` (own state/cache
+dir) whenever the panel emits it. telemt needs writable state dirs
+(proxy-secret cache, tlsfront) and
 outbound access to core.telegram.org, STUN and Telegram middle
 proxies. **NAT caveat:** middle-proxy key derivation mixes in the
 proxy's public source IP:port; behind a port-rewriting NAT (shared-IP
@@ -324,19 +431,88 @@ MTProto-shared front (2026-12-22): measured live on Altare, the
 primary allocated port does not pass raw TCP from outside, so the
 MTProto core on its own allocated port was unreachable. MTProto now
 shares the single-port direct front: an nginx stream server owns the
-front port with `ssl_preread`, maps the FakeTLS SNI
-(`proto_mtproto_sni`) to the core on loopback and defaults everything
-else to the HTTPS front blocks on a loopback-only port (example
-`127.0.0.1:25236`); no PROXY protocol. Templates:
+front port with `ssl_preread`, maps the sponsor FakeTLS SNI
+(`proto_mtproto_sni`) to the sponsor core on loopback, the direct
+FakeTLS SNI (`proto_mtproto_direct_sni`) to the direct core on
+`proto_mtproto_direct_port`, and defaults everything else to the
+HTTPS front blocks on a loopback-only port (example
+`127.0.0.1:25236`); no PROXY protocol. Stream tuning in the
+template: `proxy_buffer_size 64k`, `proxy_timeout 1h`,
+`proxy_connect_timeout 5s`, `proxy_socket_keepalive on`. Templates:
 `installer/nginx-front-stream.conf.example` (stream context) + mode
 B in `installer/nginx-front.conf.example`. Panel settings must match
 the front so `tg://proxy` links point at it: `proto_mtproto_host` =
 front domain (empty falls back to the global `host`),
-`port_mtproto` = front port. Caution: the generated telemt TOML
-listens on `port_mtproto`, which in shared mode is the public front
-port — set `[server] port` to the loopback core port on the host
-(the sync script writes the panel text verbatim, so adapt the
-restart wrapper or panel port split per host layout).
+`port_mtproto` = front port. **Host port-rewrite contract:** the
+sponsor config carries `[server] port = port_mtproto` (the public
+front port in shared mode), so the host wrapper rewrites it to the
+loopback sponsor core port before starting telemt (e.g. front
+25235 -> `127.0.0.1:10004`); that rewrite applies to the sponsor
+config ONLY. The direct config already carries its loopback listen
+port and bind and must not be rewritten.
+
+## Enforcement, counting and housekeeping (honest limits)
+
+- **Hourly maintenance schedule.** `serve` runs the first
+  maintenance pass ~60 seconds after startup — promptly after an
+  upgrade/restart, never gated on the backup interval — then one
+  pass per hour. Each pass auto-disables expired/volume-exceeded
+  users (they drop out of the next core-config sync), prunes old
+  data per `data_retention_days`, sends deduped expiry/volume/
+  resource warnings, and takes the scheduled backup **only if**
+  `backup_schedule_enabled` is on (default OFF) and its interval
+  is due. A panicking pass is logged and the hourly loop
+  continues; there is no tight retry loop on weak servers.
+- **Reading the log / proving a pass ran.** Every completed pass
+  stamps `maintenance_last_run_at` (visible in `GET /api/settings`)
+  and logs one whole-pass line (`maintenance pass ran_at=...
+  users_disabled=... backup_ran=... backup_reason=...
+  backup_last_run_at=...`). Do not read the backup fields as the
+  maintenance state: with the backup schedule at its disabled
+  default, `backup_ran=false backup_reason=disabled
+  backup_last_run_at=0 backup_interval_hours=24` on every pass is
+  expected and says nothing about enforcement — check
+  `maintenance_last_run_at` / `users_disabled` instead. (Older
+  builds logged only the backup sub-report under a "maintenance
+  pass" label, which made a healthy hourly loop look dead.)
+- **What auto-disable does and does not cut.** Disabling/expiring
+  a user removes them from generated core configs at the next
+  sync (sing-box inbound users incl. Hysteria2, WireGuard/
+  AmneziaWG peers, Sudoku whitelist). It does **not** revoke
+  MTProto access: telemt secrets are shared per secret group, so
+  a disabled/expired user's existing `tg://proxy` link keeps
+  working until the group secret is rotated. Live sessions are
+  not killed by the panel itself; cores drop the user when they
+  restart with the synced config (or via agent disconnects where
+  supported).
+- **Uncounted traffic (volume cap is bypassable there).**
+  WireGuard/AmneziaWG usage and online state are NOT counted
+  toward per-user volume, and MTProto traffic is group-level
+  only, never per-user (see MTProto stats above). A user can
+  therefore exceed their volume cap over WG/AWG/MTProto; the cap
+  only bites on counted protocols. Sudoku counts only when the
+  agent polls its controller (see Sudoku section). Per-user speed
+  limits are stored, not enforced, unless the agent reports real
+  enforcement for that user — never present them as active
+  otherwise.
+- **Sync warnings and backup pruning.** Every sync script logs a
+  loud stderr WARNING and still exits 0 when a config changed on
+  disk but its restart/stop command is empty (deliberate: the
+  host sync watcher is not in this repo and a non-zero exit could
+  kill a `set -e`-style watcher and stop all other syncs; the
+  running core keeps the old config until restarted — fix the
+  env, do not ignore the warning). `sync_inbounds.py` prunes
+  singbox.json backups beside the config to the newest 10
+  (`VIREON_SINGBOX_BACKUP_KEEP`) on every successful sync;
+  scheduled panel backups prune to `backup_retention_count`.
+- **Deploy-gated items are not live claims.** Hysteria2 (gated,
+  default off/unverified, Altare UDP 25167, persistent cert) and
+  the MTProto direct/sponsor split are code-complete and
+  unit/integration tested only; neither is proven on the live
+  host or a real phone until the deploy checklist in
+  `docs/altare/README.md` is run and the owner confirms. The
+  panel version is not bumped by these changes; release needs
+  owner approval.
 
 ## Shadowsocks WS fallback (Iran)
 Direct SS TCP to IP:port can be blocked/no-response on Iranian ISPs

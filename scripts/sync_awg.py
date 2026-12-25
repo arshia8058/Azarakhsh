@@ -16,7 +16,11 @@ under an flock. If AmneziaWG (or WireGuard) is disabled in the panel
 (no awg_config), the conf is REMOVED and the sidecar stopped via
 VIREON_AWG_STOP_CMD (falling back to the restart command, which
 cannot bring the sidecar up without a conf) — leaving a stale conf
-behind kept disabled/expired peers connecting.
+behind kept disabled/expired peers connecting. A change/removal
+with empty VIREON_AWG_RESTART_CMD/STOP_CMD logs a loud stderr
+WARNING and still exits 0 (watcher loop semantics unknown; see
+sync_inbounds.py) — the running sidecar keeps the old peers
+until restarted.
 
 Auth: same as sync_inbounds.py; the account must be owner/admin
 (server-config contains core secrets).
@@ -28,7 +32,8 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from sync_inbounds import file_lock, make_opener  # noqa: E402
+from sync_inbounds import (file_lock, make_opener,  # noqa: E402
+                           warn_missing_cmd)
 
 
 def fetch_awg_config(panel_url, opener):
@@ -79,6 +84,11 @@ def apply_awg_config(conf, dest, restart_cmd="", stop_cmd=""):
             return "disabled"
         os.unlink(dest)
         cmd = stop_cmd or restart_cmd
+        if not cmd or not cmd.strip():
+            warn_missing_cmd(
+                "VIREON_AWG_STOP_CMD (or VIREON_AWG_RESTART_CMD)",
+                "stop",
+                "AmneziaWG config removed from disk (disabled in panel)")
         if cmd and _run(cmd) != 0 and stop_cmd:
             raise RuntimeError(
                 "awg stop command failed after removing config")
@@ -101,6 +111,10 @@ def apply_awg_config(conf, dest, restart_cmd="", stop_cmd=""):
         if _run(restart_cmd) != 0:
             print("awg rollback restart also failed", file=sys.stderr)
         raise RuntimeError("awg restart failed; rolled back config")
+    if not restart_cmd or not restart_cmd.strip():
+        warn_missing_cmd(
+            "VIREON_AWG_RESTART_CMD", "restart",
+            "AmneziaWG config changed on disk")
     return "applied"
 
 

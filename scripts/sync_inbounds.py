@@ -32,6 +32,21 @@ Rules enforced here:
 - Atomic write, only when changed; restart via
   VIREON_SINGBOX_RESTART_CMD after a change, with rollback to the
   previous config + restart on failure.
+- A changed config with an EMPTY restart/stop command logs a loud
+  WARNING to stderr (all sync_*.py scripts share this): the file
+  on disk changed but the running core keeps the old config/peers
+  until restarted. Exit stays 0 on purpose: the host sync watcher
+  that runs these scripts is not in this repo, so its loop
+  semantics are unknown — a non-zero exit could kill a
+  `set -e`-style watcher and stop every other sync, while the
+  next poll is a no-op "unchanged" anyway. Loud stderr in the
+  watcher log is the safe signal; set the *_RESTART_CMD /
+  *_STOP_CMD env in the watcher to silence it for real.
+- Old singbox.json backups next to the config (singbox.json.bak*,
+  .backup*, timestamped copies, ...) are pruned to the newest 10
+  (VIREON_SINGBOX_BACKUP_KEEP) on every successful sync, changed
+  or not — a watcher backing up before each run otherwise leaves
+  hundreds behind.
 
 Auth: VIREON_PANEL_URL + either VIREON_SESSION_COOKIE, or
 VIREON_PANEL_USERNAME + VIREON_PANEL_PASSWORD_FILE (login via API).
@@ -44,6 +59,7 @@ import fcntl
 import http.cookiejar
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -196,6 +212,76 @@ def run_cmd(cmd):
             f"{(proc.stderr or proc.stdout).strip()[:500]}")
 
 
+def warn_missing_cmd(env_name, action, detail):
+    """Loud stderr warning: config changed/removed on disk but no
+    restart/stop command is configured, so the running core keeps
+    the old config (stale peers/secrets included) until restarted
+    by hand. Shared by every sync_*.py script. Deliberately NOT a
+    non-zero exit: the host sync watcher is not in this repo and
+    a `set -e`-style loop would die and stop all other syncs;
+    the next poll reports "unchanged" either way."""
+    print(
+        f"WARNING: {detail}, but {env_name} is empty: no {action} "
+        f"command ran, so the running core still uses the OLD "
+        f"config. Set {env_name} in the sync watcher (or restart "
+        f"the core manually) — until then this change is NOT live.",
+        file=sys.stderr)
+
+
+def _is_config_backup(name, base):
+    """Backup-copy filename for config `base`: singbox.json.bak,
+    .bak-<ts>, .backup, .old, .orig, .<timestamp>, bak-singbox.json
+    and friends. Never the config itself, its .lock or .tmp files."""
+    if name == base or name in (base + ".lock",):
+        return False
+    if name.endswith(".tmp"):
+        return False
+    esc = re.escape(base)
+    return bool(
+        re.match(rf"^{esc}\.(bak|backup|old|orig)([._-].*)?$", name)
+        or re.match(rf"^{esc}[-_](bak|backup)([._-].*)?$", name)
+        or re.match(rf"^(bak|backup)[-_]{esc}([._-].*)?$", name)
+        or re.match(rf"^{esc}\.\d{{8,}}([._-].*)?$", name))
+
+
+def prune_config_backups(config_path, keep=10):
+    """Delete all but the newest `keep` backups of the config in
+    its directory. Returns how many were removed. Only regular
+    files matching the backup naming above; symlinks, the config
+    itself and unrelated files are never touched."""
+    if keep is None or keep < 0:
+        keep = 10
+    directory = os.path.dirname(os.path.abspath(config_path))
+    base = os.path.basename(config_path)
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return 0
+    backups = []
+    for name in names:
+        if not _is_config_backup(name, base):
+            continue
+        path = os.path.join(directory, name)
+        if os.path.islink(path) or not os.path.isfile(path):
+            continue
+        try:
+            backups.append((os.stat(path).st_mtime, name, path))
+        except OSError:
+            continue
+    backups.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    removed = 0
+    for _mtime, _name, path in backups[keep:]:
+        try:
+            os.unlink(path)
+            removed += 1
+        except OSError:
+            pass
+    if removed:
+        print(f"pruned {removed} old {base} backup(s), "
+              f"keeping newest {keep}", file=sys.stderr)
+    return removed
+
+
 def _atomic_write(path, text):
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, exist_ok=True)
@@ -211,10 +297,12 @@ def _atomic_write(path, text):
 
 
 def install_config(merged, config_path, check_cmd="", singbox_bin="",
-                   restart_cmd=""):
+                   restart_cmd="", backup_keep=10):
     """Check-gate + atomically install merged config; restart on
     change with rollback (restore + restart) on failure.
-    Returns 'unchanged' or 'applied'."""
+    Returns 'unchanged' or 'applied'. A change with an empty
+    restart_cmd warns loudly (see warn_missing_cmd); old config
+    backups are pruned to the newest `backup_keep` either way."""
     assert_no_ciphertext(merged, "merged config")
     old_text = None
     old_cfg = None
@@ -226,6 +314,7 @@ def install_config(merged, config_path, check_cmd="", singbox_bin="",
         except ValueError:
             old_cfg = None
     if old_cfg == merged:
+        prune_config_backups(config_path, backup_keep)
         return "unchanged"
     rendered = json.dumps(merged, indent=2) + "\n"
     directory = os.path.dirname(os.path.abspath(config_path))
@@ -268,6 +357,11 @@ def install_config(merged, config_path, check_cmd="", singbox_bin="",
             print(f"rollback restart also failed: {rollback_err}",
                   file=sys.stderr)
         raise
+    if not restart_cmd or not restart_cmd.strip():
+        warn_missing_cmd(
+            "VIREON_SINGBOX_RESTART_CMD", "restart",
+            f"sing-box config {config_path} changed on disk")
+    prune_config_backups(config_path, backup_keep)
     return "applied"
 
 
@@ -294,6 +388,15 @@ def main(argv=None):
         "VIREON_HOST_INBOUND_TAGS", ""),
         help="comma-separated host-only inbound tags to preserve; "
              "all other non-panel inbounds are removed")
+    try:
+        backup_keep_default = int(
+            os.environ.get("VIREON_SINGBOX_BACKUP_KEEP", "10"))
+    except ValueError:
+        backup_keep_default = 10
+    ap.add_argument("--backup-keep", type=int,
+        default=backup_keep_default,
+        help="old singbox.json backups to keep (newest N, "
+             "default 10; older ones are pruned each sync)")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
 
@@ -312,7 +415,8 @@ def main(argv=None):
         singbox_bin = "" if args.check_cmd else find_singbox_bin(
             args.singbox_bin)
         result = install_config(merged, args.config, args.check_cmd,
-                                singbox_bin, args.restart_cmd)
+                                singbox_bin, args.restart_cmd,
+                                backup_keep=args.backup_keep)
     print(f"{result} {args.config}: {len(merged['inbounds'])} inbounds, "
           f"{len(merged.get('endpoints', []))} endpoints")
     return 0

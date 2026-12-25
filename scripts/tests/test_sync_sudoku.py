@@ -1,4 +1,4 @@
-import json, os, stat, sys, tempfile, unittest
+import contextlib, io, json, os, stat, sys, tempfile, unittest
 from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import sync_sudoku
@@ -128,6 +128,31 @@ class SyncSudokuTest(unittest.TestCase):
         fetch.assert_called_once_with("http://127.0.0.1:18099",
                                       make_opener.return_value)
 
+
+
+    def test_empty_restart_and_stop_cmd_warn_loudly(self):
+        with tempfile.TemporaryDirectory() as d:
+            dest = os.path.join(d, "sudoku-server.json")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(
+                    sync_sudoku.apply_sudoku_config(
+                        True, conf(), dest), "applied")
+            self.assertIn("WARNING", err.getvalue())
+            self.assertIn("VIREON_SUDOKU_RESTART_CMD", err.getvalue())
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(
+                    sync_sudoku.apply_sudoku_config(
+                        True, conf(), dest), "unchanged")
+            self.assertNotIn("WARNING", err.getvalue())
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(
+                    sync_sudoku.apply_sudoku_config(
+                        False, conf(), dest), "disabled")
+            self.assertIn("VIREON_SUDOKU_STOP_CMD", err.getvalue())
+            self.assertFalse(os.path.exists(dest))
 
 if __name__ == "__main__":
     unittest.main()

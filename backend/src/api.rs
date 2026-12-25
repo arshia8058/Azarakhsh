@@ -113,6 +113,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/sudoku-users/{id}/rotate-token", post(sudoku_users::rotate_token))
         .route("/api/sponsor-channels", get(sponsor::list).post(sponsor::create))
         .route("/api/sponsor-channels/system", put(sponsor::set_system))
+        .route("/api/sponsor-channels/mtproto-stats", get(sponsor::mtproto_stats))
         .route("/api/sponsor-channels/{id}", put(sponsor::update).patch(sponsor::update).delete(sponsor::delete))
         .route("/api/sponsor-channels/{id}/rotate-secret", post(sponsor::rotate_secret))
         .route("/api/sponsor-channels/{id}/assignments", put(sponsor::set_assignments))

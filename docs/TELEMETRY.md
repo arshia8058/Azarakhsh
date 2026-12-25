@@ -146,8 +146,10 @@ it is **not** an instant kill by the panel.
 | disconnect a live connection | Clash API `DELETE /connections/{id}` | no direct per-connection kill in stock xray | for xray the agent can only block at next auth / restart inbound; ack only when actually closed. |
 | country/geo of client IP | not provided | not provided | panel never guesses; a GeoIP lookup would be a separate, cached, overridable feature. |
 
-Hysteria2 and OpenVPN were removed by the owner and stay removed;
-they are not part of this contract.
+Hysteria2 is gated (default off/unverified); when enabled it is a
+sing-box inbound (`hysteria2-in`) in core_config with stats
+users/inbound included, so the same counters apply. It is not
+phone-verified yet.
 
 Reference agent: [`agent/`](../agent/README.md) — single-file Python
 stdlib agent (Clash polling + optional V2Ray stats gRPC, persisted
@@ -177,7 +179,8 @@ Clash API are unverified.
 Panel users carry `speed_limit_up_kbps` / `speed_limit_down_kbps`
 (0 = unlimited; UI/API also accept fractional Mbps). **sing-box has
 no native per-user rate limit** (only Hysteria2 inbound
-`up_mbps`/`down_mbps`, and Hysteria2 was removed from AZARAKHSH), so
+`up_mbps`/`down_mbps`, which are global Brutal rates for that
+inbound, not per-user limits), so
 enforcement is agent-side and reported honestly:
 
 - Ingest response carries `speed_limits: [{username, up_kbps,

@@ -103,9 +103,28 @@ class NginxFrontStreamTemplateTest(unittest.TestCase):
 
     def test_panel_settings_and_honest_status_documented(self):
         for key in ("proto_mtproto_host", "port_mtproto",
-                    "proto_mtproto_sni"):
+                    "proto_mtproto_sni", "proto_mtproto_direct_sni",
+                    "proto_mtproto_direct_port"):
             self.assertIn(key, self.conf)
         self.assertIn("NOT yet phone-verified", self.conf)
+
+    def test_both_mtproto_snis_mapped_to_distinct_loopback(self):
+        # Split instances: sponsor SNI and direct SNI route to
+        # different loopback telemt ports; direct defaults to 10005.
+        entries = re.findall(
+            r"^\s*([\w.-]+\.example\.com)\s+127\.0\.0\.1:(\d+)\s*;",
+            self.body, re.M)
+        self.assertEqual(len(entries), 2, entries)
+        self.assertNotEqual(entries[0][0], entries[1][0])
+        self.assertNotEqual(entries[0][1], entries[1][1])
+        self.assertIn("10005", [port for _sni, port in entries])
+
+    def test_stream_tuning_directives(self):
+        for directive in ("proxy_buffer_size 64k;",
+                          "proxy_timeout 1h;",
+                          "proxy_connect_timeout 5s;",
+                          "proxy_socket_keepalive on;"):
+            self.assertIn(directive, self.body)
 
     def test_no_real_domain_or_ip(self):
         # Placeholders only: every hostname is example.com-based and

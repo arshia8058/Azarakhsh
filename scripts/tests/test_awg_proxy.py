@@ -7,7 +7,9 @@ import os
 import socket
 import struct
 import sys
+import tempfile
 import threading
+import time
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -93,7 +95,7 @@ PK = awg_proxy.AwgParams(s1=37, s2=71, h1=111111, h2=222222,
                          peer_publics=[CLIENT_PUB])
 
 
-def build_init():
+def build_init(client_pub=None):
     """Real Noise IK initiation (plain WG form) from CLIENT to
     SERVER, built with the module primitives as a mock client."""
     eph_priv = bytes(range(201, 233))
@@ -112,7 +114,7 @@ def build_init():
                     + struct.pack("<QQ", len(ad), len(body)))
         return body + awg_proxy._poly1305_mac(poly_key, mac_data)
 
-    enc_static = aead_encrypt(k, b"\x00" * 12, CLIENT_PUB, h)
+    enc_static = aead_encrypt(k, b"\x00" * 12, client_pub or CLIENT_PUB, h)
     packet = (struct.pack("<I", 1) + b"\x07\x00\x00\x00" + eph_pub
               + enc_static + b"\x00" * 28 + b"\x00" * 32)
     assert len(packet) == 148
@@ -316,6 +318,165 @@ class SimulatedHandshake(unittest.TestCase):
             second.recvfrom(65535)  # cap=1: dropped, no session/socket
         first.close(); second.close(); mock.close()
 
+
+
+
+class PeerAcceptanceAndReload(unittest.TestCase):
+    """Stale awg0.conf peer list must not break reply mac1:
+    sing-box authenticates, the proxy only needs the decrypted
+    peer public key for mac1."""
+
+    def _params(self, peer_publics):
+        return awg_proxy.AwgParams(
+            s1=37, s2=71, h1=111111, h2=222222, h3=333333,
+            h4=444444, listen_port=25410,
+            server_private=SERVER_PRIV, peer_publics=peer_publics)
+
+    def test_unknown_peer_accepted_for_mac1(self):
+        # Peer absent from the conf list (stale conf): still set.
+        for peers in ([], [bytes(32)]):
+            params = self._params(peers)
+            session = awg_proxy.Session(("192.0.2.1", 1234), None)
+            self.assertTrue(awg_proxy.update_session_peer(
+                session, build_init(), params))
+            self.assertEqual(session.peer_public, CLIENT_PUB)
+            out = awg_proxy.wg_to_client(
+                wg_packet(2, 92, 0xCD), params,
+                rand=lambda n: b"\x11" * n,
+                peer_public=session.peer_public)
+            self.assertEqual(
+                out[params.s2 + 60:params.s2 + 76],
+                expected_mac1(CLIENT_PUB, out[:params.s2 + 60]))
+
+    def test_new_init_replaces_and_bad_init_clears_peer(self):
+        params = self._params([CLIENT_PUB])
+        session = awg_proxy.Session(("192.0.2.1", 1234), None)
+        other_pub = awg_proxy.x25519(bytes(range(51, 83)), BASE9)
+        self.assertTrue(awg_proxy.update_session_peer(
+            session, build_init(), params))
+        self.assertEqual(session.peer_public, CLIENT_PUB)
+        # A different peer behind the same NAT address replaces it.
+        self.assertTrue(awg_proxy.update_session_peer(
+            session, build_init(other_pub), params))
+        self.assertEqual(session.peer_public, other_pub)
+        # Undecryptable initiation clears instead of keeping stale.
+        garbage = struct.pack("<I", 1) + os.urandom(144)
+        self.assertFalse(awg_proxy.update_session_peer(
+            session, garbage, params))
+        self.assertIsNone(session.peer_public)
+
+    def test_reload_peers_on_mtime_change(self):
+        def conf(peer_pub, s1=37):
+            return ("[Interface]\nPrivateKey = "
+                    + base64.b64encode(SERVER_PRIV).decode()
+                    + f"\nListenPort = 25410\nS1 = {s1}\nS2 = 71\n"
+                    "H1 = 111111\nH2 = 222222\nH3 = 333333\n"
+                    "H4 = 444444\n\n[Peer]\nPublicKey = "
+                    + base64.b64encode(peer_pub).decode() + "\n")
+        other_pub = awg_proxy.x25519(bytes(range(51, 83)), BASE9)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "awg0.conf")
+            with open(path, "w") as f:
+                f.write(conf(CLIENT_PUB))
+            params, _ = awg_proxy.parse_awg_conf(conf(CLIENT_PUB))
+            mtime = os.stat(path).st_mtime
+            # Unchanged mtime: no reload.
+            self.assertEqual(
+                awg_proxy.maybe_reload_peers(params, path, mtime),
+                (mtime, False))
+            # Changed conf (new peer, different S1): only the peer
+            # list swaps; live obfuscation params stay put.
+            with open(path, "w") as f:
+                f.write(conf(other_pub, s1=99))
+            os.utime(path, (mtime + 10, mtime + 10))
+            new_mtime, reloaded = awg_proxy.maybe_reload_peers(
+                params, path, mtime)
+            self.assertTrue(reloaded)
+            self.assertEqual(new_mtime, mtime + 10)
+            self.assertEqual(params.peer_publics, (other_pub,))
+            self.assertEqual(params.s1, 37)
+            # Broken conf raises and keeps the old list.
+            with open(path, "w") as f:
+                f.write("garbage")
+            os.utime(path, (mtime + 20, mtime + 20))
+            with self.assertRaises(Exception):
+                awg_proxy.maybe_reload_peers(params, path, new_mtime)
+            self.assertEqual(params.peer_publics, (other_pub,))
+
+    def test_format_stats_counts_only(self):
+        line = awg_proxy.format_stats(
+            {"sessions_total": 3, "junk_dropped": 7, "to_wg": 5,
+             "bytes_to_wg": 740, "to_client": 4,
+             "bytes_to_client": 652, "session_cap_dropped": 1,
+             "conf_reloads": 2, "conf_reload_errors": 1}, 2)
+        for want in ("sessions_active=2", "sessions_total=3",
+                     "junk_dropped=7", "to_wg=5", "to_client=4",
+                     "conf_reloads=2"):
+            self.assertIn(want, line)
+        self.assertNotIn("192.0.2", line)
+        self.assertNotIn(base64.b64encode(CLIENT_PUB).decode(), line)
+
+    def test_serve_logs_first_packets_and_stats(self):
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        probe.bind(("127.0.0.1", 0))
+        try:
+            probe.sendto(b"x", probe.getsockname())
+        except PermissionError:
+            self.skipTest("UDP send blocked on this host")
+        finally:
+            probe.close()
+        mock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        mock.bind(("127.0.0.1", 0))
+        mock.settimeout(5)
+
+        def mock_wg():
+            while True:
+                try:
+                    packet, addr = mock.recvfrom(65535)
+                except (socket.timeout, OSError):
+                    return
+                if struct.unpack_from("<I", packet)[0] == 1:
+                    mock.sendto(wg_packet(2, 92, 0xCD), addr)
+
+        threading.Thread(target=mock_wg, daemon=True).start()
+        logs = []
+        ready = threading.Event()
+        proxy_addr = {}
+        threading.Thread(
+            target=awg_proxy.serve,
+            args=(PK, ("127.0.0.1", 0), mock.getsockname()),
+            kwargs={"ttl": 30, "stats_interval": 0.2,
+                    "log": logs.append,
+                    "ready": lambda sock: (
+                        proxy_addr.update(addr=sock.getsockname()),
+                        ready.set())},
+            daemon=True).start()
+        self.assertTrue(ready.wait(5))
+        client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        client.settimeout(5)
+        client.sendto(os.urandom(50), proxy_addr["addr"])  # junk
+        client.sendto(awg_packet(PK.h1, 148, PK.s1), proxy_addr["addr"])
+        client.recvfrom(65535)
+        deadline = time.time() + 5
+        while time.time() < deadline and not any(
+                "awg-proxy stats" in line for line in logs):
+            time.sleep(0.05)
+        joined = "\n".join(logs)
+        self.assertIn("first junk packet dropped", joined)
+        self.assertIn("session start dir=client->wg", joined)
+        self.assertIn("session first reply dir=wg->client", joined)
+        self.assertIn("awg-proxy stats", joined)
+        self.assertIn("junk_dropped=1", joined)
+        # No client IP, no key material in any log line. (The
+        # listening line carries the listen/upstream addresses,
+        # which are server-side config, not client data.)
+        for line in logs:
+            if "listening" in line:
+                continue
+            self.assertNotIn("127.0.0.1", line)
+        self.assertNotIn(base64.b64encode(CLIENT_PUB).decode(), joined)
+        client.close()
+        mock.close()
 
 if __name__ == "__main__":
     unittest.main()

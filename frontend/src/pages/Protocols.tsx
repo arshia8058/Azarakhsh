@@ -28,22 +28,34 @@ function ProtocolCard({ proto, health, onSaved }: { proto: any; health?: any; on
   const [wgWs, setWgWs] = useState<boolean>(Boolean(s.wg_ws));
   const [awg, setAwg] = useState<boolean>(Boolean(s.awg_enabled));
   const [awgPort, setAwgPort] = useState(String(s.awg_port ?? ''));
+  const [mtDirectSni, setMtDirectSni] = useState(String(pick(s, 'mtproto_direct_sni') ?? ''));
+  const [mtDirectPort, setMtDirectPort] = useState(String(s.mtproto_direct_port ?? '10005'));
+  const [mtPoolSize, setMtPoolSize] = useState(String(s.mtproto_middle_pool_size ?? '0'));
   const [httpmaskMode, setHttpmaskMode] = useState(String(pick(s, 'httpmask_mode') ?? 'legacy'));
   const [sudokuVerified, setSudokuVerified] = useState<boolean>(Boolean(s.sudoku_verified));
   const [sudokuPacked, setSudokuPacked] = useState<boolean>(s.sudoku_packed_downlink !== false);
+  const [hy2Verified, setHy2Verified] = useState<boolean>(Boolean(s.hysteria2_verified));
+  const [upMbps, setUpMbps] = useState(String(s.up_mbps ?? 0));
+  const [downMbps, setDownMbps] = useState(String(s.down_mbps ?? 0));
+  const [certPath, setCertPath] = useState(String(pick(s, 'cert_path') ?? ''));
+  const [keyPath, setKeyPath] = useState(String(pick(s, 'key_path') ?? ''));
   const [msg, setMsg] = useState(''); const [busy, setBusy] = useState(false);
   useEffect(() => { setEnabled(proto.enabled ?? s.enabled ?? false); }, [proto]); // eslint-disable-line
   const save = async () => {
     setBusy(true); setMsg('');
     const settings: any = { enabled };
     if (port) settings.port = Number(port);
-    if (transport) settings.transport = transport;
-    if (security) settings.security = security;
-    if (path) settings.path = path;
+    // Hysteria2 is UDP+TLS only: transport/security/path are not
+    // sent (fields hidden below), so stale values cannot break it.
+    if (id !== 'hysteria2') {
+      if (transport) settings.transport = transport;
+      if (security) settings.security = security;
+      if (path) settings.path = path;
+    }
     if (host) settings.host = host;
-    if (id === 'hysteria2') { settings.sni = sni; settings.insecure = insecure; settings.pinned_ca256 = pinnedCa256.trim(); settings.obfs_password = obfsPassword.trim(); }
+    if (id === 'hysteria2') { settings.sni = sni; settings.insecure = insecure; settings.pinned_ca256 = pinnedCa256.trim(); settings.obfs_password = obfsPassword.trim(); settings.up_mbps = Number(upMbps || 0); settings.down_mbps = Number(downMbps || 0); settings.cert_path = certPath.trim(); settings.key_path = keyPath.trim(); settings.hysteria2_verified = hy2Verified; }
     if (id === 'wireguard') { settings.wg_ws = wgWs; settings.awg_enabled = awg; if (awgPort) settings.awg_port = Number(awgPort); }
-    if (id === 'mtproto') { settings.sni = sni.trim(); }
+    if (id === 'mtproto') { settings.sni = sni.trim(); settings.mtproto_direct_sni = mtDirectSni.trim(); if (mtDirectPort) settings.mtproto_direct_port = Number(mtDirectPort); settings.mtproto_middle_pool_size = Number(mtPoolSize || 0); }
     if (id === 'sudoku') { settings.httpmask_mode = httpmaskMode; settings.sudoku_verified = sudokuVerified; settings.sudoku_packed_downlink = sudokuPacked; }
     try { await api.put(`/protocols/${id}`, { enabled, settings, ...settings }); setMsg('✓ ' + t('saved')); onSaved(); }
     catch (e) { setMsg(errMsg(e)); } finally { setBusy(false); }
@@ -67,15 +79,27 @@ function ProtocolCard({ proto, health, onSaved }: { proto: any; health?: any; on
     </label>
     <div className="grid grid-cols-2 gap-3">
       {field(t('port'), port, setPort, 'number')}
-      {id !== 'sudoku' && <>
+      {id !== 'sudoku' && id !== 'hysteria2' && <>
       {field(t('transport'), transport, setTransport)}
       {field(t('security'), security, setSecurity)}
-      {field(t('path'), path, setPath)}
-      <div className="col-span-2">{field(t('host'), host, setHost)}</div></>}
+      {field(t('path'), path, setPath)}</>}
+      {id !== 'sudoku' && <div className="col-span-2">{field(t('host'), host, setHost)}</div>}
       {id === 'hysteria2' && <>
         <div className="col-span-2">{field(t('sni'), sni, setSni)}</div>
         <div className="col-span-2">{field(t('pinnedCa256'), pinnedCa256, setPinnedCa256)}</div>
         <div className="col-span-2">{field(t('obfsPassword'), obfsPassword, setObfsPassword)}</div>
+        {field(t('hy2Up'), upMbps, setUpMbps, 'number')}
+        {field(t('hy2Down'), downMbps, setDownMbps, 'number')}
+        <div className="col-span-2">{field(t('hy2CertPath'), certPath, setCertPath)}</div>
+        <div className="col-span-2">{field(t('hy2KeyPath'), keyPath, setKeyPath)}</div>
+        <label className="col-span-2 flex items-center justify-between bg-ink/50 border border-lineSoft hover:border-accent/40 transition bolt-cut px-3 py-2.5 cursor-pointer text-sm">
+          {t('hy2Verified')}
+          <button type="button" role="switch" aria-checked={hy2Verified} onClick={() => setHy2Verified(!hy2Verified)}
+            className={`w-11 h-6 shrink-0 bolt-cut-sm transition relative ${hy2Verified ? 'bg-bolt shadow-glow' : 'bg-line'}`}>
+            <span className={`absolute top-0.5 w-5 h-5 bolt-cut-sm bg-text shadow transition-all ${hy2Verified ? 'start-[22px]' : 'start-0.5'}`} />
+          </button>
+        </label>
+        <p className="col-span-2 text-xs text-warning">{t('hy2Experimental')}</p>
         <label className="col-span-2 flex items-center justify-between bg-ink/50 border border-lineSoft hover:border-accent/40 transition bolt-cut px-3 py-2.5 cursor-pointer text-sm">
           {t('insecure')}
           <button type="button" role="switch" aria-checked={insecure} onClick={() => setInsecure(!insecure)}
@@ -86,6 +110,10 @@ function ProtocolCard({ proto, health, onSaved }: { proto: any; health?: any; on
       </>}
       {id === 'mtproto' && <>
         <div className="col-span-2">{field(t('mtSni'), sni, setSni)}</div>
+        <div className="col-span-2">{field(t('mtDirectSni'), mtDirectSni, setMtDirectSni)}</div>
+        {field(t('mtDirectPort'), mtDirectPort, setMtDirectPort, 'number')}
+        {field(t('mtPoolSize'), mtPoolSize, setMtPoolSize, 'number')}
+        <p className="col-span-2 text-xs text-muted">{t('mtSplitHint')}</p>
         <p className="col-span-2 text-xs text-muted">{t('sponsorSection')}: {t('sponsorHint')}</p>
       </>}
       {id === 'sudoku' && <>
@@ -157,7 +185,7 @@ export default function Protocols() {
   };
   if (loading) return <Spinner />;
   if (error) return <ErrorBox error={error} onRetry={reload} />;
-  // Always show the 7 known protocols; merge API state over placeholders so
+  // Always show the known protocols; merge API state over placeholders so
   // a protocol missing from the API is visible (disabled) rather than hidden.
   const byId = new Map((data ?? []).map((p: any) => [String(pick(p, 'id', 'protocol', 'name') ?? '').toLowerCase(), p]));
   const merged = PROTOCOLS.map(p => byId.get(p.id) ?? { id: p.id, enabled: false, status: 'disabled' });

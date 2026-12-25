@@ -8,10 +8,13 @@ use base64::{engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD}, Engine
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-// Hysteria2 removed by owner request: code kept disabled below, but it is
-// not listed, generated, diagnosed or put in subscriptions.
-pub const PROTOCOLS: [&str; 7] = [
-    "vless", "vmess", "trojan", "shadowsocks", "wireguard", "mtproto", "sudoku",
+// Hysteria2 was removed 2026-12-20 and re-added gated (like
+// Sudoku): default OFF + unverified, links withheld from
+// subscriptions until an admin confirms a real phone test
+// (proto_hysteria2_verified). Not in INBOUND_PROTOCOLS CRUD.
+pub const PROTOCOLS: [&str; 8] = [
+    "vless", "vmess", "trojan", "shadowsocks", "hysteria2",
+    "wireguard", "mtproto", "sudoku",
 ];
 pub const SS_METHOD: &str = "chacha20-ietf-poly1305";
 
@@ -44,6 +47,7 @@ pub fn generate_credentials(user_id: i64) -> Vec<(String, String, Value)> {
         ("vmess".into(), uuid::Uuid::new_v4().to_string(), json!({})),
         ("trojan".into(), crate::random_hex(16), json!({})),
         ("shadowsocks".into(), crate::random_hex(16), json!({"method": SS_METHOD})),
+        ("hysteria2".into(), crate::random_hex(16), json!({})),
         ("wireguard".into(), B64.encode(wg_secret.to_bytes()),
             json!({"public_key": B64.encode(wg_public.as_bytes()), "address": addr})),
         ("mtproto".into(), crate::random_hex(16), json!({})),
@@ -755,6 +759,60 @@ pub async fn ensure_sudoku_user_credential(pool: &sqlx::SqlitePool, user_id: i64
     Ok(true)
 }
 
+/// Backfill Hysteria2 rows for existing users when the protocol
+/// is enabled (Sudoku ensure-on-enable pattern): INSERT OR IGNORE
+/// with a fresh credential and enabled=0 (admin opts each user
+/// in), never overwriting an existing row/credential. A legacy
+/// row with an empty credential gets one filled (nothing real is
+/// overwritten). Returns rows created/filled.
+pub async fn ensure_hysteria2_backfill(pool: &sqlx::SqlitePool)
+    -> Result<u64, String>
+{
+    let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM users")
+        .fetch_all(pool).await.map_err(|e| e.to_string())?;
+    let mut changed = 0u64;
+    for uid in ids {
+        let enc = secrets::encrypt_secret(&crate::random_hex(16))?;
+        let r = sqlx::query(
+            "INSERT OR IGNORE INTO user_protocols \
+             (user_id,protocol,credential,extra_json,enabled) \
+             VALUES(?,'hysteria2',?,'{}',0)")
+            .bind(uid).bind(&enc).execute(pool).await
+            .map_err(|e| e.to_string())?;
+        changed += r.rows_affected();
+        if r.rows_affected() == 0 {
+            let r = sqlx::query(
+                "UPDATE user_protocols SET credential=? \
+                 WHERE user_id=? AND protocol='hysteria2' \
+                   AND (credential='' OR credential IS NULL)")
+                .bind(&enc).bind(uid).execute(pool).await
+                .map_err(|e| e.to_string())?;
+            changed += r.rows_affected();
+        }
+    }
+    Ok(changed)
+}
+
+/// Hysteria2 is a UDP listener: it collides only with the other
+/// UDP listeners (plain WireGuard, AmneziaWG). An equal TCP port
+/// (e.g. MTProto on the same allocation number) is fine. Pure.
+pub fn hysteria2_udp_collision(hy2_port: i64, wg_enabled: bool,
+    wg_port: i64, awg_enabled: bool, awg_port: i64) -> Option<String>
+{
+    if wg_enabled && hy2_port == wg_port {
+        return Some(format!(
+            "hysteria2 UDP port {hy2_port} collides with the \
+             wireguard UDP port; set a distinct hysteria2 port"));
+    }
+    if wg_enabled && awg_enabled && hy2_port == awg_port {
+        return Some(format!(
+            "hysteria2 UDP port {hy2_port} collides with the \
+             amneziawg UDP port (awg_port); set a distinct \
+             hysteria2 port"));
+    }
+    None
+}
+
 pub struct ServerUser {
     pub username: String,
     pub credential: String,
@@ -799,7 +857,21 @@ pub fn server_config_with_settings(protocol: &str, port: i64, users: &[ServerUse
             c }
         "hysteria2" => { let mut c = base("hysteria2");
             c["users"] = json!(users.iter().map(|u| json!({"name": u.username, "password": u.credential})).collect::<Vec<_>>());
-            c["tls"] = json!({"enabled": true, "alpn": ["h3"], "certificate_path": "/etc/vireon/cert.pem", "key_path": "/etc/vireon/key.pem"});
+            // Cert/key paths are settings (deploy sets persistent
+            // paths); generic /etc/vireon defaults otherwise.
+            let (cert, key) = match ps {
+                Some(ps) => settings::hysteria2_cert_paths(ps),
+                None => ("/etc/vireon/cert.pem".into(),
+                         "/etc/vireon/key.pem".into()),
+            };
+            let mut tls = json!({"enabled": true, "alpn": ["h3"],
+                "certificate_path": cert, "key_path": key});
+            if let Some(ps) = ps {
+                if !ps.sni.trim().is_empty() {
+                    tls["server_name"] = json!(ps.sni.trim());
+                }
+            }
+            c["tls"] = tls;
             c }
         "wireguard" => wireguard_endpoint(port, users, wg_server_private,
             ps.map(|p| p.mtu).unwrap_or(1280))?,
@@ -1026,6 +1098,46 @@ pub fn validate_server_config(protocol: &str, cfg: &Value) -> Result<(), String>
         if cfg.get("users").is_some() {
             return Err("mtproto config must not carry per-user entries".into());
         }
+        // Split direct instance, when present, must be direct-DC with
+        // no ad tags (it exists to avoid the ME hop entirely).
+        if let Some(direct) = cfg.get("telemt_direct_config_toml")
+            .and_then(|v| v.as_str()) {
+            if !direct.contains("use_middle_proxy = false")
+                || direct.contains("ad_tag =")
+                || direct.contains("[access.user_ad_tags]")
+                || !direct.contains("[access.users]") {
+                return Err("mtproto direct instance must be direct-DC                             with no ad tags".into());
+            }
+            if !middle {
+                return Err("mtproto direct instance requires an active                             sponsor (middle) instance".into());
+            }
+        }
+    } else if protocol == "hysteria2" {
+        if !cfg.get("users").map(|v| v.is_array()).unwrap_or(false) {
+            return Err("missing users array".into());
+        }
+        for u in cfg["users"].as_array().unwrap() {
+            if u.get("password").and_then(|v| v.as_str())
+                .unwrap_or("").is_empty() {
+                return Err("hysteria2 user with empty password".into());
+            }
+        }
+        let tls = cfg.get("tls").ok_or("hysteria2 missing tls")?;
+        if tls.get("enabled").and_then(|v| v.as_bool()) != Some(true) {
+            return Err("hysteria2 tls must be enabled".into());
+        }
+        for k in ["certificate_path", "key_path"] {
+            if tls.get(k).and_then(|v| v.as_str()).unwrap_or("").is_empty() {
+                return Err(format!("hysteria2 tls {k} missing"));
+            }
+        }
+        if let Some(obfs) = cfg.get("obfs") {
+            if obfs.get("type").and_then(|v| v.as_str()) != Some("salamander")
+                || obfs.get("password").and_then(|v| v.as_str())
+                    .unwrap_or("").is_empty() {
+                return Err("hysteria2 obfs must be salamander with password".into());
+            }
+        }
     } else if protocol == "wireguard" {
         let privkey = cfg.get("private_key").and_then(|v| v.as_str()).unwrap_or("");
         if !valid_wg_key(privkey) {
@@ -1133,8 +1245,20 @@ pub struct ProtocolSettingsBody {
     pub sudoku_verified: Option<bool>,
     /// Sudoku packed downlink toggle (default on).
     pub sudoku_packed_downlink: Option<bool>,
+    /// MTProto split: direct-instance FakeTLS SNI ("" = panel default
+    /// distinct from sponsor SNI).
+    pub mtproto_direct_sni: Option<String>,
+    /// MTProto split: direct-instance loopback listen port.
+    pub mtproto_direct_port: Option<i64>,
+    /// MTProto sponsor instance middle_proxy_pool_size A/B (0 = omit).
+    pub mtproto_middle_pool_size: Option<i64>,
     /// MTProto shared secret rotation (32 hex); omit = keep.
     pub mtproto_secret: Option<String>,
+    /// Hysteria2 verified gate (admin sets after a real phone test).
+    pub hysteria2_verified: Option<bool>,
+    /// Hysteria2 core TLS cert/key paths; "" = generic defaults.
+    pub cert_path: Option<String>,
+    pub key_path: Option<String>,
 }
 
 /// PUT /api/protocols/{protocol} — persist enabled + settings in the
@@ -1176,14 +1300,77 @@ pub async fn update_protocol(
     let awg_port = nested.awg_port.or(body.flat.awg_port);
     let adtag = pick(nested.adtag, body.flat.adtag);
     let sponsor_channel = pick(nested.sponsor_channel, body.flat.sponsor_channel);
+    let mtproto_direct_sni = pick(nested.mtproto_direct_sni, body.flat.mtproto_direct_sni);
+    let mtproto_direct_port = nested.mtproto_direct_port.or(body.flat.mtproto_direct_port);
+    let mtproto_middle_pool_size =
+        nested.mtproto_middle_pool_size.or(body.flat.mtproto_middle_pool_size);
     let httpmask_mode = pick(nested.httpmask_mode, body.flat.httpmask_mode);
     let sudoku_verified = nested.sudoku_verified.or(body.flat.sudoku_verified);
     let sudoku_packed_downlink =
         nested.sudoku_packed_downlink.or(body.flat.sudoku_packed_downlink);
     let mtproto_secret = pick(nested.mtproto_secret, body.flat.mtproto_secret);
+    let hysteria2_verified = nested.hysteria2_verified.or(body.flat.hysteria2_verified);
+    let cert_path = pick(nested.cert_path, body.flat.cert_path);
+    let key_path = pick(nested.key_path, body.flat.key_path);
 
     let sync = (enabled, port, transport.clone(), security.clone(), path.clone(), host.clone(), sni.clone());
     let pool = state.pool().await;
+    // Allowlist per protocol, validated BEFORE persisting anything:
+    // free-form values produced silently broken links (e.g.
+    // transport=ws on hysteria2, security=banana). Hysteria2 is
+    // UDP + TLS only.
+    let allowed_transports: &[&str] = match protocol.as_str() {
+        "vless" | "vmess" | "trojan" => &["tcp", "ws", "grpc", "httpupgrade", "xhttp"],
+        "shadowsocks" => &["tcp", "ws"],
+        "wireguard" | "hysteria2" => &["udp"],
+        _ => &["tcp"],
+    };
+    let allowed_security: &[&str] = match protocol.as_str() {
+        "vless" | "vmess" | "trojan" => &["none", "tls", "reality"],
+        "shadowsocks" => &["none", "tls"],
+        "hysteria2" => &["tls"],
+        _ => &["none"],
+    };
+    for (key, value, allowed) in [("transport", &transport, allowed_transports),
+                                  ("security", &security, allowed_security)] {
+        if let Some(v) = value {
+            let v = v.trim();
+            if !v.is_empty() && !allowed.contains(&v) {
+                return Err(ApiError::bad(format!(
+                    "invalid {key} for {protocol}: allowed {}", allowed.join("/"))));
+            }
+        }
+    }
+    if let Some(port) = port {
+        if !(1..=65535).contains(&port) { return Err(ApiError::bad("port out of range")); }
+    }
+    // Hysteria2 UDP collision vs WireGuard/AmneziaWG, on effective
+    // values, whichever side is being edited. Equal TCP ports
+    // (MTProto etc.) never collide with the UDP listener.
+    {
+        let map = settings::get_all(&pool).await;
+        let wg = settings::protocol_settings(&map, "wireguard");
+        let hy2 = settings::protocol_settings(&map, "hysteria2");
+        let (eff_hy2_enabled, eff_hy2_port, eff_wg_enabled, eff_wg_port,
+             eff_awg_enabled, eff_awg_port) = if protocol == "hysteria2" {
+            (enabled.unwrap_or(hy2.enabled), port.unwrap_or(hy2.port),
+             wg.enabled, wg.port, wg.awg_enabled, wg.awg_port)
+        } else if protocol == "wireguard" {
+            (hy2.enabled, hy2.port,
+             enabled.unwrap_or(wg.enabled), port.unwrap_or(wg.port),
+             awg_enabled.unwrap_or(wg.awg_enabled),
+             awg_port.unwrap_or(wg.awg_port))
+        } else {
+            (hy2.enabled, hy2.port, wg.enabled, wg.port,
+             wg.awg_enabled, wg.awg_port)
+        };
+        if eff_hy2_enabled {
+            if let Some(msg) = hysteria2_udp_collision(eff_hy2_port,
+                eff_wg_enabled, eff_wg_port, eff_awg_enabled, eff_awg_port) {
+                return Err(ApiError::bad(msg));
+            }
+        }
+    }
     // AWG/WG port collision: both are UDP listeners for the same
     // keypair; equal ports mean one silently never binds (or the AWG
     // proxy relays to itself). Validate the effective values before
@@ -1206,29 +1393,9 @@ pub async fn update_protocol(
         if !(1..=65535).contains(&port) { return Err(ApiError::bad("port out of range")); }
         settings::set(&pool, &format!("port_{protocol}"), &port.to_string()).await?;
     }
-    // Allowlist per protocol: free-form values produced silently
-    // broken links (e.g. transport=ws on hysteria2, security=banana).
-    let allowed_transports: &[&str] = match protocol.as_str() {
-        "vless" | "vmess" | "trojan" => &["tcp", "ws", "grpc", "httpupgrade", "xhttp"],
-        "shadowsocks" => &["tcp", "ws"],
-        "wireguard" => &["udp"],
-        _ => &["tcp"],
-    };
-    let allowed_security: &[&str] = match protocol.as_str() {
-        "vless" => &["none", "tls", "reality"],
-        "vmess" | "trojan" => &["none", "tls", "reality"],
-        "shadowsocks" => &["none", "tls"],
-        _ => &["none"],
-    };
-    for (key, value, allowed) in [("transport", transport, allowed_transports),
-                                  ("security", security, allowed_security)] {
+    for (key, value) in [("transport", transport), ("security", security)] {
         if let Some(v) = value {
-            let v = v.trim();
-            if !v.is_empty() && !allowed.contains(&v) {
-                return Err(ApiError::bad(format!(
-                    "invalid {key} for {protocol}: allowed {}", allowed.join("/"))));
-            }
-            settings::set(&pool, &format!("proto_{protocol}_{key}"), v).await?;
+            settings::set(&pool, &format!("proto_{protocol}_{key}"), v.trim()).await?;
         }
     }
     if let Some(v) = path {
@@ -1316,6 +1483,37 @@ pub async fn update_protocol(
         }
         settings::set(&pool, &format!("proto_{protocol}_sponsor_channel"), v).await?;
     }
+    if protocol == "mtproto" {
+        if let Some(v) = mtproto_direct_sni {
+            let v = v.trim();
+            if !v.is_empty() && !settings::valid_host(v) {
+                return Err(ApiError::bad("invalid mtproto_direct_sni"));
+            }
+            settings::set(&pool, "proto_mtproto_direct_sni", v).await?;
+        }
+        if let Some(v) = mtproto_direct_port {
+            if !(1..=65535).contains(&v) {
+                return Err(ApiError::bad("mtproto_direct_port out of range"));
+            }
+            let cur = settings::protocol_settings(
+                &settings::get_all(&pool).await, "mtproto");
+            if v == cur.port || v == crate::sponsor::SPONSOR_API_PORT
+                || v == crate::sponsor::DIRECT_API_PORT {
+                return Err(ApiError::bad(
+                    "mtproto_direct_port collides with the public MTProto                      port or a telemt API port"));
+            }
+            settings::set(&pool, "proto_mtproto_direct_port",
+                &v.to_string()).await?;
+        }
+        if let Some(v) = mtproto_middle_pool_size {
+            if !(0..=128).contains(&v) {
+                return Err(ApiError::bad(
+                    "mtproto_middle_pool_size must be 0..=128 (0 = omit)"));
+            }
+            settings::set(&pool, "proto_mtproto_middle_pool_size",
+                &v.to_string()).await?;
+        }
+    }
     if let Some(v) = mtproto_secret {
         let v = v.trim();
         if !settings::valid_mtproto_secret(v) {
@@ -1367,6 +1565,32 @@ pub async fn update_protocol(
                 ensure_sudoku_user_credential(&pool, uid).await
                     .map_err(ApiError::internal)?;
             }
+        }
+    }
+    if protocol == "hysteria2" {
+        if let Some(v) = hysteria2_verified {
+            settings::set(&pool, "proto_hysteria2_verified",
+                if v { "1" } else { "0" }).await?;
+        }
+        for (key, value) in [("cert_path", cert_path), ("key_path", key_path)] {
+            if let Some(v) = value {
+                let v = v.trim();
+                if v.len() > 512 || v.contains(['\n', '\r', '\0'])
+                    || (!v.is_empty() && !v.starts_with('/')) {
+                    return Err(ApiError::bad(format!(
+                        "{key} must be an absolute path or empty")));
+                }
+                settings::set(&pool,
+                    &format!("proto_hysteria2_{key}"), v).await?;
+            }
+        }
+        // Enabling backfills a disabled row (fresh credential) for
+        // every existing user; existing rows are never overwritten.
+        let now_enabled = settings::protocol_settings(
+            &settings::get_all(&pool).await, "hysteria2").enabled;
+        if now_enabled {
+            ensure_hysteria2_backfill(&pool).await
+                .map_err(ApiError::internal)?;
         }
     }
     audit::log(&pool, Some(ctx.admin_id), "protocol.update", &protocol, "").await;
@@ -1470,6 +1694,10 @@ pub async fn get_server_config(
     }
     validate_server_config(&protocol, &cfg).map_err(ApiError::internal)?;
     let mut body = json!({"protocol": protocol, "config": cfg});
+    if protocol == "hysteria2" {
+        body["hysteria2_enabled"] = json!(ps.enabled);
+        body["hysteria2_verified"] = json!(ps.hysteria2_verified);
+    }
     if protocol == "sudoku" {
         body["sudoku_enabled"] = json!(ps.enabled);
         body["sudoku_verified"] = json!(ps.sudoku_verified);
@@ -1479,6 +1707,9 @@ pub async fn get_server_config(
     if protocol == "mtproto" {
         body["telemt_config_toml"] = body["config"]["telemt_config_toml"].clone();
         body["mtg_config_toml"] = body["config"]["mtg_config_toml"].clone();
+        body["telemt_direct_config_toml"] =
+            body["config"]["telemt_direct_config_toml"].clone();
+        body["mtproto_split"] = body["config"]["mtproto_split"].clone();
         body["mtproto_enabled"] = json!(ps.enabled);
     }
     if protocol == "wireguard" && ps.enabled && ps.awg_enabled {
@@ -1495,6 +1726,90 @@ pub async fn get_server_config(
     Ok(Json(body))
 }
 
+/// Client-facing plain-WireGuard endpoint host. An explicit
+/// per-protocol host wins; otherwise the front domain
+/// (VIREON_FRONT_DOMAIN, the direct domain whose allocated UDP
+/// ports reach this server) is used before the global host
+/// setting — the global host is often the HTTPS-proxy/panel
+/// domain, which does not forward UDP, so a WG endpoint on it
+/// can never handshake. AmneziaWG already preferred the front
+/// domain; plain WG now falls back the same way. Empty result
+/// means nothing usable is configured (diagnostics warns).
+pub fn wireguard_endpoint_host(proto_host: &str, global_host: &str,
+                               front_domain: &str) -> String {
+    if !proto_host.trim().is_empty() { proto_host.trim().to_string() }
+    else if !front_domain.trim().is_empty() { front_domain.trim().to_string() }
+    else { global_host.trim().to_string() }
+}
+
+/// Normalise a configured host for the diagnostics checks below:
+/// lowercase, no scheme/path/port, no trailing dot.
+fn host_for_check(host: &str) -> String {
+    let h = host.trim().to_lowercase();
+    let h = h.split("://").last().unwrap_or(&h);
+    let h = h.split('/').next().unwrap_or(h);
+    let h = h.rsplit('@').next().unwrap_or(h);
+    // Strip :port (but keep bare IPv6 literals intact).
+    let h = match h.rsplit_once(':') {
+        Some((name, port)) if !name.contains(':')
+            && port.chars().all(|c| c.is_ascii_digit()) && !port.is_empty() => name,
+        _ => h,
+    };
+    h.trim_end_matches('.').to_string()
+}
+
+/// WireGuard/AmneziaWG diagnostics warnings for the *effective*
+/// endpoint host (after the front-domain fallback) and ports.
+/// `allocated` is the parsed VIREON_ALLOCATED_PORTS set when that
+/// env is present/non-empty; None = host allocations unknown, so
+/// no allocation warning is invented. Pure for unit tests.
+pub fn wireguard_diagnostics_warnings(
+    host: &str, port: i64, awg_enabled: bool, awg_port: i64,
+    allocated: Option<&std::collections::BTreeSet<i64>>,
+) -> Vec<String> {
+    let mut warnings = vec![];
+    let h = host_for_check(host);
+    if h.is_empty() || h == "example.com" {
+        warnings.push("wireguard endpoint host not configured \
+            (empty/example.com): set the WireGuard host or \
+            VIREON_FRONT_DOMAIN to a domain/IP whose UDP port \
+            reaches this server; client links cannot connect".into());
+    } else if h == "go.altare.global" || h.ends_with(".go.altare.global") {
+        warnings.push("wireguard endpoint host is a go.altare.global \
+            HTTPS-proxy domain: that ingress does not forward UDP, \
+            so WireGuard/AmneziaWG handshakes cannot reach the \
+            server; set the WireGuard host (or VIREON_FRONT_DOMAIN) \
+            to the direct front domain/IP with the allocated UDP \
+            port".into());
+    }
+    if awg_enabled && awg_port == port {
+        warnings.push(format!(
+            "amneziawg port {awg_port} collides with the plain \
+             wireguard port: the AWG proxy/sidecar and sing-box \
+             cannot both listen on UDP {port}; set a distinct \
+             awg_port"));
+    }
+    if let Some(allocated) = allocated {
+        if !allocated.contains(&port) {
+            warnings.push(format!(
+                "wireguard UDP port {port} is not in \
+                 VIREON_ALLOCATED_PORTS: the host does not forward \
+                 it from outside, so clients cannot handshake; \
+                 move WireGuard to an allocated port or fix \
+                 VIREON_ALLOCATED_PORTS"));
+        }
+        if awg_enabled && !allocated.contains(&awg_port) {
+            warnings.push(format!(
+                "amneziawg UDP port {awg_port} is not in \
+                 VIREON_ALLOCATED_PORTS: the host does not forward \
+                 it from outside, so AmneziaWG clients cannot \
+                 handshake; move awg_port to an allocated port or \
+                 fix VIREON_ALLOCATED_PORTS"));
+        }
+    }
+    warnings
+}
+
 /// GET /api/protocols/diagnostics — per-protocol real state: settings,
 /// service, last health-check result (persisted by health-check:
 /// last_checked/status/latency/error), and config warnings that would
@@ -1503,11 +1818,28 @@ pub async fn diagnostics(State(state): State<crate::AppState>) -> ApiResult<Json
     let pool = state.pool().await;
     let map = settings::get_all(&pool).await;
     let global_host = map.get("host").cloned().unwrap_or_default();
+    let front = crate::inbounds::front_domain();
+    // Host allocations are only known when the operator declares
+    // them; absent/empty env = unknown, never warn on a guess.
+    let allocated_raw = std::env::var("VIREON_ALLOCATED_PORTS")
+        .unwrap_or_default();
+    let allocated = if allocated_raw.trim().is_empty() { None }
+        else { Some(crate::inbounds::parse_allocated_ports(&allocated_raw)) };
     let items: Vec<Value> = PROTOCOLS.iter().map(|p| {
         let ps = settings::protocol_settings(&map, p);
-        let host = if ps.host.is_empty() { global_host.clone() } else { ps.host.clone() };
+        // WireGuard reports (and warns on) the effective UDP
+        // endpoint host clients actually get, front fallback
+        // included; other protocols keep proto-host/global-host.
+        let host = if *p == "wireguard" {
+            wireguard_endpoint_host(&ps.host, &global_host, &front)
+        } else if ps.host.is_empty() { global_host.clone() }
+        else { ps.host.clone() };
         let mut warnings: Vec<String> = vec![];
-        if host.is_empty() || host == "example.com" {
+        if *p == "wireguard" {
+            warnings.extend(wireguard_diagnostics_warnings(
+                &host, ps.port, ps.awg_enabled, ps.awg_port,
+                allocated.as_ref()));
+        } else if host.is_empty() || host == "example.com" {
             warnings.push("host not configured (example.com): client links cannot connect".into());
         }
         if *p == "hysteria2" && host.parse::<std::net::IpAddr>().is_ok() && ps.sni.is_empty() {
@@ -1518,6 +1850,12 @@ pub async fn diagnostics(State(state): State<crate::AppState>) -> ApiResult<Json
         }
         if *p == "hysteria2" && (ps.up_mbps > 0 || ps.down_mbps > 0) {
             warnings.push("hysteria2 Brutal bandwidth pinned: rates above the real link inflate ping; 0 = BBR".into());
+        }
+        if *p == "hysteria2" && ps.enabled && !ps.hysteria2_verified {
+            warnings.push("hysteria2 gated: enabled but not verified; subscription links are withheld until an admin confirms a real phone test (hysteria2_verified)".into());
+        }
+        if *p == "hysteria2" && ps.insecure {
+            warnings.push("hysteria2 insecure=1: clients skip cert chain verification; keep the pinnedCA256 pin set so only the core cert is accepted".into());
         }
         if *p == "hysteria2" && ps.obfs_password.is_empty() {
             warnings.push("hysteria2 obfs off: QUIC fingerprint visible to DPI; set obfs_password (salamander) on DPI-heavy networks (Iran) and the same password on the core inbound".into());
@@ -1533,6 +1871,14 @@ pub async fn diagnostics(State(state): State<crate::AppState>) -> ApiResult<Json
         }
         if *p == "mtproto" && !ps.sponsor_channel.is_empty() && ps.adtag.is_empty() {
             warnings.push("sponsor channel set but no adtag: Telegram will not show it until the @MTProxybot adtag is saved".into());
+        }
+        if *p == "mtproto" && ps.mtproto_direct_port == ps.port {
+            warnings.push("mtproto_direct_port equals port_mtproto: direct instance would collide with the front/sponsor listener".into());
+        }
+        if *p == "mtproto" && !ps.mtproto_direct_sni.is_empty()
+            && ps.mtproto_direct_sni.eq_ignore_ascii_case(
+                crate::sponsor::effective_sponsor_sni(&ps.sni)) {
+            warnings.push("mtproto_direct_sni equals the sponsor SNI: panel falls back to a distinct default so nginx can split instances".into());
         }
         if *p == "mtproto" && ps.sni.is_empty() {
             warnings.push("mtproto has no SNI: plain secret form; set sni for telemt FakeTLS".into());
@@ -1559,7 +1905,9 @@ pub async fn diagnostics(State(state): State<crate::AppState>) -> ApiResult<Json
             "httpmask_mode": ps.sudoku_httpmask_mode,
             "sudoku_verified": ps.sudoku_verified,
             "sudoku_configured": ps.sudoku_configured,
-            "experimental": *p == "sudoku",
+            "hysteria2_verified": ps.hysteria2_verified,
+            "cert_path": ps.cert_path, "key_path": ps.key_path,
+            "experimental": matches!(*p, "sudoku" | "hysteria2"),
             "service": service_for(p),
             "core_status": if get("status").is_empty() { "unknown".to_string() } else { get("status") },
             "last_checked": get("last_checked").parse::<i64>().unwrap_or(0),
@@ -1619,7 +1967,7 @@ mod tests {
     #[test]
     fn all_six_protocols_generate_and_validate() {
         let creds = generate_credentials(7);
-        assert_eq!(creds.len(), 7);
+        assert_eq!(creds.len(), 8);
         // Sudoku credential is derived from the master key, not
         // generated standalone; covered by sudoku_* tests below.
         for (proto, cred, extra) in creds.iter().filter(|(p, _, _)| p != "sudoku") {
@@ -1638,7 +1986,7 @@ mod tests {
     fn link_prefixes() {
         let creds: Vec<_> = generate_credentials(1).into_iter()
             .filter(|(p, _, _)| p != "sudoku").collect();
-        let expect = ["vless://", "vmess://", "trojan://", "ss://", "wireguard://", "tg://proxy?"];
+        let expect = ["vless://", "vmess://", "trojan://", "ss://", "hysteria2://", "wireguard://", "tg://proxy?"];
         for ((proto, cred, extra), pre) in creds.iter().zip(expect) {
             let ctx = LinkCtx { host: "h.example.com", port: 443, name: "bob", wg_server_public: "AAAA",
                 transport: "", security: "", path: "", sni: "", insecure: true, pinned_ca256: "", mtu: 1280, keepalive: 25, dns: "1.1.1.1", up_mbps: 0, down_mbps: 0, obfs_password: "", wg_ws: false, reality_public_key: "", reality_short_id: "" };
@@ -1889,6 +2237,94 @@ mod tests {
         assert!(conf.contains("PersistentKeepalive = 25"));
         assert!(server.contains("ListenPort = 25404"));
         assert!(server.contains("AllowedIPs = 10.66.0.8/32"));
+    }
+    #[test]
+    fn hysteria2_udp_collision_and_cert_paths() {
+        // WG UDP collision, AWG UDP collision, TCP-equal allowed
+        // (no TCP input exists here by design), disabled WG frees it.
+        assert!(hysteria2_udp_collision(51820, true, 51820, false, 51821)
+            .unwrap().contains("wireguard"));
+        assert!(hysteria2_udp_collision(51821, true, 51820, true, 51821)
+            .unwrap().contains("amneziawg"));
+        assert!(hysteria2_udp_collision(8446, true, 51820, true, 51821)
+            .is_none());
+        assert!(hysteria2_udp_collision(51820, false, 51820, true, 51820)
+            .is_none());
+        // Cert paths: settings override, generic defaults otherwise.
+        let mut map = std::collections::HashMap::new();
+        let ps = settings::protocol_settings(&map, "hysteria2");
+        assert!(!ps.enabled && !ps.hysteria2_verified,
+            "gated defaults must be off/unverified");
+        assert_eq!(settings::hysteria2_cert_paths(&ps),
+            ("/etc/vireon/cert.pem".into(), "/etc/vireon/key.pem".into()));
+        map.insert("proto_hysteria2_cert_path".into(),
+                   "/opt/vireon-test/tls/cert.pem".into());
+        map.insert("proto_hysteria2_key_path".into(),
+                   "/opt/vireon-test/tls/key.pem".into());
+        map.insert("proto_hysteria2_sni".into(), "example.org".into());
+        let ps = settings::protocol_settings(&map, "hysteria2");
+        let users = vec![ServerUser { username: "a".into(),
+            credential: "pw".into(), extra: json!({}) }];
+        let cfg = server_config_with_settings(
+            "hysteria2", 8445, &users, "", Some(&ps)).unwrap();
+        assert_eq!(cfg["tag"], "hysteria2-in");
+        assert_eq!(cfg["tls"]["certificate_path"],
+                   "/opt/vireon-test/tls/cert.pem");
+        assert_eq!(cfg["tls"]["key_path"], "/opt/vireon-test/tls/key.pem");
+        assert_eq!(cfg["tls"]["server_name"], "example.org");
+        validate_server_config("hysteria2", &cfg).unwrap();
+        // Empty-password user must never reach a core config.
+        let bad = vec![ServerUser { username: "b".into(),
+            credential: String::new(), extra: json!({}) }];
+        let cfg = server_config_with_settings(
+            "hysteria2", 8445, &bad, "", Some(&ps)).unwrap();
+        assert!(validate_server_config("hysteria2", &cfg).is_err());
+    }
+
+    #[test]
+    fn wireguard_host_fallback_and_diagnostics_warnings() {
+        // Explicit proto host wins; else front domain; else global.
+        assert_eq!(wireguard_endpoint_host(
+            "wg.example.net", "panel.go.altare.global", "front.example.net"),
+            "wg.example.net");
+        assert_eq!(wireguard_endpoint_host(
+            "", "panel.go.altare.global", "front.example.net"),
+            "front.example.net");
+        assert_eq!(wireguard_endpoint_host("", "global.example.net", ""),
+            "global.example.net");
+        assert_eq!(wireguard_endpoint_host("", "", ""), "");
+        let allocated: std::collections::BTreeSet<i64> =
+            [25235, 25404].into_iter().collect();
+        // Healthy: front host, distinct allocated ports, no warnings.
+        assert!(wireguard_diagnostics_warnings(
+            "front.example.net", 25235, true, 25404,
+            Some(&allocated)).is_empty());
+        // Empty / placeholder / HTTPS-proxy hosts all warn.
+        for host in ["", "example.com", "panel.go.altare.global",
+                     "https://panel.go.altare.global:443/"] {
+            let w = wireguard_diagnostics_warnings(
+                host, 25235, false, 25404, None);
+            assert_eq!(w.len(), 1, "{host}: {w:?}");
+            assert!(w[0].contains("wireguard endpoint host"), "{w:?}");
+        }
+        // A lookalike suffix that is not the proxy domain is fine.
+        assert!(wireguard_diagnostics_warnings(
+            "notgo.altare.global.example.net", 25235, false, 25404,
+            None).is_empty());
+        // Port collision only matters while AWG is enabled.
+        let w = wireguard_diagnostics_warnings(
+            "front.example.net", 25235, true, 25235, None);
+        assert!(w.iter().any(|x| x.contains("collides")), "{w:?}");
+        assert!(wireguard_diagnostics_warnings(
+            "front.example.net", 25235, false, 25235, None).is_empty());
+        // Allocation check only when the env set is known.
+        let w = wireguard_diagnostics_warnings(
+            "front.example.net", 51820, true, 51821, Some(&allocated));
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w[0].contains("wireguard UDP port 51820"), "{w:?}");
+        assert!(w[1].contains("amneziawg UDP port 51821"), "{w:?}");
+        assert!(wireguard_diagnostics_warnings(
+            "front.example.net", 51820, true, 51821, None).is_empty());
     }
 
         fn wireguard_subnet_consistent() {

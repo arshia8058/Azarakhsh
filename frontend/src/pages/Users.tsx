@@ -57,8 +57,8 @@ function UserForm({ initial, onClose, onSaved }: { initial?: any; onClose: () =>
     if (Array.isArray(p)) return p
       .filter((x: any) => typeof x === 'string' || x.enabled !== false)
       .map((x: any) => String(typeof x === 'string' ? x : x.id ?? x.protocol).toLowerCase());
-    // Sudoku is experimental and opt-in: never pre-checked for a new user.
-    return PROTOCOLS.filter(p => p.id !== 'sudoku').map(p => p.id);
+    // Sudoku + Hysteria2 are gated/opt-in: never pre-checked.
+    return PROTOCOLS.filter(p => p.id !== 'sudoku' && p.id !== 'hysteria2').map(p => p.id);
   });
   const [error, setError] = useState(''); const [busy, setBusy] = useState(false);
   const [inbounds, setInbounds] = useState<any[]>([]);
@@ -120,8 +120,9 @@ function UserForm({ initial, onClose, onSaved }: { initial?: any; onClose: () =>
           <label key={p.id} className={`bolt-cut-sm ${chipCls(protos.includes(p.id))}`}>
             <input type="checkbox" className="!w-3.5 !h-3.5" checked={protos.includes(p.id)}
               onChange={e => setProtos(e.target.checked ? [...protos, p.id] : protos.filter(x => x !== p.id))} />
-            <span dir="ltr">{p.name}{p.id === 'sudoku' ? ' (experimental)' : ''}</span></label>)}</div>
-        <p className="text-[11px] text-warning mt-1">{t('sudokuExperimental')}</p></div>
+            <span dir="ltr">{p.name}{(p.id === 'sudoku' || p.id === 'hysteria2') ? ' (experimental)' : ''}</span></label>)}</div>
+        <p className="text-[11px] text-warning mt-1">{t('sudokuExperimental')}</p>
+        <p className="text-[11px] text-warning mt-1">{t('hy2Experimental')}</p></div>
       {inbounds.length > 0 && <div><label className={label}>{t('userInbounds')}</label>
         <div className="flex flex-wrap gap-2">{inbounds.map((ib: any) =>
           <label key={ib.id} className={`bolt-cut-sm ${chipCls(ibChecked(ib.id))}`}>

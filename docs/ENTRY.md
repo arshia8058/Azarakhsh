@@ -28,7 +28,8 @@ TLS خودامضا عمداً انتخاب نشد: کلاینت‌ها SNI=IP و
 | AmneziaWG | ❌ پورت UDP جدا | با WireGuard روی یک سوکت UDP قابل تفکیک نیست |
 | Shadowsocks tcp، VLESS/VMess/Trojan tcp، Reality | ❌ پورت جدا | خام‌اند؛ مسیر/SNI برای مسیریابی ندارند |
 | Sudoku | ❌ پورت جدا | سرویس مستقل خودش |
-| Hysteria2/TUIC | — | در پروژه نیستند (Hysteria2 به دستور مالک حذف شد) |
+| Hysteria2 | ❌ پورت UDP جدا | قفل‌دار (gated): پیش‌فرض خاموش/تأییدنشده، تا تست واقعی گوشی لینک نمی‌آید |
+| TUIC | — | در پروژه نیست |
 
 XHTTP به‌تنهایی «همه‌چیز روی یک پورت» نمی‌کند؛ اشتراک واقعی از مسیریابی HTTP
 (مسیر برای ws/xhttp/httpupgrade و serviceName برای grpc) می‌آید، نه از XHTTP.

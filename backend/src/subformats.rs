@@ -2,8 +2,17 @@
 //! parsing the very client links the base64 subscription serves — one
 //! source of truth, so the formats can never drift from the links.
 //! Only protocols these clients terminate are emitted (vless, vmess,
-//! trojan, shadowsocks incl. SS-WS plugin, and Sudoku for Mihomo);
+//! trojan, shadowsocks incl. SS-WS plugin, Sudoku, and gated
+//! Hysteria2 once verified — build_links withholds it before);
 //! WireGuard/MTProto stay in the base64 subscription and on the page.
+//! Hysteria2 fields (verified 2026-12-25 against Mihomo/sing-box
+//! docs): Clash `type: hysteria2` + password/sni/skip-cert-verify/
+//! obfs/obfs-password/up/down ("50 Mbps" strings) and `fingerprint`
+//! = cert SHA256 hex pin; sing-box `type: hysteria2` +
+//! password/up_mbps/down_mbps/obfs{type,password}/tls{server_name,
+//! insecure,alpn:[h3]}. sing-box has NO cert-fingerprint pin field
+//! (only SPKI `certificate_public_key_sha256`, a different value),
+//! so pinnedCA256 is emitted only to Clash, never invented there.
 //! Sudoku appears in Clash YAML (Mihomo) and sing-box JSON
 //! (Hiddify/sing-box-extended `type: sudoku`, fields verified from
 //! Hiddify docs 2026-12-23; Hiddify notes it was tested only
@@ -35,6 +44,15 @@ pub struct Proxy {
     /// Sudoku packed downlink (link x:true): enable_pure_downlink
     /// must be false on client AND server, or download breaks.
     pub sudoku_packed_downlink: bool,
+    /// Hysteria2: skip cert verification (link insecure=1).
+    pub insecure: bool,
+    /// Hysteria2 cert SHA256 pin (64 hex, link pinnedCA256).
+    pub pinned_ca256: String,
+    /// Hysteria2 salamander obfs password; empty = obfs off.
+    pub obfs_password: String,
+    /// Hysteria2 Brutal rates Mbps; 0 = unset (BBR).
+    pub up_mbps: i64,
+    pub down_mbps: i64,
 }
 
 fn pct_decode(s: &str) -> String {
@@ -67,7 +85,7 @@ fn param<'a>(params: &'a [(String, String)], key: &str) -> &'a str {
 }
 
 /// Parse one client link. None for protocols clash/sing-box profiles
-/// do not carry here (wireguard, mtproto, hysteria2).
+/// do not carry here (wireguard, mtproto).
 pub fn parse_link(link: &str) -> Option<Proxy> {
     let (scheme, rest) = link.split_once("://")?;
     if scheme == "vmess" {
@@ -83,6 +101,8 @@ pub fn parse_link(link: &str) -> Option<Proxy> {
             sni: g("sni"), host: g("host"), path: g("path"), plugin: String::new(),
             reality_public_key: String::new(), reality_short_id: String::new(),
             sudoku_httpmask_mode: String::new(), sudoku_packed_downlink: false,
+            insecure: false, pinned_ca256: String::new(),
+            obfs_password: String::new(), up_mbps: 0, down_mbps: 0,
         });
     }
     if scheme == "sudoku" {
@@ -104,9 +124,11 @@ pub fn parse_link(link: &str) -> Option<Proxy> {
             reality_short_id: String::new(), sudoku_httpmask_mode: mode,
             sudoku_packed_downlink:
                 v.get("x").and_then(|x| x.as_bool()) == Some(true),
+            insecure: false, pinned_ca256: String::new(),
+            obfs_password: String::new(), up_mbps: 0, down_mbps: 0,
         });
     }
-    if !matches!(scheme, "vless" | "trojan" | "ss") { return None; }
+    if !matches!(scheme, "vless" | "trojan" | "ss" | "hysteria2") { return None; }
     let (before_frag, frag) = rest.split_once('#').unwrap_or((rest, ""));
     let name = pct_decode(frag);
     let (authority, query) = before_frag.split_once('?').unwrap_or((before_frag, ""));
@@ -128,7 +150,18 @@ pub fn parse_link(link: &str) -> Option<Proxy> {
         reality_public_key: param(&params, "pbk").to_string(),
         reality_short_id: param(&params, "sid").to_string(),
         sudoku_httpmask_mode: String::new(), sudoku_packed_downlink: false,
+        insecure: matches!(param(&params, "insecure"), "1" | "true"),
+        pinned_ca256: param(&params, "pinnedCA256").to_string(),
+        obfs_password: if param(&params, "obfs") == "salamander" {
+            param(&params, "obfs-password").to_string()
+        } else { String::new() },
+        up_mbps: param(&params, "upmbps").parse().unwrap_or(0),
+        down_mbps: param(&params, "downmbps").parse().unwrap_or(0),
     };
+    if scheme == "hysteria2" {
+        p.transport = "udp".into();
+        p.security = "tls".into();
+    }
     if p.transport.is_empty() { p.transport = "tcp".into(); }
     if p.security.is_empty() { p.security = "none".into(); }
     if scheme == "ss" {
@@ -215,9 +248,33 @@ pub fn clash_yaml(proxies: &[Proxy]) -> String {
                     yaml_str(if p.sudoku_httpmask_mode == "off" { "legacy" }
                              else { &p.sudoku_httpmask_mode })));
             }
+            "hysteria2" => {
+                out.push_str(&format!("    password: {}\n", yaml_str(&p.credential)));
+                if !p.sni.is_empty() {
+                    out.push_str(&format!("    sni: {}\n", yaml_str(&p.sni)));
+                }
+                out.push_str(&format!(
+                    "    skip-cert-verify: {}\n    alpn:\n      - h3\n",
+                    p.insecure));
+                if crate::settings::normalize_pinned_ca256(&p.pinned_ca256).is_some() {
+                    out.push_str(&format!("    fingerprint: {}\n",
+                        yaml_str(&p.pinned_ca256.to_ascii_lowercase())));
+                }
+                if !p.obfs_password.is_empty() {
+                    out.push_str(&format!(
+                        "    obfs: salamander\n    obfs-password: {}\n",
+                        yaml_str(&p.obfs_password)));
+                }
+                if p.up_mbps > 0 {
+                    out.push_str(&format!("    up: \"{} Mbps\"\n", p.up_mbps));
+                }
+                if p.down_mbps > 0 {
+                    out.push_str(&format!("    down: \"{} Mbps\"\n", p.down_mbps));
+                }
+            }
             _ => {}
         }
-        if p.kind != "ss" && p.kind != "sudoku" {
+        if p.kind != "ss" && p.kind != "sudoku" && p.kind != "hysteria2" {
             if p.security == "tls" || p.security == "reality" {
                 out.push_str("    tls: true\n");
                 let sni = if p.sni.is_empty() { &p.server } else { &p.sni };
@@ -296,9 +353,22 @@ pub fn singbox_outbound(p: &Proxy) -> Value {
                     json!({"enabled": true, "mode": p.sudoku_httpmask_mode})
                 };
             }
+            "hysteria2" => {
+                o["type"] = json!("hysteria2");
+                o["password"] = json!(p.credential);
+                if p.up_mbps > 0 { o["up_mbps"] = json!(p.up_mbps); }
+                if p.down_mbps > 0 { o["down_mbps"] = json!(p.down_mbps); }
+                if !p.obfs_password.is_empty() {
+                    o["obfs"] = json!({"type": "salamander",
+                        "password": p.obfs_password});
+                }
+                o["tls"] = json!({"enabled": true,
+                    "server_name": if p.sni.is_empty() { &p.server } else { &p.sni },
+                    "insecure": p.insecure, "alpn": ["h3"]});
+            }
             _ => { o["type"] = json!(p.kind); }
         }
-        if p.kind != "ss" && p.kind != "sudoku" {
+        if p.kind != "ss" && p.kind != "sudoku" && p.kind != "hysteria2" {
             if p.security == "tls" || p.security == "reality" {
                 let mut tls = json!({"enabled": true,
                     "server_name": if p.sni.is_empty() { &p.server } else { &p.sni },
@@ -335,7 +405,7 @@ pub fn singbox_outbound(p: &Proxy) -> Value {
 pub fn singbox_json(proxies: &[Proxy]) -> Value {
     let usable: Vec<&Proxy> = proxies.iter()
         .filter(|p| matches!(p.kind.as_str(),
-                "vless" | "vmess" | "trojan" | "ss" | "sudoku")
+                "vless" | "vmess" | "trojan" | "ss" | "sudoku" | "hysteria2")
             && p.transport != "xhttp")
         .collect();
     let mut outbounds: Vec<Value> = vec![json!({
@@ -345,7 +415,7 @@ pub fn singbox_json(proxies: &[Proxy]) -> Value {
     })];
     for p in proxies {
         if !matches!(p.kind.as_str(),
-            "vless" | "vmess" | "trojan" | "ss" | "sudoku") { continue; }
+            "vless" | "vmess" | "trojan" | "ss" | "sudoku" | "hysteria2") { continue; }
         // sing-box has no xhttp transport; a tcp-shaped entry
         // would be a dead config. xhttp stays in base64/clash-less
         // clients (v2rayNG/Xray).
@@ -419,6 +489,45 @@ mod tests {
         assert_eq!(ob["http_mask"]["mode"], "legacy");
         assert_eq!(ob["enable_pure_downlink"], false,
             "packed downlink (x:true) must reach sing-box outbound");
+    }
+
+    #[test]
+    fn hysteria2_in_clash_and_singbox_with_verified_fields() {
+        let pin = "ab".repeat(32);
+        let link = format!(
+            "hysteria2://pw123@example.org:8445/?sni=example.org&insecure=1&alpn=h3&pinnedCA256={pin}&upmbps=50&downmbps=100&obfs=salamander&obfs-password=obfspw#HY2");
+        let ps = parse_links(&[("hysteria2".into(), link)]);
+        assert_eq!(ps.len(), 1);
+        assert_eq!(ps[0].kind, "hysteria2");
+        assert!(ps[0].insecure && ps[0].up_mbps == 50 && ps[0].down_mbps == 100);
+        let yaml = clash_yaml(&ps);
+        for needle in ["type: hysteria2", "password: \"pw123\"",
+                       "sni: \"example.org\"", "skip-cert-verify: true",
+                       "obfs: salamander", "obfs-password: \"obfspw\"",
+                       "up: \"50 Mbps\"", "down: \"100 Mbps\""] {
+            assert!(yaml.contains(needle), "clash hy2 missing {needle}:\n{yaml}");
+        }
+        assert!(yaml.contains(&format!("fingerprint: \"{pin}\"")), "{yaml}");
+        let cfg = singbox_json(&ps);
+        let ob = &cfg["outbounds"][1];
+        assert_eq!(ob["type"], "hysteria2");
+        assert_eq!(ob["password"], "pw123");
+        assert_eq!(ob["up_mbps"], 50);
+        assert_eq!(ob["down_mbps"], 100);
+        assert_eq!(ob["obfs"]["type"], "salamander");
+        assert_eq!(ob["obfs"]["password"], "obfspw");
+        assert_eq!(ob["tls"]["server_name"], "example.org");
+        assert_eq!(ob["tls"]["insecure"], true);
+        assert_eq!(ob["tls"]["alpn"][0], "h3");
+        assert!(!cfg.to_string().contains(&pin), "{cfg}");
+        assert!(ob["tls"].get("certificate_public_key_sha256").is_none());
+        let ps = parse_links(&[("hysteria2".into(),
+            "hysteria2://pw@example.org:8445/?insecure=0#HY2".into())]);
+        let yaml = clash_yaml(&ps);
+        assert!(!yaml.contains("obfs") && !yaml.contains("Mbps"), "{yaml}");
+        assert!(yaml.contains("skip-cert-verify: false"), "{yaml}");
+        let ob = singbox_json(&ps)["outbounds"][1].clone();
+        assert!(ob.get("up_mbps").is_none() && ob.get("obfs").is_none(), "{ob}");
     }
 
     #[test]

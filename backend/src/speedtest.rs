@@ -403,6 +403,8 @@ async fn build_targets(pool: &SqlitePool) -> (Vec<Target>, String) {
             reality_short_id: ib.extra.get("reality_short_id")
                 .and_then(|v| v.as_str()).unwrap_or("").to_string(),
             sudoku_httpmask_mode: String::new(), sudoku_packed_downlink: false,
+            insecure: false, pinned_ca256: String::new(),
+            obfs_password: String::new(), up_mbps: 0, down_mbps: 0,
         };
         // Loopback variant: dial the core inbound directly. TLS that
         // a reverse proxy terminates (tls_mode=proxy) is absent here;
@@ -768,6 +770,8 @@ mod tests {
             path: "/vireon-ss".into(), plugin: plugin.into(),
             reality_public_key: String::new(), reality_short_id: String::new(),
             sudoku_httpmask_mode: String::new(), sudoku_packed_downlink: false,
+            insecure: false, pinned_ca256: String::new(),
+            obfs_password: String::new(), up_mbps: 0, down_mbps: 0,
         }
     }
 

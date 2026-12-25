@@ -209,9 +209,10 @@ async fn secrets_encrypted_at_rest_migration_and_errors() {
     let bob_creds: Vec<String> = sqlx::query_scalar(
         "SELECT credential FROM user_protocols WHERE user_id=?")
         .bind(bob_id).fetch_all(&pool).await.unwrap();
-    // 7 protocol rows; Sudoku is opt-in, so its credential is the
-    // empty placeholder (no key derived) and the rest are encrypted.
-    assert_eq!(bob_creds.len(), 7);
+    // 8 protocol rows; Sudoku is opt-in, so its credential is the
+    // empty placeholder (no key derived) and the rest (incl.
+    // gated Hysteria2) are encrypted.
+    assert_eq!(bob_creds.len(), 8);
     assert_eq!(bob_creds.iter().filter(|c| c.is_empty()).count(), 1);
     assert!(bob_creds.iter().filter(|c| !c.is_empty())
                 .all(|c| c.starts_with("enc:v1:")),

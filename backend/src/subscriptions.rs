@@ -228,8 +228,21 @@ pub async fn build_links(pool: &SqlitePool, user: &Value) -> ApiResult<Vec<(Stri
         // all derive from build_links) until an admin confirms a
         // real phone test. Never emit a fake/experimental link.
         if proto == "sudoku" && !ps.sudoku_verified { continue; }
+        // Hysteria2 verified gate (same pattern): no link in any
+        // format (raw/HTML/Clash/sing-box all derive from
+        // build_links) until enabled AND verified after a real
+        // phone test.
+        if proto == "hysteria2" && !ps.hysteria2_verified { continue; }
         if let Some(r) = rows.iter().find(|r| r.get::<String, _>("protocol") == proto) {
-            let proto_host = if ps.host.is_empty() { host.clone() } else { ps.host.clone() };
+            // Plain WireGuard falls back to the front domain like
+            // AmneziaWG: the global host is often the HTTPS-proxy
+            // panel domain, which does not forward UDP. An
+            // explicit per-protocol host still wins.
+            let proto_host = if proto == "wireguard" {
+                protocols::wireguard_endpoint_host(
+                    &ps.host, &host, &crate::inbounds::front_domain())
+            } else if ps.host.is_empty() { host.clone() }
+            else { ps.host.clone() };
             let extra: Value = serde_json::from_str(&r.get::<String, _>("extra_json"))
                 .map_err(|e| ApiError::internal(format!(
                     "corrupt extra_json for {proto}: {e}")))?;
@@ -241,21 +254,27 @@ pub async fn build_links(pool: &SqlitePool, user: &Value) -> ApiResult<Vec<(Stri
                 keepalive: ps.keepalive, dns: &ps.dns,
                 up_mbps: ps.up_mbps, down_mbps: ps.down_mbps,
                 obfs_password: &ps.obfs_password, wg_ws: ps.wg_ws, reality_public_key: "", reality_short_id: "" };
-            // MTProto: secret GROUPS in telemt — the default shared
-            // secret, or the user's assigned sponsor-channel group
-            // secret when that channel is active (valid adtag).
-            let cred = if proto == "mtproto" {
+            // MTProto: secret GROUPS in telemt — the user's sponsor
+            // channel group secret + sponsor SNI, or (sponsor active)
+            // the direct instance's secret + direct SNI so nginx
+            // routes them to the direct-DC core, never the ME hop.
+            let (cred, mt_sni) = if proto == "mtproto" {
                 if ps.mtproto_secret.is_empty() {
                     tracing::warn!("mtproto link skipped: shared secret not configured");
                     continue;
                 }
-                crate::sponsor::effective_secret(
+                let (direct_sni, _) = crate::sponsor::effective_direct_sni(
+                    &ps.mtproto_direct_sni, &ps.sni);
+                crate::sponsor::effective_link(
                     pool, user["id"].as_i64().unwrap_or(0),
-                    &ps.mtproto_secret).await?
-            } else { credentials[proto].clone() };
+                    &ps.mtproto_secret, &ps.sni, &direct_sni).await?
+            } else { (credentials[proto].clone(), String::new()) };
             let link_result = if proto == "sudoku" {
                 protocols::sudoku_link(&cred, &proto_host, ps.port, &name,
                     &ps.sudoku_httpmask_mode, ps.sudoku_packed_downlink)
+            } else if proto == "mtproto" {
+                let mt_ctx = protocols::LinkCtx { sni: &mt_sni, ..ctx };
+                protocols::client_link(proto, &cred, &extra, &mt_ctx)
             } else {
                 protocols::client_link(proto, &cred, &extra, &ctx)
             };
@@ -434,10 +453,20 @@ pub fn render_sub_page(user: &Value, links: &[(String, String)], geo: &geo::GeoI
             // WireGuard also gets a standard .conf download: several
             // clients mishandle wireguard:// links (routeless /
             // AmneziaWG-obfs import) while the plain .conf works.
+            // AmneziaWG gets its own .conf download (route already
+            // existed): the official AmneziaWG app imports the
+            // .conf file directly, which is the reliable path when
+            // amneziawg:// links are mishandled.
             let wg_block = if proto == "wireguard" && !token.is_empty() {
                 format!(r#"<a class="ghost dl" href="/sub/{token}/wireguard.conf" download>دانلود فایل WireGuard</a>"#,
                     token = html_escape(token))
+            } else if proto == "amneziawg" && !token.is_empty() {
+                format!(r#"<a class="ghost dl" href="/sub/{token}/amneziawg.conf" download>دانلود فایل AmneziaWG</a>"#,
+                    token = html_escape(token))
             } else { String::new() };
+            let awg_hint = if proto == "amneziawg" {
+                r#"<p class="muted" style="margin:10px 0 0">برای AmneziaWG برنامه رسمی <b dir="ltr">AmneziaWG</b> را نصب کنید، فایل <span dir="ltr">.conf</span> را با دکمه بالا دانلود کنید و داخل برنامه از بخش افزودن تونل، همان فایل را وارد (Import) کنید.</p>"#
+            } else { "" };
             format!(r#"<div class="cfg">
 <div class="cfg-head"><span class="cfg-name">{name}</span><span class="muted" dir="ltr">{proto}</span></div>
 <textarea class="cfg-link" dir="ltr" readonly rows="2" id="cfg-{i}">{link}</textarea>
@@ -445,7 +474,7 @@ pub fn render_sub_page(user: &Value, links: &[(String, String)], geo: &geo::GeoI
 <button type="button" class="copy" data-copy-target="cfg-{i}" onclick="copyCfg(this)">کپی کانفیگ</button>
 {wg_block}
 {qr_block}
-</div></div>"#,
+</div>{awg_hint}</div>"#,
                 name = html_escape(&geo::config_name(geo, proto)),
                 proto = html_escape(proto),
                 link = html_escape(link))
@@ -469,6 +498,8 @@ pub fn render_sub_page(user: &Value, links: &[(String, String)], geo: &geo::GeoI
 <p class="muted">برنامه <b dir="ltr">Streisand</b> یا <b dir="ltr">Shadowrocket</b> را نصب کنید، لینک اشتراک را کپی کنید و در برنامه گزینه افزودن از کلیپ‌بورد/اشتراک را بزنید؛ یا QR هر کانفیگ را اسکن کنید.</p></div>
 <div class="guide"><h3>💻 ویندوز (Windows)</h3>
 <p class="muted">برنامه <b dir="ltr">v2rayN</b> یا <b dir="ltr">Hiddify</b> را نصب کنید، لینک اشتراک را در بخش Subscription اضافه کنید و به‌روزرسانی اشتراک را بزنید تا همه کانفیگ‌ها بیایند.</p></div>
+<div class="guide"><h3>🛡 AmneziaWG</h3>
+<p class="muted">برنامه رسمی <b dir="ltr">AmneziaWG</b> را نصب کنید. در بخش کانفیگ‌ها روی «دانلود فایل AmneziaWG» بزنید، بعد داخل برنامه از بخش افزودن تونل، فایل <span dir="ltr">.conf</span> دانلودشده را وارد (Import) و اتصال را روشن کنید. فایل AmneziaWG با برنامه معمولی WireGuard کار نمی‌کند و برعکس.</p></div>
 <p class="muted">بعد از وارد کردن اشتراک، یک کانفیگ را انتخاب و اتصال را روشن کنید. اگر کانفیگی وصل نشد، کانفیگ دیگری را امتحان کنید.</p>
 </div>"#;
     let total_s = if unlimited { "نامحدود".to_string() } else { fmt_bytes(total) };
@@ -751,11 +782,17 @@ async fn public_wg_conf(
     if awg && !ps.awg_enabled {
         return Err(ApiError::not_found("amneziawg not enabled"));
     }
-    let host = if awg && !crate::inbounds::front_domain().is_empty() {
-        crate::inbounds::front_domain()
-    } else if ps.host.is_empty() {
-        map.get("host").cloned().unwrap_or_else(|| "example.com".into())
-    } else { ps.host.clone() };
+    // AmneziaWG always prefers the front domain; plain WireGuard
+    // falls back to it when no explicit host is set (same rule as
+    // build_links), instead of the HTTPS-proxy global host.
+    let front = crate::inbounds::front_domain();
+    let host = if awg && !front.is_empty() {
+        front
+    } else {
+        let global = map.get("host").cloned()
+            .unwrap_or_else(|| "example.com".into());
+        protocols::wireguard_endpoint_host(&ps.host, &global, &front)
+    };
     let wg_pub = wg_server_public(&pool).await?;
     let credential = secrets::decrypt_secret(&row.get::<String, _>("credential"))
         .map_err(|e| ApiError::internal(format!("wireguard credential: {e}")))?;
@@ -819,4 +856,37 @@ pub async fn public_info(State(state): State<AppState>, Path(token): Path<String
         "server_flag": geo.flag(),
         "geo": geo.to_json(),
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sub_page_amneziawg_conf_download_and_guidance() {
+        let user = json!({"username": "alice", "status": "active",
+            "used_bytes": 0, "volume_limit_bytes": 0,
+            "upload_bytes": 0, "download_bytes": 0});
+        let geo = geo::GeoInfo { country_code: String::new(),
+            country_name: String::new(), city: String::new(),
+            source: String::new(), checked_at: 0, manual: false,
+            ip: String::new() };
+        let links = vec![
+            ("wireguard".to_string(), "wireguard://x".to_string()),
+            ("amneziawg".to_string(), "amneziawg://x".to_string()),
+        ];
+        let page = render_sub_page(&user, &links, &geo, "tok123");
+        assert!(page.contains(
+            r#"href="/sub/tok123/wireguard.conf""#), "wg conf button");
+        assert!(page.contains(
+            r#"href="/sub/tok123/amneziawg.conf""#), "awg conf button");
+        assert!(page.contains("دانلود فایل AmneziaWG"), "awg label");
+        // Guidance: official app imports the .conf file.
+        assert!(page.contains("برنامه رسمی"), "official app guidance");
+        assert!(page.contains("Import"), "import guidance");
+        // No token -> no download buttons at all.
+        let page = render_sub_page(&user, &links, &geo, "");
+        assert!(!page.contains("amneziawg.conf"), "no token, no awg dl");
+        assert!(!page.contains("wireguard.conf"), "no token, no wg dl");
+    }
 }

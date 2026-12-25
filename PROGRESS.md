@@ -228,7 +228,7 @@
   update check needs operator update_url (no official release feed);
   resource history only covers polled periods + hourly maintenance;
   timezone setting is stored/displayed, timestamps remain epoch/UTC
-  internally; Hysteria2/OpenVPN remain removed by owner decision.
+  internally; Hysteria2 re-added gated (default off/unverified, owner decision 2026-12-25); OpenVPN remains removed by owner decision.
 - Real protocol E2E, real install/upgrade, and phone tests still
   require an owner-approved server (docs/E2E_CHECKLIST.md); nothing
   here was run against a live core, and no proxy/VPN ran on this VM.

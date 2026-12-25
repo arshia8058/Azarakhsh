@@ -95,6 +95,11 @@ export default function Sponsor() {
   };
   const { data, error, loading, reload } =
     useFetch(async () => api.get('/sponsor-channels'));
+  const [stats, setStats] = useState<any>(null);
+  const loadStats = async () => {
+    try { setStats(await api.get('/sponsor-channels/mtproto-stats')); }
+    catch { setStats({ available: false }); }
+  };
   if (loading) return <Spinner />;
   if (error) return <ErrorBox error={error} onRetry={reload} />;
   const channels: any[] = data?.channels ?? [];
@@ -138,7 +143,10 @@ export default function Sponsor() {
       </p>
       <p className="text-xs text-muted mt-2" dir="ltr">
         {t('sponsorCore')} · {mt.host || '—'}:{mt.port} · SNI {mt.sni || '—'}
+        {mt.split ? ` · direct SNI ${mt.direct_sni} :${mt.direct_port}` : ''}
       </p>
+      {mt.split && <p className="text-sm text-warning leading-relaxed mt-2">
+        {t('mtSplitHint')}</p>}
       <div className="text-primaryText mt-3"><Diagram /></div>
       <div className="flex flex-wrap gap-2 mt-3">
         <button className={btnPrimary}
@@ -147,6 +155,41 @@ export default function Sponsor() {
         <button className={btnGhost} onClick={() => setShowGuide(!showGuide)}>
           {t('sponsorGuide')}</button>
       </div>
+    </Card>
+    <Card>
+      <div className="flex flex-wrap items-center gap-3">
+        <p className="font-extrabold flex-1">{t('mtStats')}</p>
+        <button className={btnGhost} onClick={loadStats}>
+          {t('mtStatsRefresh')}</button>
+      </div>
+      {stats && (stats.available
+        ? <div className="space-y-3 mt-3">
+            {[['sponsor', t('mtStatsSponsor')],
+              ['direct', t('mtStatsDirect')]].map(([key, lbl]) => {
+              const inst = stats.instances?.[key];
+              if (!inst) return null;
+              return <div key={key}>
+                <p className="font-bold text-sm">{lbl}</p>
+                {inst.available && inst.groups?.length
+                  ? <div className="overflow-x-auto"><table className="text-sm mt-1">
+                      <thead><tr className="text-muted text-xs">
+                        <th className="text-start pe-4">{t('mtStatsGroup')}</th>
+                        <th className="text-start pe-4">{t('mtStatsConns')}</th>
+                        <th className="text-start">{t('mtStatsTraffic')}</th>
+                      </tr></thead>
+                      <tbody>{inst.groups.map((g: any) => <tr key={g.group}>
+                        <td className="pe-4" dir="ltr">{g.group}</td>
+                        <td className="pe-4">{g.current_connections ?? '—'}</td>
+                        <td dir="ltr">{g.total_octets != null
+                          ? `${(g.total_octets / 1048576).toFixed(1)} MiB`
+                          : '—'}</td>
+                      </tr>)}</tbody></table></div>
+                  : <p className="text-sm text-muted">{t('mtStatsUnavailable')}</p>}
+              </div>;
+            })}
+          </div>
+        : <p className="text-sm text-muted mt-2">{t('mtStatsUnavailable')}</p>)}
+      <p className="text-xs text-muted leading-relaxed mt-3">{t('mtStatsNote')}</p>
     </Card>
     <Card>
       <p className="font-extrabold">{t('sponsorHashGen')}</p>

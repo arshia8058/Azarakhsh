@@ -605,7 +605,9 @@ pub async fn create(
     for (proto, cred, extra) in protocols::generate_credentials(id) {
         let enabled = body.protocols.as_ref()
             .map(|list| list.iter().any(|p| p == &proto))
-            .unwrap_or(proto != "sudoku");
+            // Sudoku + Hysteria2 are gated/opt-in: new users get
+            // them disabled unless the admin ticks them explicitly.
+            .unwrap_or(!matches!(proto.as_str(), "sudoku" | "hysteria2"));
         // Encrypted at rest when a server key is configured.
         let cred = secrets::encrypt_secret(&cred).map_err(ApiError::internal)?;
         sqlx::query("INSERT INTO user_protocols(user_id,protocol,credential,extra_json,enabled) VALUES(?,?,?,?,?)")
@@ -666,13 +668,29 @@ pub async fn detail(State(state): State<AppState>, Extension(ctx): Extension<Adm
         // Frontend-shaped configs: real links for enabled protocols.
         let links: HashMap<String, String> = subscriptions::build_links(&pool, &user).await?
             .into_iter().collect();
-        user["configs"] = json!(proto_rows.iter().map(|(p, en)| {
+        let mut configs: Vec<Value> = vec![];
+        for (p, en) in &proto_rows {
             let link = links.get(p).cloned().unwrap_or_default();
             let has = links.contains_key(p);
-            json!({"id": p, "protocol": p, "config": link, "link": link,
-                   "enabled": *en && has,
-                   "status": if *en && has { "enabled" } else { "disabled" }})
-        }).collect::<Vec<_>>());
+            configs.push(json!({"id": p, "protocol": p, "config": link,
+                   "link": link, "enabled": *en && has,
+                   "status": if *en && has { "enabled" } else { "disabled" }}));
+            // AmneziaWG is a variant of the WireGuard row (same
+            // keypair, no own DB protocol row): surface its link
+            // as its own config row right after WireGuard when
+            // build_links emitted one, instead of hiding it from
+            // the panel user detail.
+            if p == "wireguard" {
+                if let Some(awg_link) = links.get("amneziawg") {
+                    configs.push(json!({
+                        "id": "amneziawg", "protocol": "amneziawg",
+                        "config": awg_link, "link": awg_link,
+                        "enabled": *en,
+                        "status": if *en { "enabled" } else { "disabled" }}));
+                }
+            }
+        }
+        user["configs"] = json!(configs);
         user["subscription"] = subscriptions::status_json(&pool, id).await;
     }
     {

@@ -69,8 +69,9 @@ AZARAKHSH یک پنل مدیریت مستقل و از صفر ساخته‌شده
 - **پروتکل‌ها و اینباندها:** VLESS، VMess، Trojan و Shadowsocks با
   اینباندهای قابل‌ساخت مثل پنل‌های حرفه‌ای (ترنسپورت
   tcp/ws/grpc/httpupgrade/xhttp و امنیت none/tls/reality)، به‌علاوه
-  WireGuard و ‏MTProto (پروکسی تلگرام). Hysteria2 به درخواست صاحب
-  پروژه حذف شده است. SNI و Host
+  WireGuard و ‏MTProto (پروکسی تلگرام) و Hysteria2 قفل‌دار
+  (پیش‌فرض خاموش و تأییدنشده؛ تا تست واقعی روی گوشی لینک نمی‌آید).
+  SNI و Host
   روی پیش‌فرض می‌مانند و هرکس خواست از بخش اینباند عوض می‌کند.
 - **تشخیص خودکار کشور سرور** از IP عمومی (GeoIP) با پرچم در نام همه
   کانفیگ‌ها، کش در دیتابیس و امکان اصلاح دستی توسط مدیر.
@@ -365,8 +366,11 @@ https://your-panel.example/sub/<token>
 | Shadowsocks | 8388 | TCP/UDP | — (رمزنگاری داخلی، chacha20-ietf-poly1305) | sing-box |
 | WireGuard | 51820 | UDP | — (رمزنگاری داخلی) | sing-box endpoint / ابزار استاندارد |
 | MTProto | 8446 | TCP | FakeTLS | سرویس مستقل (مثل mtg) |
+| Hysteria2 (قفل‌دار) | 8445 | UDP | TLS | sing-box |
 
-Hysteria2 به درخواست صاحب پروژه از پنل حذف شده است. برای
+Hysteria2 قفل‌دار است: پیش‌فرض خاموش/تأییدنشده و تا تست واقعی
+روی گوشی و تیک «تأیید شده» هیچ لینکی در اشتراک نمی‌آید (پورت
+پیش‌فرض عمومی 8445/UDP). برای
 VLESS/VMess/Trojan/Shadowsocks می‌توانید از صفحه **«اینباندها»** چند
 اینباند با ترنسپورت tcp/ws/grpc/httpupgrade/xhttp و امنیت
 none/tls/reality بسازید؛ اینباندهای فعال مستقیم در ساب‌لینک می‌آیند و
@@ -446,7 +450,7 @@ Allocation و پورت دوم، دامنه، نصب دستی، Startup و رفع
 - **Shadowsocks:** روی پورت اصلی (UDP مستقیم + TCP از راه WebSocket) ✅
 - **WireGuard:** مستقیم روی UDP پورت دوم؛ سرور سالم است ولی بعضی
   اینترنت‌ها UDP پورت بالا را می‌بندند ⚠️
-- **Hysteria2:** از پنل حذف شده است.
+- **Hysteria2:** قفل‌دار روی UDP پورت 25167؛ هنوز روی گوشی تأیید نشده و تا آن موقع لینک نمی‌آید.
 
 ## بکاپ و بازیابی
 
@@ -650,7 +654,8 @@ a real backend — no fake stats.
 - Inbounds like professional panels (VLESS/VMess/Trojan/Shadowsocks,
   transports tcp/ws/grpc/httpupgrade/xhttp, security
   none/tls/reality; SNI/Host default but editable) plus WireGuard
-  and MTProto. Hysteria2 was removed by owner request.
+  and MTProto, plus gated Hysteria2 (default off/unverified; no
+  subscription link until a real phone test).
 - Automatic GeoIP country detection from the server public IP (cached,
   manual override wins, Unknown instead of guessing) and
   `<flag> <Country> | <PROTOCOL>` config naming

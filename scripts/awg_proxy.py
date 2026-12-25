@@ -38,6 +38,21 @@ peer for a session is identified by decrypting the initiation's
 static key with the server private key (Noise IK), exactly as
 the WG responder does. mac2/cookie handling is untouched.
 
+The decrypted peer static key is accepted for reply mac1
+recompute whether or not it appears in the awg0.conf [Peer]
+list: sing-box is the authenticator and rejects unknown peers
+itself, while a stale conf peer list (new user synced to
+sing-box before this proxy reloaded) must not break the reply
+mac1 for a legitimate peer. mac1 needs only the peer *public*
+key, so this leaks nothing. Every new initiation replaces (or,
+when decryption fails, clears) the session's peer key, so a
+shared NAT address can never inherit the previous peer's mac1.
+The conf peer list is still reloaded when awg0.conf changes on
+disk (mtime), and the proxy logs first-packet-per-session and
+periodic counters (sizes/direction/counts only — no keys, no
+client IPs) so a silent log means no packets arrived, not a
+dead logger.
+
 Config: obfuscation params + ListenPort are read from the
 panel-generated awg0.conf (scripts/sync_awg.py). The plain WG
 upstream comes from VIREON_WG_UPSTREAM (host:port), else the
@@ -53,6 +68,9 @@ Env:
                           1024); new clients beyond the cap are
                           dropped (each session holds a UDP socket,
                           so an uncapped table is a socket/FD DoS)
+  VIREON_AWG_STATS_INTERVAL seconds between stats log lines
+                          (default 60; 0 disables periodic stats,
+                          first-packet session logs stay)
 """
 import base64
 import hashlib
@@ -329,13 +347,66 @@ def wg_to_client(packet, p, rand=os.urandom, peer_public=None):
 
 
 class Session:
-    __slots__ = ("client_addr", "upstream", "last_seen", "peer_public")
+    __slots__ = ("client_addr", "upstream", "last_seen", "peer_public",
+                 "seen_upstream")
 
     def __init__(self, client_addr, upstream):
         self.client_addr = client_addr
         self.upstream = upstream
         self.last_seen = time.monotonic()
         self.peer_public = None
+        self.seen_upstream = False
+
+
+def update_session_peer(session, plain, params):
+    """Set/clear the session peer key from a plain initiation.
+
+    The decrypted static key is accepted regardless of the conf
+    [Peer] list (sing-box authenticates; a stale list must not
+    break reply mac1). A failed decrypt clears any previous key
+    so replies never get mac1 for the wrong peer. Returns True
+    when a peer key was identified."""
+    if not params.server_private:
+        session.peer_public = None
+        return False
+    peer = peer_public_from_init(plain, params.server_private,
+                                 params.server_public)
+    session.peer_public = peer if peer and len(peer) == 32 else None
+    return session.peer_public is not None
+
+
+def format_stats(stats, sessions_active):
+    """One stats log line: counts/sizes only, no keys or IPs."""
+    return (
+        "awg-proxy stats "
+        f"sessions_active={sessions_active} "
+        f"sessions_total={stats.get('sessions_total', 0)} "
+        f"junk_dropped={stats.get('junk_dropped', 0)} "
+        f"to_wg={stats.get('to_wg', 0)} "
+        f"bytes_to_wg={stats.get('bytes_to_wg', 0)} "
+        f"to_client={stats.get('to_client', 0)} "
+        f"bytes_to_client={stats.get('bytes_to_client', 0)} "
+        f"session_cap_dropped={stats.get('session_cap_dropped', 0)} "
+        f"conf_reloads={stats.get('conf_reloads', 0)} "
+        f"conf_reload_errors={stats.get('conf_reload_errors', 0)}")
+
+
+def maybe_reload_peers(params, conf_path, last_mtime):
+    """Reload the conf [Peer] list when awg0.conf changed on disk.
+
+    Only peer_publics is swapped: obfuscation params / listen
+    port / server key changing under live sessions would break
+    them, and those changes arrive with a sidecar restart.
+    Returns (mtime_to_remember, reloaded). Raises on read/parse
+    error with the old list left in place; the caller logs and
+    keeps the old mtime so a fixed conf is retried."""
+    mtime = os.stat(conf_path).st_mtime
+    if last_mtime is not None and mtime == last_mtime:
+        return last_mtime, False
+    with open(conf_path) as f:
+        fresh, _upstream = parse_awg_conf(f.read())
+    params.peer_publics = fresh.peer_publics
+    return mtime, True
 
 
 def split_hostport(value, default_host="127.0.0.1"):
@@ -346,8 +417,18 @@ def split_hostport(value, default_host="127.0.0.1"):
 
 
 def serve(params, listen_addr, upstream_addr, ttl=180, ready=None,
-          max_sessions=1024):
-    """Relay loop. `ready(sock)` is called once listening (tests)."""
+          max_sessions=1024, log=None, stats_interval=60,
+          conf_path=None, conf_mtime=None):
+    """Relay loop. `ready(sock)` is called once listening (tests).
+
+    `log(line)` receives first-packet session lines and periodic
+    stats (sizes/direction/counts only — no keys, no client IPs);
+    default prints flushed, like the listening line. When
+    `conf_path` is set, the conf [Peer] list is reloaded whenever
+    the file mtime changes."""
+    if log is None:
+        def log(line):
+            print(line, flush=True)
     sel = selectors.DefaultSelector()
     listener = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -356,15 +437,27 @@ def serve(params, listen_addr, upstream_addr, ttl=180, ready=None,
     sel.register(listener, selectors.EVENT_READ, ("listener", None))
     sessions = {}       # client_addr -> Session
     by_upstream = {}    # upstream fileno -> Session
-    stats = {"junk_dropped": 0, "to_wg": 0, "to_client": 0}
+    stats = {"junk_dropped": 0, "to_wg": 0, "to_client": 0,
+             "bytes_to_wg": 0, "bytes_to_client": 0,
+             "sessions_total": 0, "session_cap_dropped": 0,
+             "conf_reloads": 0, "conf_reload_errors": 0}
+    junk_logged = False
+    reload_error_logged = False
+    last_stats = time.monotonic()
+    # Wake at least every 5s for session expiry; sooner when a
+    # shorter stats/reload cadence is configured.
+    wake = 5.0
+    if stats_interval and stats_interval > 0:
+        wake = min(wake, float(stats_interval))
     if ready:
         ready(listener)
-    print(f"awg-proxy listening udp {listen_addr[0]}:{listen_addr[1]} "
-          f"-> plain wg {upstream_addr[0]}:{upstream_addr[1]} "
-          f"(S1={params.s1} S2={params.s2})", flush=True)
+    log(f"awg-proxy listening udp {listen_addr[0]}:{listen_addr[1]} "
+        f"-> plain wg {upstream_addr[0]}:{upstream_addr[1]} "
+        f"(S1={params.s1} S2={params.s2} "
+        f"peers_in_conf={len(params.peer_publics)})")
     try:
         while True:
-            for key, _ in sel.select(timeout=5):
+            for key, _ in sel.select(timeout=wake):
                 kind, session = key.data
                 if kind == "listener":
                     try:
@@ -374,6 +467,13 @@ def serve(params, listen_addr, upstream_addr, ttl=180, ready=None,
                     plain = client_to_wg(packet, params)
                     if plain is None:
                         stats["junk_dropped"] += 1
+                        if not junk_logged:
+                            # First junk/probe packet: proof packets
+                            # reach the proxy even before any valid
+                            # handshake (size only, no source IP).
+                            junk_logged = True
+                            log("awg-proxy first junk packet dropped "
+                                f"dir=client->proxy size={len(packet)}")
                         continue
                     session = sessions.get(client_addr)
                     if session is None:
@@ -381,8 +481,7 @@ def serve(params, listen_addr, upstream_addr, ttl=180, ready=None,
                             # Cap reached: drop new clients instead
                             # of allocating unbounded sockets. Idle
                             # sessions expire below and free slots.
-                            stats["session_cap_dropped"] = \
-                                stats.get("session_cap_dropped", 0) + 1
+                            stats["session_cap_dropped"] += 1
                             continue
                         upstream = socket.socket(socket.AF_INET,
                                                  socket.SOCK_DGRAM)
@@ -393,18 +492,22 @@ def serve(params, listen_addr, upstream_addr, ttl=180, ready=None,
                         by_upstream[upstream.fileno()] = session
                         sel.register(upstream, selectors.EVENT_READ,
                                      ("upstream", session))
+                        stats["sessions_total"] += 1
+                        log("awg-proxy session start "
+                            f"dir=client->wg size={len(packet)} "
+                            f"type={_type_of(plain)} "
+                            f"sessions_active={len(sessions)}")
                     session.last_seen = time.monotonic()
                     if (_type_of(plain) == 1
-                            and len(plain) == WG_INIT_SIZE
-                            and params.server_private):
-                        peer = peer_public_from_init(
-                            plain, params.server_private,
-                            params.server_public)
-                        if peer in params.peer_publics:
-                            session.peer_public = peer
+                            and len(plain) == WG_INIT_SIZE):
+                        # Every new initiation replaces/clears the
+                        # peer key; conf-list membership is NOT
+                        # required (sing-box authenticates).
+                        update_session_peer(session, plain, params)
                     try:
                         session.upstream.send(plain)
                         stats["to_wg"] += 1
+                        stats["bytes_to_wg"] += len(plain)
                     except OSError:
                         pass
                 else:
@@ -416,10 +519,16 @@ def serve(params, listen_addr, upstream_addr, ttl=180, ready=None,
                         packet, params, peer_public=session.peer_public)
                     if obfuscated is None:
                         continue
+                    if not session.seen_upstream:
+                        session.seen_upstream = True
+                        log("awg-proxy session first reply "
+                            f"dir=wg->client size={len(obfuscated)} "
+                            f"type={_type_of(packet)}")
                     session.last_seen = time.monotonic()
                     try:
                         listener.sendto(obfuscated, session.client_addr)
                         stats["to_client"] += 1
+                        stats["bytes_to_client"] += len(obfuscated)
                     except OSError:
                         pass
             # Expire idle sessions so NAT mappings/ports do not leak.
@@ -430,12 +539,35 @@ def serve(params, listen_addr, upstream_addr, ttl=180, ready=None,
                     by_upstream.pop(session.upstream.fileno(), None)
                     session.upstream.close()
                     del sessions[addr]
+            if conf_path:
+                try:
+                    conf_mtime, reloaded = maybe_reload_peers(
+                        params, conf_path, conf_mtime)
+                    reload_error_logged = False
+                    if reloaded:
+                        stats["conf_reloads"] += 1
+                        log("awg-proxy conf peer list reloaded "
+                            f"peers_in_conf={len(params.peer_publics)}")
+                except Exception as e:
+                    # Keep the old peer list (and old mtime, so the
+                    # next wake retries once the conf is fixed).
+                    # Log/count once per failure streak, not on
+                    # every wake while the conf stays broken.
+                    if not reload_error_logged:
+                        reload_error_logged = True
+                        stats["conf_reload_errors"] += 1
+                        log("awg-proxy conf reload failed "
+                            f"({type(e).__name__}); keeping previous "
+                            "peer list")
+            if (stats_interval and stats_interval > 0
+                    and now - last_stats >= stats_interval):
+                last_stats = now
+                log(format_stats(stats, len(sessions)))
     finally:
         sel.close()
         listener.close()
         for session in sessions.values():
             session.upstream.close()
-
 
 def main():
     conf_path = os.environ.get("VIREON_AWG_CONFIG", "./awg0.conf")
@@ -462,8 +594,24 @@ def main():
         print("awg-proxy: VIREON_AWG_MAX_SESSIONS must be >= 1",
               file=sys.stderr)
         return 1
+    try:
+        stats_interval = float(os.environ.get(
+            "VIREON_AWG_STATS_INTERVAL", "60"))
+    except ValueError:
+        print("awg-proxy: VIREON_AWG_STATS_INTERVAL must be a number",
+              file=sys.stderr)
+        return 1
+    if stats_interval < 0:
+        print("awg-proxy: VIREON_AWG_STATS_INTERVAL must be >= 0",
+              file=sys.stderr)
+        return 1
+    try:
+        conf_mtime = os.stat(conf_path).st_mtime
+    except OSError:
+        conf_mtime = None
     serve(params, listen_addr, upstream_addr, ttl=ttl,
-          max_sessions=max_sessions)
+          max_sessions=max_sessions, stats_interval=stats_interval,
+          conf_path=conf_path, conf_mtime=conf_mtime)
     return 0
 
 
