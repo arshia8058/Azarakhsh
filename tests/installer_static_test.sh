@@ -154,6 +154,39 @@ assert_contains "${PROTOCOLS_MD}" "owner-approved" "PROTOCOLS.md: owner-approved
 assert_contains "${PROTOCOLS_MD}" "never claimed as real protocol proof" \
     "PROTOCOLS.md: mock tests not claimed as proof"
 
+# --- one-command installer (install-altare.sh) --------------------------------
+ONE_SH="${ROOT_DIR}/scripts/install-altare.sh"
+assert_file "${ONE_SH}"
+assert_file "${ROOT_DIR}/docs/INSTALL-FA.md"
+if bash -n "${ONE_SH}"; then ok "bash -n: scripts/install-altare.sh";
+else bad "bash -n failed: ${ONE_SH}"; fi
+assert_contains "${ONE_SH}" "--dry-run" "one-command: dry-run mode"
+assert_contains "${ONE_SH}" "SHA256SUMS" "one-command: release checksum verified"
+assert_contains "${ONE_SH}" "install_singbox.sh" "one-command: sing-box core"
+assert_contains "${ONE_SH}" "install_telemt.sh" "one-command: telemt core"
+assert_contains "${ONE_SH}" "install_xray.sh" "one-command: xray core"
+assert_contains "${ONE_SH}" "install_sudoku.sh" "one-command: sudoku core"
+assert_contains "${ONE_SH}" "install_v2ray_plugin.sh" "one-command: v2ray-plugin"
+assert_contains "${ONE_SH}" "libnginx-mod-stream" "one-command: nginx stream module"
+assert_contains "${ONE_SH}" "SERVER_PORT" "one-command: Altare port auto-detect"
+assert_contains "${ONE_SH}" "x-csrf-token" "one-command: API setup with CSRF"
+assert_contains "${ONE_SH}" '"enabled": False, "port": port("HY2_PORT")' \
+    "one-command: Hysteria2 gated off"
+assert_contains "${ONE_SH}" "chmod 600" "one-command: secrets stored 600"
+assert_contains "${ONE_SH}" "azarakhsh-startup-command.txt" \
+    "one-command: Altare Startup Command printed + saved"
+assert_not_contains "${ONE_SH}" "openvpn" "one-command: no OpenVPN"
+assert_contains "${ROOT_DIR}/docs/INSTALL-FA.md" \
+    "raw.githubusercontent.com/arshia8058/Azarakhsh/clean/scripts/install-altare.sh" \
+    "INSTALL-FA.md: one paste command documented"
+# dry-run must print a plan and change nothing (safe to execute)
+if SERVER_PORT=27623 ALLOCATED_PORTS=27623,27629,27635,27636 \
+     bash "${ONE_SH}" --dry-run >/dev/null 2>&1; then
+    ok "one-command: dry-run exits 0"
+else
+    bad "one-command: dry-run failed"
+fi
+
 # --- summary ------------------------------------------------------------------
 printf '\n%d passed, %d failed\n' "${PASS}" "${FAIL}"
 if [[ "${FAIL}" -ne 0 ]]; then

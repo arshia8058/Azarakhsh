@@ -101,6 +101,18 @@ AZARAKHSH یک پنل مدیریت مستقل و از صفر ساخته‌شده
 - برای بیلد از سورس: Rust stable و Node.js (فقط ابزار بیلد فرانت‌اند؛
   بک‌اند Node.js نیست)
 
+## نصب با یک فرمان (Altare و Ubuntu)
+
+همین یک خط را در کنسول Altare یا سرور Ubuntu پیست کنید؛ پیش‌نیازها،
+پنل، هسته‌ها، nginx و تنظیمات همه خودکار نصب می‌شوند:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/arshia8058/Azarakhsh/clean/scripts/install-altare.sh | bash
+```
+
+آموزش کامل، گزینه‌ها (`--domain`، `--ports`) و چیدمان پورت‌ها:
+[docs/INSTALL-FA.md](docs/INSTALL-FA.md)
+
 ## نصب روی Ubuntu 22.04 / 24.04
 
 > روی **Altare** (Sandbox رایگان) نصب فرق دارد و آموزش کامل جداگانه
