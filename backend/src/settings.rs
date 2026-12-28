@@ -472,6 +472,9 @@ pub fn public_view(map: &HashMap<String, String>, fallback_panel_port: u16) -> s
         "entry_mode": map.get("entry_mode").cloned().unwrap_or_else(|| "legacy".into()),
         "entry_public_ip": map.get("entry_public_ip").cloned().unwrap_or_default(),
         "entry_domain": map.get("entry_domain").cloned().unwrap_or_default(),
+        // Effective front actually used by links/nginx/hosts:
+        // VIREON_FRONT_DOMAIN env, else entry_domain above.
+        "front_domain": crate::inbounds::effective_front_domain_from_map(map),
         "entry_port": map.get("entry_port").and_then(|v| v.parse::<i64>().ok()).filter(|p| (1..=65535).contains(p)).unwrap_or(443),
         "allocated_ports": map.get("allocated_ports").cloned().unwrap_or_default(),
         "language": map.get("language").cloned().unwrap_or_else(|| "fa".into()),
@@ -647,8 +650,12 @@ pub async fn update_settings(
     for (proto, port) in port_updates {
         if !(1..=65535).contains(&port) { return Err(ApiError::bad("port out of range")); }
         set(&pool, &format!("port_{proto}"), &port.to_string()).await?;
-        let _ = sqlx::query("UPDATE inbounds SET port=?,updated_at=? WHERE id=(SELECT MIN(id) FROM inbounds WHERE protocol=? AND extra_json NOT LIKE '%\"mode\":\"ip\"%' AND extra_json NOT LIKE '%\"mode\": \"ip\"%' AND extra_json NOT LIKE '%\"mode\":\"domain\"%' AND extra_json NOT LIKE '%\"mode\": \"domain\"%')")
-            .bind(port).bind(crate::now()).bind(proto).execute(&pool).await;
+        // Same resurrection guard as PUT /api/protocols/{p}: a
+        // disabled legacy duplicate next to enabled domain
+        // inbounds is not rewritten by a settings port change.
+        crate::inbounds::sync_legacy_inbound(
+            &pool, proto, None, Some(port), None, None, None, None, None)
+            .await;
     }
     if let Some(t) = body.telegram_bot_token.as_ref().or(body.telegram_token.as_ref()) {
         // Ignore masked echo-backs from the UI
@@ -756,7 +763,15 @@ pub async fn update_settings(
         if !d.is_empty() && (!valid_host(d) || d.parse::<std::net::IpAddr>().is_ok()) {
             return Err(ApiError::bad("entry_domain must be a domain name or empty"));
         }
+        let changed = before.get("entry_domain")
+            .map(|v| v.as_str()).unwrap_or("") != d;
         set(&pool, "entry_domain", d).await?;
+        if changed {
+            // entry_domain is the front-domain fallback (env
+            // empty): existing domain inbounds + nginx routes
+            // move to it now, not on some later restart.
+            crate::inbounds::apply_entry_domain_change(&pool).await;
+        }
     }
     if let Some(port) = body.entry_port {
         if !(1..=65535).contains(&port) {

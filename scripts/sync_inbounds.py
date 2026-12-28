@@ -336,6 +336,15 @@ def merge_config(panel_cfg, existing, host_allowlist=frozenset()):
         merged.pop("experimental", None)
     validate_route_refs(merged)
     assert_no_ciphertext(merged, "merged config")
+    # Empty-config guard: DB-error-as-empty panel state must not wipe
+    # a working core. Refuse zero inbounds+endpoints over non-empty.
+    if not merged.get("inbounds") and not merged.get("endpoints") and os.path.exists(config_path):
+        try:
+            old = json.load(open(config_path))
+        except Exception:
+            old = {}
+        if old.get("inbounds") or old.get("endpoints"):
+            raise ValueError("refusing empty core config over non-empty existing config (panel DB error?)")
     return merged
 
 
@@ -440,7 +449,17 @@ def ensure_hysteria2_cert(cfg, meta=None):
     return None
 
 
-def fetch_panel_config(panel_url, opener):
+def fetch_panel_payload(panel_url, opener):
+    """Fetch (config, hysteria2_meta) from the panel core-config API.
+
+    The response wraps the sing-box config as {"config": {...},
+    "hysteria2": {...}|null, ...}; the hysteria2 metadata (sni,
+    cert/key paths, pinned_ca256) must reach ensure_hysteria2_cert
+    or a missing/mismatched cert freezes every protocol at the
+    sing-box check gate. A bare config object (no wrapper) is also
+    accepted, with empty metadata. Regression: _main_locked called
+    this function before it existed, so every sync crashed with
+    NameError and sing-box never started (configs: no ping)."""
     url = panel_url.rstrip("/") + "/api/inbounds/config?engine=singbox"
     with opener.open(url, timeout=30) as resp:
         data = json.load(resp)
@@ -450,6 +469,15 @@ def fetch_panel_config(panel_url, opener):
     _dict_list(cfg.get("inbounds"), "panel inbounds", strict=True)
     _dict_list(cfg.get("endpoints"), "panel endpoints", strict=True)
     assert_no_ciphertext(cfg, "panel config")
+    hy2_meta = data.get("hysteria2") if isinstance(data, dict) else None
+    if not isinstance(hy2_meta, dict):
+        hy2_meta = {}
+    return cfg, hy2_meta
+
+
+def fetch_panel_config(panel_url, opener):
+    """Config only (compat for callers that do not need metadata)."""
+    cfg, _hy2_meta = fetch_panel_payload(panel_url, opener)
     return cfg
 
 
@@ -524,7 +552,8 @@ def run_cmd(cmd):
     if not cmd or not cmd.strip():
         return
     try:
-        proc = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=CMD_TIMEOUT)
+        proc = subprocess.run(cmd, shell=True, capture_output=True, text=True,
+                       stdin=subprocess.DEVNULL, timeout=CMD_TIMEOUT)
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"command timed out after {CMD_TIMEOUT:g}s: {cmd}")
     if proc.returncode != 0:
@@ -623,6 +652,15 @@ def install_config(merged, config_path, check_cmd="", singbox_bin="",
     _dict_list(merged.get("inbounds"), "merged inbounds", strict=True)
     _dict_list(merged.get("endpoints"), "merged endpoints", strict=True)
     assert_no_ciphertext(merged, "merged config")
+    # Empty-config guard: DB-error-as-empty panel state must not wipe
+    # a working core. Refuse zero inbounds+endpoints over non-empty.
+    if not merged.get("inbounds") and not merged.get("endpoints") and os.path.exists(config_path):
+        try:
+            old = json.load(open(config_path))
+        except Exception:
+            old = {}
+        if old.get("inbounds") or old.get("endpoints"):
+            raise ValueError("refusing empty core config over non-empty existing config (panel DB error?)")
     # Mint/verify the Hysteria2 cert before the check gate: a
     # missing cert must never fail `sing-box check` for the whole
     # config and freeze every protocol on the stale host file.
@@ -638,6 +676,24 @@ def install_config(merged, config_path, check_cmd="", singbox_bin="",
             old_cfg = json.loads(old_text)
         except ValueError:
             old_cfg = None
+    if old_cfg != merged and isinstance(old_cfg, dict):
+        # A previous poll may have stripped experimental.v2ray_api
+        # (official sing-box without with_v2ray_api). The panel keeps
+        # sending it, so without this the stripped file never equals
+        # the merged config and EVERY poll re-applies + restarts the
+        # core. Treat equal-after-strip as unchanged (v2ray_api is
+        # re-added on the next real config change if supported).
+        exp = merged.get("experimental") or {}
+        if "v2ray_api" in exp:
+            stripped = dict(merged)
+            exp = {k: v for k, v in exp.items() if k != "v2ray_api"}
+            if exp:
+                stripped["experimental"] = exp
+            else:
+                stripped.pop("experimental", None)
+            if old_cfg == stripped:
+                merged.clear()
+                merged.update(stripped)
     if old_cfg == merged:
         repair_mode(config_path, 0o600)
         prune_config_backups(config_path, backup_keep)

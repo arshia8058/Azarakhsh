@@ -251,7 +251,7 @@ async fn subscription_output_revoke_rotate() {
     assert!(title.starts_with("base64:"), "{title}");
     let title = String::from_utf8(B64.decode(&title["base64:".len()..]).unwrap()).unwrap();
     assert!(title.contains("dave"), "{title}");
-    assert_eq!(r.headers.get("profile-update-interval").unwrap(), "12");
+    assert_eq!(r.headers.get("profile-update-interval").unwrap(), "1");
     // Clash + sing-box formats carry the same headers and proxies.
     let r = call(&t.app, "GET", &format!("/sub/{token}?format=clash"), None, None, None).await;
     assert_eq!(r.status, StatusCode::OK);
@@ -3562,4 +3562,126 @@ async fn hysteria2_gated_backfill_collision_core_and_subscription() {
     let r = call_accept(&t.app, &format!("/sub/{token}"), "*/*").await;
     let decoded = String::from_utf8(B64.decode(r.text.trim()).unwrap()).unwrap();
     assert!(!decoded.contains("hysteria2://"), "disabled hy2 leaked");
+}
+
+
+#[tokio::test]
+async fn entry_domain_front_fallback_resurrection_and_sudoku_html() {
+    // Env front must be empty for the entry_domain fallback path.
+    // (No other test sets it; assert rather than race on env.)
+    assert!(std::env::var("VIREON_FRONT_DOMAIN")
+        .map(|v| v.trim().is_empty()).unwrap_or(true));
+    let t = test_app().await;
+    let (cookie, csrf) = setup_admin(&t.app).await;
+    let (c, s) = (Some(cookie.as_str()), Some(csrf.as_str()));
+
+    // entry_domain alone (no env front) becomes the effective
+    // front + panel domain everywhere.
+    let r = call(&t.app, "PUT", "/api/settings",
+        Some(json!({"host": "panel.example.org",
+                    "entry_domain": "entry.example.org"})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["entry_domain"], "entry.example.org");
+    assert_eq!(r.body["front_domain"], "entry.example.org");
+    let r = call(&t.app, "GET", "/api/inbounds", None, c, None).await;
+    assert_eq!(r.body["domain"], "entry.example.org", "{}", r.text);
+    assert_eq!(r.body["front_domain"], "entry.example.org");
+
+    // Domain inbound created against entry_domain; seeded legacy
+    // vless-in disabled like the installer leaves it.
+    let r = call(&t.app, "POST", "/api/inbounds",
+        Some(json!({"mode": "domain", "protocol": "vless",
+                    "transport": "ws", "security": "tls",
+                    "enabled": true})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["host"], "entry.example.org", "{}", r.text);
+    assert_eq!(r.body["sni"], "entry.example.org");
+    assert_eq!(r.body["extra"]["public_host"], "entry.example.org");
+    let pool = t.state.pool().await;
+    sqlx::query("UPDATE inbounds SET enabled=0, port=443, \
+                 host='panel.example.org' WHERE tag='vless-in'")
+        .execute(&pool).await.unwrap();
+
+    // Resurrection: PUT protocol enabled (+host/port) must NOT
+    // re-enable or rewrite the disabled legacy duplicate while
+    // the domain inbound is enabled. Same for shadowsocks once
+    // its seeded direct row is disabled next to SS-WS.
+    sqlx::query("UPDATE inbounds SET enabled=0 WHERE protocol='shadowsocks' \
+                 AND transport='tcp'")
+        .execute(&pool).await.unwrap();
+    for proto in ["vless", "vmess", "trojan", "shadowsocks"] {
+        let r = call(&t.app, "PUT", &format!("/api/protocols/{proto}"),
+            Some(json!({"enabled": true, "host": "entry.example.org",
+                        "port": 443})), c, s).await;
+        assert_eq!(r.status, StatusCode::OK, "{proto}: {}", r.text);
+    }
+    // vmess/trojan have no domain inbound yet in this app, so
+    // their legacy rows are the only inbounds and may re-enable;
+    // vless (domain ws) and shadowsocks (SS-WS) must not.
+    let r = call(&t.app, "GET", "/api/inbounds", None, c, None).await;
+    let items = r.body["items"].as_array().unwrap();
+    let legacy = items.iter().find(|i| i["tag"] == "vless-in").unwrap();
+    assert_eq!(legacy["enabled"], false,
+        "disabled legacy duplicate resurrected: {legacy}");
+    assert_eq!(legacy["host"], "panel.example.org",
+        "disabled legacy duplicate rewritten: {legacy}");
+    let ss_direct = items.iter()
+        .find(|i| i["protocol"] == "shadowsocks" && i["transport"] == "tcp")
+        .unwrap();
+    assert_eq!(ss_direct["enabled"], false,
+        "disabled SS direct resurrected next to SS-WS: {ss_direct}");
+
+    // Nginx route metadata names the entry-domain front.
+    let r = call(&t.app, "GET", "/api/inbounds/nginx", None, c, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.body["routes"].as_array().unwrap().iter()
+        .any(|x| x["public_host"] == "entry.example.org"),
+        "{}", r.text);
+
+    // Links dial entry_domain; verified Sudoku shows on the HTML
+    // page, stays out of base64, and rides clash/singbox.
+    let r = call(&t.app, "POST", "/api/users",
+        Some(json!({"username": "entryuser",
+                    "protocols": ["vless", "sudoku"]})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let token = r.body["subscription_token"].as_str().unwrap().to_string();
+    let r = call(&t.app, "PUT", "/api/protocols/sudoku",
+        Some(json!({"enabled": true, "sudoku_verified": true,
+                    "host": "203.0.113.10", "port": 8447})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+
+    let r = call_accept(&t.app, &format!("/sub/{token}?format=html"),
+                        "text/html").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.text.contains("@entry.example.org:443"),
+        "HTML link host is not entry_domain front");
+    assert!(r.text.contains("sudoku://"),
+        "verified sudoku missing from HTML sub page");
+    let r = call_accept(&t.app, &format!("/sub/{token}"), "*/*").await;
+    let decoded = String::from_utf8(
+        B64.decode(r.text.trim()).unwrap()).unwrap();
+    assert!(decoded.contains("@entry.example.org:443"), "{decoded}");
+    assert!(!decoded.contains("sudoku://"),
+        "sudoku leaked into base64 sub: {decoded}");
+    let r = call_accept(&t.app, &format!("/sub/{token}?format=clash"),
+                        "*/*").await;
+    assert!(r.text.contains("type: sudoku"), "{}", r.text);
+    let r = call_accept(&t.app, &format!("/sub/{token}?format=singbox"),
+                        "*/*").await;
+    assert!(r.text.contains("\"type\":\"sudoku\"")
+            || r.text.contains("\"type\": \"sudoku\""), "{}", r.text);
+
+    // Clearing entry_domain reverts domain inbounds to the
+    // panel-domain fallback (host setting), not the cleared name.
+    let r = call(&t.app, "PUT", "/api/settings",
+        Some(json!({"entry_domain": ""})), c, s).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["front_domain"], "");
+    let r = call(&t.app, "GET", "/api/inbounds", None, c, None).await;
+    assert_eq!(r.body["domain"], "panel.example.org", "{}", r.text);
+    let dom = r.body["items"].as_array().unwrap().iter()
+        .find(|i| i["protocol"] == "vless" && i["transport"] == "ws")
+        .unwrap().clone();
+    assert_eq!(dom["host"], "panel.example.org", "{dom}");
+    assert_eq!(dom["extra"]["public_host"], "panel.example.org", "{dom}");
 }

@@ -228,11 +228,46 @@ pub fn ss_ws_plugin_host(ib: &Inbound, global_host: &str,
 /// xhttp dropped before nginx), so httpupgrade/grpc/xhttp need a
 /// front that forwards them; cloudflared dials out from the sandbox
 /// and bypasses the Altare ingress entirely.
-pub fn front_domain() -> String {
-    let v = std::env::var("VIREON_FRONT_DOMAIN").unwrap_or_default();
-    let v = v.trim().trim_start_matches("https://").trim_end_matches('/');
-    if v.is_empty() || v.parse::<std::net::IpAddr>().is_ok() { String::new() }
+pub fn normalize_front_domain(raw: &str) -> String {
+    let v = raw.trim().trim_start_matches("https://")
+        .trim_start_matches("http://").trim_end_matches('/');
+    if v.is_empty() || v.parse::<std::net::IpAddr>().is_ok()
+        || !settings::valid_host(v) { String::new() }
     else { v.to_string() }
+}
+
+/// Env-only front domain (VIREON_FRONT_DOMAIN). Deployment config
+/// wins over the panel setting; see effective_front_domain for the
+/// value links/nginx/hosts must actually use.
+pub fn front_domain() -> String {
+    normalize_front_domain(
+        &std::env::var("VIREON_FRONT_DOMAIN").unwrap_or_default())
+}
+
+/// Effective front domain: VIREON_FRONT_DOMAIN env when set, else
+/// the `entry_domain` panel setting. entry_domain used to be
+/// stored/returned but read by nothing, so setting it in the panel
+/// changed no link, nginx route host or SNI while the UI implied
+/// it was the entry domain. Pure form for tests.
+pub fn front_domain_from(env_front: &str, entry_domain: &str) -> String {
+    // Panel setting wins: env is installer bootstrap only. Env-first
+    // froze links on the install-time (filtered) domain forever.
+    let entry = normalize_front_domain(entry_domain);
+    if !entry.is_empty() { entry }
+    else { normalize_front_domain(env_front) }
+}
+
+pub fn effective_front_domain_from_map(
+    map: &HashMap<String, String>) -> String {
+    front_domain_from(
+        &std::env::var("VIREON_FRONT_DOMAIN").unwrap_or_default(),
+        map.get("entry_domain").map(|s| s.as_str()).unwrap_or(""))
+}
+
+pub async fn effective_front_domain(pool: &SqlitePool) -> String {
+    let entry = normalize_front_domain(&settings::get(pool, "entry_domain").await);
+    if !entry.is_empty() { return entry; }
+    front_domain()
 }
 
 /// Normalise extra_json for a domain/front inbound: mode, front
@@ -297,12 +332,16 @@ pub fn normalize_ip_extra(extra: &mut Value, protocol: &str,
 }
 
 pub async fn backfill_domain_inbounds(pool: &SqlitePool) {
+    // Effective front (env, else entry_domain setting): backfill
+    // must rewrite host/sni/public_host to the same domain links
+    // and nginx routes use, or the three disagree after a panel
+    // entry_domain change with no env front configured.
+    let front = effective_front_domain(pool).await;
     for ib in list_inbounds(pool).await {
         if !is_domain_inbound(&ib) { continue; }
         let mut extra = ib.extra.clone();
         if !extra.is_object() { extra = json!({}); }
         let before = extra.clone();
-        let front = front_domain();
         normalize_domain_extra(&mut extra, &ib.protocol, &ib.transport,
                                &ib.host, &front, front_port());
         if !front.is_empty() && (ib.host != front || ib.sni != front) {
@@ -319,6 +358,94 @@ pub async fn backfill_domain_inbounds(pool: &SqlitePool) {
                 .execute(pool).await;
         }
     }
+}
+
+/// Apply an entry_domain setting change to existing domain
+/// inbounds + nginx routes. Setting it backfills host/sni/
+/// public_host to the new effective front; clearing it (with no
+/// env front) reverts domain inbounds to the panel-domain
+/// fallback chain instead of leaving the cleared domain baked
+/// into every row. Env front set: entry_domain is inert by
+/// design (env wins) and backfill keeps the env domain.
+pub async fn apply_entry_domain_change(pool: &SqlitePool) {
+    backfill_domain_inbounds(pool).await;
+    if effective_front_domain(pool).await.is_empty() {
+        let domain = panel_domain(pool).await;
+        if !domain.is_empty() && domain != "example.com" {
+            for ib in list_inbounds(pool).await {
+                if !is_domain_inbound(&ib) { continue; }
+                let mut extra = ib.extra.clone();
+                if !extra.is_object() { extra = json!({}); }
+                extra["public_host"] = json!(domain);
+                if let Some(o) = extra.as_object_mut() {
+                    o.remove("front");
+                }
+                let _ = sqlx::query(
+                    "UPDATE inbounds SET host=?, sni=?, extra_json=?, \
+                     updated_at=? WHERE id=?")
+                    .bind(&domain).bind(&domain)
+                    .bind(extra.to_string()).bind(crate::now()).bind(ib.id)
+                    .execute(pool).await;
+            }
+        }
+    }
+    let _ = apply_nginx_routes(pool).await;
+}
+
+/// Legacy protocol-settings sync target: the first (MIN(id))
+/// non-front inbound of the protocol, UNLESS it is a disabled
+/// duplicate while another inbound of the same protocol is
+/// enabled. The installer disables the seeded `<proto>-in` rows
+/// once domain inbounds exist; a later PUT /api/protocols/{p}
+/// {enabled:true} (installer re-run, admin toggle) used to
+/// rewrite that MIN(id) row and resurrect the dead direct
+/// duplicate (colliding port, unreachable host) alongside the
+/// working domain inbounds. A disabled legacy row with no
+/// enabled sibling is the only inbound, so the protocol toggle
+/// still re-enables it (single-inbound deployments).
+pub fn legacy_sync_target<'a>(existing: &'a [Inbound],
+                              protocol: &str) -> Option<&'a Inbound> {
+    // An enabled direct row is the live legacy inbound: sync it.
+    if let Some(enabled) = existing.iter().find(|i|
+        i.protocol == protocol && !is_front_inbound(i) && i.enabled) {
+        return Some(enabled);
+    }
+    let candidate = existing.iter()
+        .find(|i| i.protocol == protocol && !is_front_inbound(i))?;
+    if existing.iter().any(|i|
+        i.protocol == protocol && i.enabled && i.id != candidate.id) {
+        return None;
+    }
+    Some(candidate)
+}
+
+/// Sync legacy protocol settings onto legacy_sync_target.
+/// None fields keep the stored value; empty transport/security
+/// keep it too (legacy COALESCE/NULLIF semantics). Returns
+/// false when there is no target (incl. the resurrection guard).
+#[allow(clippy::too_many_arguments)]
+pub async fn sync_legacy_inbound(
+    pool: &SqlitePool, protocol: &str, enabled: Option<bool>,
+    port: Option<i64>, transport: Option<&str>,
+    security: Option<&str>, path: Option<&str>,
+    host: Option<&str>, sni: Option<&str>) -> bool {
+    let existing = list_inbounds(pool).await;
+    let Some(target) = legacy_sync_target(&existing, protocol) else {
+        return false;
+    };
+    let id = target.id;
+    sqlx::query(
+        "UPDATE inbounds SET enabled=COALESCE(?,enabled),\
+         port=COALESCE(?,port),\
+         transport=COALESCE(NULLIF(?,''),transport),\
+         security=COALESCE(NULLIF(?,''),security),\
+         path=COALESCE(?,path),host=COALESCE(?,host),\
+         sni=COALESCE(?,sni),updated_at=? WHERE id=?")
+        .bind(enabled.map(|v| if v { 1 } else { 0 }))
+        .bind(port).bind(transport).bind(security)
+        .bind(path).bind(host).bind(sni)
+        .bind(crate::now()).bind(id)
+        .execute(pool).await.is_ok()
 }
 
 pub fn ss_ws_fallback(existing: &[Inbound], domain: &str) -> Option<Inbound> {
@@ -344,17 +471,22 @@ pub fn ss_ws_fallback(existing: &[Inbound], domain: &str) -> Option<Inbound> {
             "bridge_kind": "v2ray-plugin"}) })
 }
 
-/// Panel domain for auto domain inbounds: VIREON_PANEL_DOMAIN env,
-/// else host of an existing WS inbound, else the global host setting.
-/// Empty when only an IP / placeholder is known (honest error upstream).
+/// Panel domain for auto domain inbounds, in order: effective
+/// front domain (VIREON_FRONT_DOMAIN env, else the entry_domain
+/// setting), VIREON_PANEL_DOMAIN env, the global host setting,
+/// else host of an existing WS inbound. Wiring entry_domain in
+/// here (not just links) keeps domain-inbound creation, stored
+/// host/sni/public_host, nginx route metadata and subscription
+/// links on one and the same domain. Empty when only an IP /
+/// placeholder is known (honest error upstream).
 pub async fn panel_domain(pool: &SqlitePool) -> String {
-    let front = front_domain();
+    let map = settings::get_all(pool).await;
+    let front = effective_front_domain_from_map(&map);
     if !front.is_empty() { return front; }
-    let env = std::env::var("VIREON_PANEL_DOMAIN").unwrap_or_default();
-    let env = env.trim().to_string();
-    if !env.is_empty() && env.parse::<std::net::IpAddr>().is_err() { return env; }
-    let host = settings::get_all(pool).await
-        .get("host").cloned().unwrap_or_default();
+    let env = normalize_front_domain(
+        &std::env::var("VIREON_PANEL_DOMAIN").unwrap_or_default());
+    if !env.is_empty() { return env; }
+    let host = map.get("host").cloned().unwrap_or_default();
     if !host.is_empty() && host != "example.com"
         && host.parse::<std::net::IpAddr>().is_err() { return host; }
     let existing = list_inbounds(pool).await;
@@ -414,7 +546,7 @@ pub async fn seed_defaults(pool: &SqlitePool) {
     ensure_ss_ws_fallback(pool).await;
 }
 
-fn validate(b: &InboundBody, cur: Option<&Inbound>) -> ApiResult<(String,String,String,String,i64,String,String,String,bool,Value)> {
+fn validate(b: &InboundBody, cur: Option<&Inbound>, front: &str) -> ApiResult<(String,String,String,String,i64,String,String,String,bool,Value)> {
     let pick = |v: &Option<String>, old: &str| v.clone().unwrap_or_else(|| old.to_string());
     let protocol = pick(&b.protocol, cur.map(|c| c.protocol.as_str()).unwrap_or("vless"));
     let transport = pick(&b.transport, cur.map(|c| c.transport.as_str()).unwrap_or("tcp"));
@@ -492,13 +624,14 @@ fn validate(b: &InboundBody, cur: Option<&Inbound>) -> ApiResult<(String,String,
                 .filter(|p| (1..=65535).contains(p)).unwrap_or(443);
             normalize_ip_extra(&mut extra, &protocol, &transport, &ip, entry);
         } else if is_domain_inbound(&probe) {
-            let front = front_domain();
+            // Effective front (env or entry_domain), resolved by
+            // the caller which has the pool.
             normalize_domain_extra(&mut extra, &protocol, &transport,
-                                   &host, &front, front_port());
+                                   &host, front, front_port());
             if !front.is_empty() {
                 // SNI/Host in links must be the front domain.
-                host = front.clone();
-                sni = front;
+                host = front.to_string();
+                sni = front.to_string();
             }
         }
     }
@@ -565,6 +698,7 @@ pub async fn list(State(state): State<crate::AppState>) -> ApiResult<Json<Value>
     let items: Vec<Value> = list_inbounds(&pool).await.iter().map(|i| i.to_json()).collect();
     let map = settings::get_all(&pool).await;
     Ok(Json(json!({"items": items, "domain": panel_domain(&pool).await,
+        "front_domain": effective_front_domain_from_map(&map),
         "front_port": front_port(),
         "entry_mode": map.get("entry_mode").cloned().unwrap_or_else(|| "legacy".into()),
         "entry_public_ip": map.get("entry_public_ip").cloned().unwrap_or_default(),
@@ -978,11 +1112,12 @@ pub async fn apply_nginx_routes(pool: &SqlitePool) -> Value {
 pub async fn nginx_routes(State(state): State<crate::AppState>) -> ApiResult<Json<Value>> {
     let pool = state.pool().await;
     let all = list_inbounds(&pool).await;
+    let front = effective_front_domain(&pool).await;
     let routes: Vec<Value> = all.iter()
         .filter(|i| i.enabled && is_front_inbound(i))
         .map(|i| json!({"tag": i.tag, "protocol": i.protocol,
             "transport": i.transport, "path": i.path, "port": i.port,
-            "public_host": effective_public_host(i, "", &front_domain()), "public_port": public_port(i)}))
+            "public_host": effective_public_host(i, "", &front), "public_port": public_port(i)}))
         .collect();
     Ok(Json(json!({"conf": nginx_routes_conf(&all), "routes": routes})))
 }
@@ -1045,7 +1180,11 @@ async fn prepare_domain_body(pool: &SqlitePool, body: &mut InboundBody,
             &uuid::Uuid::new_v4().simple().to_string()[..6]),
     };
     body.path = Some(path);
-    if !front_domain().is_empty() {
+    let front = effective_front_domain(pool).await;
+    if !front.is_empty() {
+        // domain == effective front here (panel_domain prefers
+        // it): host/SNI/public_host all carry that one domain,
+        // whether it came from env or the entry_domain setting.
         body.host = Some(domain.clone());
         body.sni = Some(domain.clone());
     } else {
@@ -1058,11 +1197,12 @@ async fn prepare_domain_body(pool: &SqlitePool, body: &mut InboundBody,
     }
     let mut extra = body.extra.clone().unwrap_or(json!({}));
     if !extra.is_object() { extra = json!({}); }
-    // panel_domain() already prefers VIREON_FRONT_DOMAIN, so
-    // `domain` is the front domain when one is configured; SNI/Host
-    // and public_host must all be that domain.
+    // panel_domain() already prefers the effective front domain
+    // (env, else entry_domain), so `domain` is the front domain
+    // when one is configured; SNI/Host and public_host must all
+    // be that domain.
     normalize_domain_extra(&mut extra, &protocol, &transport,
-                           &domain, &front_domain(), front_port());
+                           &domain, &front, front_port());
     extra["public_host"] = json!(domain);
     body.extra = Some(extra);
     Ok(())
@@ -1076,6 +1216,10 @@ async fn prepare_domain_body(pool: &SqlitePool, body: &mut InboundBody,
 /// the honest encryption warning), sni cleared.
 async fn prepare_ip_body(pool: &SqlitePool, body: &mut InboundBody,
                          cur: Option<&Inbound>) -> ApiResult<()> {
+    // Env front only: an entry_domain setting is the panel/front
+    // fallback domain and IP rows are self-describing, so the two
+    // can coexist (installer sets entry_domain on every install);
+    // a deployment-pinned env front is a hard topology choice.
     if !front_domain().is_empty() {
         return Err(ApiError::bad(
             "IP mode and VIREON_FRONT_DOMAIN are mutually exclusive fronts"));
@@ -1172,8 +1316,9 @@ pub async fn create(State(state): State<crate::AppState>,
         Some("direct") | None => {}
         Some(_) => return Err(ApiError::bad("mode must be domain, ip or direct")),
     }
+    let front = effective_front_domain(&pool).await;
     let (protocol, transport, security, path, port, host, sni, name, enabled, extra) =
-        validate(&body, None)?;
+        validate(&body, None, &front)?;
     let mut tag = body.tag.clone().filter(|t| !t.trim().is_empty())
         .unwrap_or_else(|| format!("{protocol}-{transport}-{port}"));
     if tag.len() > 64 || tag.contains(char::is_whitespace) {
@@ -1229,8 +1374,9 @@ pub async fn update(State(state): State<crate::AppState>,
         None => {}
         Some(_) => return Err(ApiError::bad("mode must be domain, ip or direct")),
     }
+    let front = effective_front_domain(&pool).await;
     let (protocol, transport, security, path, port, host, sni, name, enabled, extra) =
-        validate(&body, Some(&cur))?;
+        validate(&body, Some(&cur), &front)?;
     check_port_conflict(&pool, port, enabled, Some(id)).await?;
     let tag = body.tag.clone().filter(|t| !t.trim().is_empty()).unwrap_or(cur.tag.clone());
     let extra = encrypt_extra_secrets(&extra)?;
@@ -1257,7 +1403,9 @@ pub async fn delete(State(state): State<crate::AppState>,
     Ok(Json(json!({"ok": true, "nginx": apply_nginx_routes(&pool).await})))
 }
 
-/// Client link for one user on one inbound.
+/// Client link for one user on one inbound. Env-front only;
+/// production callers with a pool/map must use inbound_link_with
+/// + effective_front_domain so entry_domain applies.
 pub fn inbound_link(ib: &Inbound, credential: &str, extra: &Value,
     global_host: &str, geo: &geo::GeoInfo) -> Result<String, String>
 {
@@ -1364,6 +1512,7 @@ fn singbox_inbound(ib: &Inbound, users: &[protocols::ServerUser]) -> Result<Valu
     Ok(cfg)
 }
 
+#[cfg(test)]
 fn xray_inbound(ib: &Inbound, users: &[protocols::ServerUser]) -> Result<Value, String> {
     xray_inbound_with(ib, users, &front_domain(), front_port())
 }
@@ -1495,12 +1644,17 @@ pub async fn core_config(State(state): State<crate::AppState>,
     let mut sidecar = vec![];
     let mut stat_users: Vec<String> = vec![];
     let mut stat_inbounds: Vec<String> = vec![];
+    // Bridges/sidecar/Hy2 metadata must name the same effective
+    // front (env or entry_domain) the links dial.
+    let front = effective_front_domain(&pool).await;
     let all_inbounds = list_inbounds(&pool).await;
+    let settings_map = settings::get_all(&pool).await;
+    let proto_enabled = |proto:&str| settings::protocol_settings(&settings_map, proto).enabled;
     // Direct SS inbound the SS-WS bridge forwards to.
     let direct_ss_port = all_inbounds.iter()
-        .find(|i| i.enabled && i.protocol == "shadowsocks" && i.transport == "tcp")
+        .find(|i| i.enabled && proto_enabled(&i.protocol) && i.protocol == "shadowsocks" && i.transport == "tcp")
         .map(|i| i.port);
-    for ib in all_inbounds.iter().filter(|i| i.enabled) {
+    for ib in all_inbounds.iter().filter(|i| i.enabled && proto_enabled(&i.protocol)) {
         // SS-WS bridge inbound: terminated by the real v2ray-plugin
         // in server mode on the host (nginx path -> bridge port ->
         // direct SS inbound), not by sing-box/xray. Excluding it
@@ -1515,9 +1669,9 @@ pub async fn core_config(State(state): State<crate::AppState>,
                 "upstream": direct_ss_port.map(|p| format!("127.0.0.1:{p}")),
                 "server_plugin_opts": format!(
                     "server;mode=websocket;host={};path={};mux=0",
-                    ss_ws_plugin_host(ib, "", &front_domain()), ib.path),
-                "host": ss_ws_plugin_host(ib, "", &front_domain()),
-                "public_host": effective_public_host(ib, "", &front_domain()),
+                    ss_ws_plugin_host(ib, "", &front), ib.path),
+                "host": ss_ws_plugin_host(ib, "", &front),
+                "public_host": effective_public_host(ib, "", &front),
                 "public_port": public_port(ib)}));
             continue;
         }
@@ -1531,7 +1685,7 @@ pub async fn core_config(State(state): State<crate::AppState>,
             sidecar.push(json!({"tag": ib.tag, "protocol": ib.protocol,
                 "transport": ib.transport, "path": ib.path,
                 "kind": "xray", "listen": format!("127.0.0.1:{}", ib.port),
-                "public_host": effective_public_host(ib, "", &front_domain()),
+                "public_host": effective_public_host(ib, "", &front),
                 "public_port": public_port(ib)}));
             continue;
         }
@@ -1541,7 +1695,7 @@ pub async fn core_config(State(state): State<crate::AppState>,
         }
         stat_inbounds.push(ib.tag.clone());
         if engine == "xray" {
-            inbounds.push(xray_inbound(ib, &users).map_err(ApiError::internal)?);
+            inbounds.push(xray_inbound_with(ib, &users, &front, front_port()).map_err(ApiError::internal)?);
         }
         else { inbounds.push(singbox_inbound(ib, &users).map_err(ApiError::bad)?); }
     }
@@ -1611,7 +1765,7 @@ pub async fn core_config(State(state): State<crate::AppState>,
             let entry_ip = map.get("entry_public_ip").cloned()
                 .unwrap_or_default();
             let dial_host = protocols::direct_endpoint_host(
-                &hy2_ps.host, &global_host, &front_domain(), &entry_ip);
+                &hy2_ps.host, &global_host, &front, &entry_ip);
             let mut warnings: Vec<String> = vec![];
             if protocols::is_go_altare_host(&dial_host) {
                 warnings.push("hysteria2 dial host is a                     go.altare.global proxy domain: UDP will not                     reach the core; set the Hysteria2 host or                     entry_public_ip to the host IP".into());
@@ -1748,10 +1902,10 @@ mod tests {
         // Invalid public_port / tls_mode rejected at validation.
         let bad = InboundBody { extra: Some(json!({"public_port": 70000})),
             ..Default::default() };
-        assert!(validate(&bad, None).is_err());
+        assert!(validate(&bad, None, "").is_err());
         let bad = InboundBody { extra: Some(json!({"tls_mode": "banana"})),
             ..Default::default() };
-        assert!(validate(&bad, None).is_err());
+        assert!(validate(&bad, None, "").is_err());
     }
     #[test]
     fn ss_ws_iran_fallback() {
@@ -1915,7 +2069,7 @@ mod tests {
             port: Some(11012), path: Some("/vireon-vless-httpupgrade".into()),
             host: Some("panel.example.com".into()),
             extra: Some(json!({})), ..Default::default() };
-        let v = validate(&body, None).unwrap();
+        let v = validate(&body, None, "").unwrap();
         assert_eq!(v.9["mode"], "domain");
         assert_eq!(v.9["public_port"], 443);
         assert_eq!(v.9["public_host"], "panel.example.com");
@@ -2135,19 +2289,19 @@ mod tests {
             transport: Some("ws".into()), security: Some("tls".into()),
             port: Some(25235), path: Some("/vireon-ss".into()),
             host: Some("cz.example.com".into()), ..Default::default() };
-        let v = validate(&ok, None).unwrap();
+        let v = validate(&ok, None, "").unwrap();
         assert_eq!(v.4, 25235);
         let bad = InboundBody { protocol: Some("shadowsocks".into()),
             transport: Some("grpc".into()), ..Default::default() };
-        assert!(validate(&bad, None).is_err());
+        assert!(validate(&bad, None, "").is_err());
         let bad = InboundBody { protocol: Some("shadowsocks".into()),
             transport: Some("tcp".into()), security: Some("tls".into()),
             ..Default::default() };
-        assert!(validate(&bad, None).is_err());
+        assert!(validate(&bad, None, "").is_err());
         let bad = InboundBody { protocol: Some("hysteria2".into()), ..Default::default() };
-        assert!(validate(&bad, None).is_err());
+        assert!(validate(&bad, None, "").is_err());
         let bad = InboundBody { security: Some("reality".into()), ..Default::default() };
-        assert!(validate(&bad, None).is_err());
+        assert!(validate(&bad, None, "").is_err());
     }
     #[test]
     fn port_detection_and_conflicts() {
@@ -2388,5 +2542,82 @@ mod tests {
         assert_eq!(protocols::mtproto_endpoint_host(
             "", front, front, "203.0.113.10", 27636, front_port),
             "203.0.113.10");
+    }
+    #[test]
+    fn entry_domain_is_front_fallback_when_env_empty() {
+        // Panel entry_domain wins over installer env; IPs/junk never
+        // become a front domain.
+        assert_eq!(front_domain_from("env.example.org", "entry.example.org"),
+                   "entry.example.org");
+        assert_eq!(front_domain_from("", "entry.example.org"),
+                   "entry.example.org");
+        assert_eq!(front_domain_from("  ", "https://entry.example.org/"),
+                   "entry.example.org");
+        assert_eq!(front_domain_from("", "203.0.113.10"), "");
+        assert_eq!(front_domain_from("", "not a host"), "");
+        assert_eq!(front_domain_from("", ""), "");
+        // Link + nginx metadata + bridge host all resolve to the
+        // entry-domain front for a stale-host domain inbound.
+        let front = front_domain_from("", "entry.example.org");
+        let mut v = ib("vless", "ws", "tls");
+        v.port = 11001; v.path = "/api/v1/abc123".into();
+        v.host = "old.example.org".into(); v.sni = "old.example.org".into();
+        v.extra = json!({"mode": "domain", "public_port": 443,
+            "public_host": "old.example.org", "tls_mode": "proxy"});
+        let cred = uuid::Uuid::new_v4().to_string();
+        let link = inbound_link_with(&v, &cred, &json!({}),
+            "panel.example.org", &geo::GeoInfo::default(),
+            &front, 443).unwrap();
+        assert!(link.contains("@entry.example.org:443"), "{link}");
+        assert!(link.contains("sni=entry.example.org"), "{link}");
+        assert!(link.contains("host=entry.example.org"), "{link}");
+        assert!(!link.contains("old.example.org"), "{link}");
+        assert_eq!(effective_public_host(&v, "", &front),
+                   "entry.example.org");
+        assert_eq!(ss_ws_plugin_host(&v, "", &front),
+                   "entry.example.org");
+        let conf = nginx_routes_conf(&[v]);
+        assert!(conf.contains("location = /api/v1/abc123"), "{conf}");
+        assert!(conf.contains("127.0.0.1:11001"), "{conf}");
+    }
+
+    #[test]
+    fn legacy_sync_target_never_resurrects_disabled_duplicate() {
+        let mut legacy = ib("vless", "tcp", "tls");
+        legacy.id = 1; legacy.tag = "vless-in".into();
+        legacy.port = 443; legacy.path = String::new();
+        legacy.extra = json!({});
+        let mut domain = ib("vless", "ws", "tls");
+        domain.id = 9; domain.tag = "vless-ws".into();
+        domain.port = 11001; domain.path = "/api/v1/abc123".into();
+        domain.extra = json!({"mode": "domain", "public_port": 443,
+            "public_host": "entry.example.org", "tls_mode": "proxy"});
+        // Disabled seeded duplicate + enabled domain inbound:
+        // protocol PUT sync must not touch the duplicate.
+        legacy.enabled = false;
+        let all = vec![legacy.clone(), domain.clone()];
+        assert!(legacy_sync_target(&all, "vless").is_none());
+        // Disabled legacy alone: toggle still re-enables it.
+        let all = vec![legacy.clone()];
+        assert_eq!(legacy_sync_target(&all, "vless").map(|i| i.id),
+                   Some(1));
+        // Enabled legacy + domain: legacy sync still applies.
+        legacy.enabled = true;
+        let all = vec![legacy, domain];
+        assert_eq!(legacy_sync_target(&all, "vless").map(|i| i.id),
+                   Some(1));
+        // Disabled seeded + enabled direct sibling: sync the
+        // enabled direct row, never the disabled duplicate.
+        let mut direct = ib("vless", "tcp", "tls");
+        direct.id = 5; direct.tag = "vless-direct".into();
+        direct.port = 10443; direct.path = String::new();
+        direct.extra = json!({}); direct.enabled = true;
+        let mut seeded = all[0].clone(); seeded.enabled = false;
+        let all2 = vec![seeded, direct];
+        assert_eq!(legacy_sync_target(&all2, "vless").map(|i| i.id),
+                   Some(5));
+        // No non-front row at all: nothing to sync.
+        let all = vec![all[1].clone()];
+        assert!(legacy_sync_target(&all, "vless").is_none());
     }
 }

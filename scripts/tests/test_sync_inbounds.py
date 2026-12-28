@@ -28,7 +28,60 @@ EXISTING = {"inbounds": [
 ], "experimental": {"clash_api": {"external_controller": "127.0.0.1:9090",
                                   "secret": "host-secret"}}}
 
+class _FakeResponse:
+    def __init__(self, payload):
+        self._body = json.dumps(payload).encode()
+    def __enter__(self):
+        return self
+    def __exit__(self, *exc):
+        return False
+    def read(self, *args):
+        return self._body
+
+class _FakeOpener:
+    def __init__(self, payload):
+        self.payload = payload
+        self.urls = []
+    def open(self, url, timeout=None):
+        self.urls.append(url)
+        return _FakeResponse(self.payload)
+
 class SyncTest(unittest.TestCase):
+    def test_fetch_panel_payload_returns_config_and_hy2_meta(self):
+        # Regression: _main_locked unpacked fetch_panel_payload()
+        # before the function existed -> NameError on every sync,
+        # sing-box never started, configs showed no ping.
+        meta = {"enabled": True, "sni": "cdn.example.com",
+                "cert_path": "/tmp/hy2-cert.pem",
+                "key_path": "/tmp/hy2-key.pem",
+                "pinned_ca256": "ab" * 32}
+        opener = _FakeOpener({"engine": "singbox", "config": PANEL,
+                              "hysteria2": meta})
+        cfg, hy2_meta = s.fetch_panel_payload(
+            "http://127.0.0.1:18080/", opener)
+        self.assertEqual(cfg, PANEL)
+        self.assertEqual(hy2_meta, meta)
+        self.assertEqual(
+            opener.urls,
+            ["http://127.0.0.1:18080/api/inbounds/config?engine=singbox"])
+        # Compat: config-only helper still returns just the config.
+        self.assertEqual(
+            s.fetch_panel_config("http://127.0.0.1:18080",
+                                 _FakeOpener({"config": PANEL,
+                                              "hysteria2": meta})),
+            PANEL)
+        # Hy2 disabled: panel sends null -> empty metadata, no crash.
+        cfg, hy2_meta = s.fetch_panel_payload(
+            "http://127.0.0.1:18080",
+            _FakeOpener({"config": PANEL, "hysteria2": None}))
+        self.assertEqual(cfg, PANEL)
+        self.assertEqual(hy2_meta, {})
+        # Bare config object (no wrapper) still accepted.
+        cfg, hy2_meta = s.fetch_panel_payload(
+            "http://127.0.0.1:18080", _FakeOpener(PANEL))
+        self.assertEqual(cfg, PANEL)
+        self.assertEqual(hy2_meta, {})
+
     def test_enc_credentials_rejected(self):
         bad = json.loads(json.dumps(PANEL))
         bad["inbounds"][0]["users"][0]["uuid"] = "enc:v1:abc123"
@@ -227,6 +280,15 @@ class SyncTest(unittest.TestCase):
                 installed = json.load(fh)
             self.assertNotIn("v2ray_api", installed["experimental"])
             self.assertIn("clash_api", installed["experimental"])
+            # Next poll re-merges from the panel (v2ray_api present
+            # again): must be "unchanged", not re-apply + restart
+            # every poll. restart_cmd=false proves no restart ran.
+            merged2 = s.merge_config(PANEL, {})
+            self.assertIn("v2ray_api", merged2["experimental"])
+            self.assertEqual(
+                s.install_config(merged2, path, singbox_bin=fake,
+                                 restart_cmd="false"),
+                "unchanged")
 
     def test_probe_core_version(self):
         self.assertEqual(s.probe_core_version(""), "")

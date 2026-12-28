@@ -345,6 +345,7 @@ async fn first_cred(pool: &SqlitePool, protocol: &str) -> Option<Cred> {
 
 async fn build_targets(pool: &SqlitePool) -> (Vec<Target>, String) {
     let map = settings::get_all(pool).await;
+    let front = inbounds::effective_front_domain_from_map(&map);
     let global_host = map.get("host").cloned().unwrap_or_else(|| "example.com".into());
     let geo = geo::from_map(&map);
     let mut targets = Vec::new();
@@ -374,9 +375,9 @@ async fn build_targets(pool: &SqlitePool) -> (Vec<Target>, String) {
                 .unwrap_or(crate::protocols::SS_METHOD).to_string()
         } else if ib.protocol == "vmess" { "aes-128-gcm".to_string() }
         else { String::new() };
-        // Front domain wins for server/SNI/Host on domain inbounds,
-        // same as subscription links (stored row may predate it).
-        let front = inbounds::front_domain();
+        // Effective front (env or entry_domain) wins for
+        // server/SNI/Host on domain inbounds, same as
+        // subscription links (stored row may predate it).
         let front_ib = inbounds::is_domain_inbound(ib) && !front.is_empty();
         let public_host = if front_ib { front.clone() } else {
             inbounds::public_host(ib, &global_host).to_string() };

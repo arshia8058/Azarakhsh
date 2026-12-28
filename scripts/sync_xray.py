@@ -138,7 +138,8 @@ def run_cmd(cmd):
     if not cmd or not cmd.strip():
         return
     try:
-        proc = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=CMD_TIMEOUT)
+        proc = subprocess.run(cmd, shell=True, capture_output=True, text=True,
+                       stdin=subprocess.DEVNULL, timeout=CMD_TIMEOUT)
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"command timed out after {CMD_TIMEOUT:g}s: {cmd}")
     if proc.returncode != 0:

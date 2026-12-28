@@ -170,12 +170,36 @@ assert_contains "${ONE_SH}" "install_v2ray_plugin.sh" "one-command: v2ray-plugin
 assert_contains "${ONE_SH}" "libnginx-mod-stream" "one-command: nginx stream module"
 assert_contains "${ONE_SH}" "SERVER_PORT" "one-command: Altare port auto-detect"
 assert_contains "${ONE_SH}" "x-csrf-token" "one-command: API setup with CSRF"
-assert_contains "${ONE_SH}" '"enabled": False, "port": port("HY2_PORT")' \
-    "one-command: Hysteria2 gated off"
+assert_contains "${ONE_SH}" '"enabled": True, "port": port("HY2_PORT")' \
+    "one-command: Hysteria2 core enabled, links gated by verified"
+assert_contains "${ONE_SH}" 'inb.get("items"' \
+    "one-command: inbounds list items shape (no duplicate reruns)"
+assert_contains "${ONE_SH}" 'users.get("items"' \
+    "one-command: users list items shape"
+assert_contains "${ONE_SH}" '"entry_public_ip"' \
+    "one-command: direct host IP from SERVER_IP"
+assert_contains "${ONE_SH}" '"protocols": ALL_PROTOS' \
+    "one-command: first user gets sudoku+hysteria2 too"
+assert_contains "${ONE_SH}" "sync_ss_ws.py --launch" \
+    "one-command: SS-WS v2ray-plugin bridges launched"
+assert_contains "${ONE_SH}" "disable seeded" \
+    "one-command: seeded duplicate direct inbounds disabled"
 assert_contains "${ONE_SH}" "chmod 600" "one-command: secrets stored 600"
 assert_contains "${ONE_SH}" "azarakhsh-startup-command.txt" \
     "one-command: Altare Startup Command printed + saved"
 assert_not_contains "${ONE_SH}" "openvpn" "one-command: no OpenVPN"
+# Generated launchers: '[ -f x ] && nohup ... &' backgrounds the whole
+# AND-list subshell, which holds the sync capture pipes -> 25s timeout
+# -> rollback, core down. Must be if-blocks with stdin </dev/null.
+assert_not_contains "${ONE_SH}" "&& nohup" \
+    "one-command: no '[ -f x ] && nohup' launcher form"
+assert_not_contains "${ONE_SH}" "|| nohup" \
+    "one-command: no '|| nohup' launcher form"
+if grep -E 'nohup' "${ONE_SH}" | grep -vq '</dev/null'; then
+    bad "one-command: every generated nohup redirects stdin </dev/null"
+else
+    ok "one-command: every generated nohup redirects stdin </dev/null"
+fi
 assert_contains "${ROOT_DIR}/docs/INSTALL-FA.md" \
     "raw.githubusercontent.com/arshia8058/Azarakhsh/clean/scripts/install-altare.sh" \
     "INSTALL-FA.md: one paste command documented"
@@ -186,6 +210,135 @@ if SERVER_PORT=27623 ALLOCATED_PORTS=27623,27629,27635,27636 \
 else
     bad "one-command: dry-run failed"
 fi
+
+# --- split domains / front block / cloudflared / supervision / rerun ----------
+for flag in "--panel-domain" "--front-domain" "--direct-host" \
+            "--front-port" "--cloudflared-token-file"; do
+    assert_contains "${ONE_SH}" "${flag}" "one-command: ${flag} option"
+done
+assert_contains "${ONE_SH}" "listen 127.0.0.1:18081;" \
+    "one-command: dedicated nginx front block on 127.0.0.1:18081"
+assert_contains "${ONE_SH}" "return 404;" \
+    "one-command: front block 404 fallback (no panel)"
+assert_contains "${ONE_SH}" 'server_name ${FRONT_DOMAIN:-_};' \
+    "one-command: front block server_name is the front domain"
+assert_contains "${ONE_SH}" 'server_name ${PANEL_DOMAIN:-_};' \
+    "one-command: panel block server_name is the panel domain"
+assert_contains "${ONE_SH}" "http://127.0.0.1:18081" \
+    "one-command: cloudflared ingress guidance to front block"
+assert_contains "${ONE_SH}" "CLOUDFLARED.md" \
+    "one-command: cloudflared guidance file generated"
+assert_contains "${ONE_SH}" 'tunnel --no-autoupdate --protocol http2 run' \
+    "one-command: cloudflared started from token file (env, not argv)"
+assert_contains "${ONE_SH}" "run-cloudflared.sh" \
+    "one-command: cloudflared launcher generated"
+assert_contains "${ONE_SH}" "supervise_cores" \
+    "one-command: watcher supervision for dead cores"
+assert_contains "${ONE_SH}" "dead core(s)" \
+    "one-command: supervision logs dead cores"
+assert_contains "${ONE_SH}" "LAST_SUPERVISE_RESTART" \
+    "one-command: supervision restart cooldown"
+assert_contains "${ONE_SH}" "preserved_env_value" \
+    "one-command: existing env.sh preserved on re-run"
+assert_contains "${ONE_SH}" "preserving existing settings/protocols (bare re-run)" \
+    "one-command: bare re-run preserves panel settings/protocols"
+assert_contains "${ONE_SH}" "preserving existing config.toml" \
+    "one-command: bare re-run preserves config.toml"
+assert_contains "${ONE_SH}" "CUSTOM_ENV" \
+    "one-command: operator env.sh exports preserved"
+assert_contains "${ONE_SH}" "is a proxied go.altare domain" \
+    "one-command: proxied direct host / SERVER_IP asserted"
+assert_contains "${ONE_SH}" '"entry_domain": front_host' \
+    "one-command: entry_domain setting is the front domain"
+assert_contains "${ONE_SH}" '"host": panel_host' \
+    "one-command: host setting is the panel domain"
+assert_not_contains "${ONE_SH}" "HOST_FOR_LINKS" \
+    "one-command: single conflated host variable removed"
+
+# dry-run: split domains show panel/front/direct + front block
+TMP_DRY="$(mktemp -d)"
+split_out="$(env -i PATH="${PATH}" HOME="${HOME}" SERVER_PORT=27623 \
+    SERVER_IP=203.0.113.10 bash "${ONE_SH}" --dry-run \
+    --install-dir "${TMP_DRY}/fresh" \
+    --panel-domain panel.example.org \
+    --front-domain front.example.org \
+    --direct-host 203.0.113.10 \
+    --ports 27623,27629,27635,27636 2>&1)"
+for needle in "panel.example.org" "front.example.org" "203.0.113.10" \
+              "127.0.0.1:18081" "http://127.0.0.1:18081"; do
+    if grep -Fq -- "${needle}" <<<"${split_out}"; then
+        ok "one-command dry-run split: ${needle}"
+    else
+        bad "one-command dry-run split missing: ${needle}"
+    fi
+done
+# dry-run: backcompat --domain sets panel+front
+backcompat_out="$(env -i PATH="${PATH}" HOME="${HOME}" SERVER_PORT=27623 \
+    bash "${ONE_SH}" --dry-run --install-dir "${TMP_DRY}/fresh2" \
+    --domain panel.example.go.altare.global \
+    --ports 27623,27629,27635,27636 2>&1)"
+if grep -Fq "panel domain : panel.example.go.altare.global" <<<"${backcompat_out}" \
+   && grep -Fq "front domain: panel.example.go.altare.global" <<<"${backcompat_out}"; then
+    ok "one-command dry-run: --domain backcompat panel+front"
+else
+    bad "one-command dry-run: --domain backcompat panel+front"
+fi
+# dry-run: proxied direct host and proxied SERVER_IP are rejected
+if env -i PATH="${PATH}" HOME="${HOME}" bash "${ONE_SH}" --dry-run \
+     --install-dir "${TMP_DRY}/fresh3" \
+     --direct-host x.go.altare.global >/dev/null 2>&1; then
+    bad "one-command dry-run: proxied --direct-host accepted"
+else
+    ok "one-command dry-run: proxied --direct-host rejected"
+fi
+if env -i PATH="${PATH}" HOME="${HOME}" SERVER_IP=x.go.altare.global \
+     bash "${ONE_SH}" --dry-run \
+     --install-dir "${TMP_DRY}/fresh4" >/dev/null 2>&1; then
+    bad "one-command dry-run: proxied SERVER_IP accepted"
+else
+    ok "one-command dry-run: proxied SERVER_IP rejected"
+fi
+# dry-run: bare re-run preserves existing env.sh domains/ports/admin
+mkdir -p "${TMP_DRY}/existing"
+cat > "${TMP_DRY}/existing/env.sh" <<'ENVEOF'
+export VIREON_PANEL_URL=http://127.0.0.1:18099
+export VIREON_PANEL_USERNAME=preservedadmin
+export VIREON_PANEL_DOMAIN=panel.preserved.example.org
+export VIREON_FRONT_DOMAIN=front.preserved.example.org
+export VIREON_FRONT_PORT=8443
+export VIREON_DIRECT_HOST=198.51.100.7
+export VIREON_ALLOCATED_PORTS=31001,31002,31003,31004
+ENVEOF
+preserved_out="$(env -i PATH="${PATH}" HOME="${HOME}" SERVER_PORT=31001 \
+    SERVER_IP=198.51.100.7 bash "${ONE_SH}" --dry-run \
+    --install-dir "${TMP_DRY}/existing" 2>&1)"
+for needle in "panel.preserved.example.org" "front.preserved.example.org" \
+              "198.51.100.7" "31001 31002 31003 31004" \
+              "127.0.0.1:18099" "preservedadmin" "8443"; do
+    if grep -Fq -- "${needle}" <<<"${preserved_out}"; then
+        ok "one-command dry-run preserved env: ${needle}"
+    else
+        bad "one-command dry-run preserved env missing: ${needle}"
+    fi
+done
+# explicit flag overrides preserved front, panel stays preserved
+override_out="$(env -i PATH="${PATH}" HOME="${HOME}" SERVER_PORT=31001 \
+    SERVER_IP=198.51.100.7 bash "${ONE_SH}" --dry-run \
+    --install-dir "${TMP_DRY}/existing" \
+    --front-domain newfront.example.org 2>&1)"
+if grep -Fq "front domain: newfront.example.org" <<<"${override_out}" \
+   && grep -Fq "panel domain : panel.preserved.example.org" <<<"${override_out}"; then
+    ok "one-command dry-run: explicit front overrides, panel preserved"
+else
+    bad "one-command dry-run: explicit front overrides, panel preserved"
+fi
+rm -rf "${TMP_DRY}"
+# duplicate + overflow ports rejected
+if bash "${ONE_SH}" --dry-run --ports 443,443 2>/dev/null; then bad "duplicate ports rejected"; else ok "duplicate ports rejected"; fi
+if bash "${ONE_SH}" --dry-run --front-port 99999999999999999999999 2>/dev/null; then bad "overflow port rejected"; else ok "overflow port rejected"; fi
+for needle in 'cores-FAILED' 'duplicate allocated ports' 'entry_public_ip"] = direct_ip'; do
+  if grep -Fq -- "$needle" "${ONE_SH}"; then ok "installer guard: $needle"; else bad "installer guard missing: $needle"; fi
+done
 
 # --- summary ------------------------------------------------------------------
 printf '\n%d passed, %d failed\n' "${PASS}" "${FAIL}"

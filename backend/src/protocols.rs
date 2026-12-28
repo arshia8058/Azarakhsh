@@ -1583,13 +1583,15 @@ pub async fn update_protocol(
         settings::set(&pool, &format!("proto_{protocol}_secret"), &stored).await?;
     }
     // Keep the seeded/default inbound in sync with legacy protocol
-    // settings so links reflect either UI.
+    // settings so links reflect either UI — but never resurrect a
+    // disabled legacy duplicate while domain inbounds of the same
+    // protocol are enabled (see inbounds::legacy_sync_target).
     if crate::inbounds::INBOUND_PROTOCOLS.contains(&protocol.as_str()) {
         let (en, port, transport, security, path, host, sni) = sync;
-        let _ = sqlx::query("UPDATE inbounds SET enabled=COALESCE(?,enabled),port=COALESCE(?,port),transport=COALESCE(NULLIF(?,''),transport),security=COALESCE(NULLIF(?,''),security),path=COALESCE(?,path),host=COALESCE(?,host),sni=COALESCE(?,sni),updated_at=? WHERE id=(SELECT MIN(id) FROM inbounds WHERE protocol=? AND extra_json NOT LIKE '%\"mode\":\"ip\"%' AND extra_json NOT LIKE '%\"mode\": \"ip\"%' AND extra_json NOT LIKE '%\"mode\":\"domain\"%' AND extra_json NOT LIKE '%\"mode\": \"domain\"%')")
-            .bind(en.map(|v| if v {1} else {0})).bind(port).bind(transport).bind(security)
-            .bind(path).bind(host).bind(sni).bind(crate::now()).bind(&protocol)
-            .execute(&pool).await;
+        crate::inbounds::sync_legacy_inbound(
+            &pool, &protocol, en, port, transport.as_deref(),
+            security.as_deref(), path.as_deref(), host.as_deref(),
+            sni.as_deref()).await;
     }
     if protocol == "sudoku" {
         if let Some(v) = httpmask_mode {
@@ -2023,7 +2025,7 @@ pub async fn diagnostics(State(state): State<crate::AppState>) -> ApiResult<Json
     let pool = state.pool().await;
     let map = settings::get_all(&pool).await;
     let global_host = map.get("host").cloned().unwrap_or_default();
-    let front = crate::inbounds::front_domain();
+    let front = crate::inbounds::effective_front_domain_from_map(&map);
     // Host allocations are only known when the operator declares
     // them; absent/empty env = unknown, never warn on a guess.
     let allocated_raw = std::env::var("VIREON_ALLOCATED_PORTS")
@@ -2172,7 +2174,8 @@ pub async fn diagnostics(State(state): State<crate::AppState>) -> ApiResult<Json
         // otherwise needs_review.
         let gated = (*p == "hysteria2" && !ps.hysteria2_verified)
             || (*p == "sudoku" && !ps.sudoku_verified);
-        let diag_status = get("status");
+        let diag_age = crate::now() - get("last_checked").parse::<i64>().unwrap_or(0);
+        let diag_status = if diag_age > 900 { String::new() } else { get("status") };
         let health_state = if !ps.enabled || gated { "disabled" }
             else if sync_status == "error" || sync_status == "timeout"
                 || restart_empty

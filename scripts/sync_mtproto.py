@@ -183,7 +183,7 @@ def _run(cmd):
     if not cmd or not cmd.strip():
         return 0
     try:
-        return subprocess.run(cmd, shell=True, timeout=CMD_TIMEOUT).returncode
+        return subprocess.run(cmd, shell=True, stdin=subprocess.DEVNULL, timeout=CMD_TIMEOUT).returncode
     except subprocess.TimeoutExpired:
         print(f"ERROR: command timed out after {CMD_TIMEOUT:g}s: {cmd}",
               file=sys.stderr)

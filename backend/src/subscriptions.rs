@@ -202,14 +202,19 @@ pub async fn build_links(pool: &SqlitePool, user: &Value) -> ApiResult<Vec<(Stri
     // Enabled inbounds drive vless/vmess/trojan/shadowsocks links.
     let selected = crate::inbounds::user_inbound_ids(
         pool, user["id"].as_i64().unwrap_or(0)).await;
-    for ib in crate::inbounds::list_inbounds(pool).await.iter().filter(|i| i.enabled)
+    // Effective front: env, else entry_domain setting. Every
+    // link below (domain inbounds, direct-host fallback, MTProto
+    // shared-front) resolves against this one domain.
+    let front = crate::inbounds::effective_front_domain_from_map(&map);
+    for ib in crate::inbounds::list_inbounds(pool).await.iter().filter(|i| i.enabled && settings::protocol_settings(&map,&i.protocol).enabled)
         .filter(|i| selected.as_ref().is_none_or(|ids| ids.contains(&i.id))) {
         if let Some(r) = rows.iter().find(|r| r.get::<String, _>("protocol") == ib.protocol) {
             let extra: Value = serde_json::from_str(&r.get::<String, _>("extra_json"))
                 .map_err(|e| ApiError::internal(format!(
                     "corrupt extra_json for {}: {e}", ib.protocol)))?;
-            match crate::inbounds::inbound_link(ib,
-                &credentials[&ib.protocol], &extra, &host, &geo) {
+            match crate::inbounds::inbound_link_with(ib,
+                &credentials[&ib.protocol], &extra, &host, &geo,
+                &front, crate::inbounds::front_port()) {
                 Ok(link) => out.push((ib.protocol.clone(), link)),
                 // Never silently drop a config: a missing link with
                 // no trace is how "only WireGuard works" hid.
@@ -244,11 +249,11 @@ pub async fn build_links(pool: &SqlitePool, user: &Value) -> ApiResult<Vec<(Stri
                 .unwrap_or_default();
             let proto_host = if proto == "mtproto" {
                 protocols::mtproto_endpoint_host(
-                    &ps.host, &host, &crate::inbounds::front_domain(),
+                    &ps.host, &host, &front,
                     &entry_ip, ps.port, crate::inbounds::front_port())
             } else {
                 protocols::direct_endpoint_host(
-                    &ps.host, &host, &crate::inbounds::front_domain(),
+                    &ps.host, &host, &front,
                     &entry_ip)
             };
             let extra: Value = serde_json::from_str(&r.get::<String, _>("extra_json"))
@@ -348,7 +353,7 @@ fn add_sub_headers(resp: &mut Response, user: &Value, token: &str, host: Option<
     let title = format!("AZARAKHSH · {}", user["username"].as_str().unwrap_or(""));
     h.insert("profile-title",
         format!("base64:{}", B64.encode(title)).parse().unwrap());
-    h.insert("profile-update-interval", "12".parse().unwrap());
+    h.insert("profile-update-interval", "1".parse().unwrap());
     if let Some(host) = host.filter(|s| !s.is_empty()) {
         if let Ok(v) = format!("https://{host}/sub/{token}").parse() {
             h.insert("profile-web-page-url", v);
@@ -475,6 +480,9 @@ pub fn render_sub_page(user: &Value, links: &[(String, String)], geo: &geo::GeoI
                 format!(r#"<a class="ghost dl" href="/sub/{token}/amneziawg.conf" download>دانلود فایل AmneziaWG</a>"#,
                     token = html_escape(token))
             } else { String::new() };
+            let sudoku_hint = if proto == "sudoku" {
+                r#"<p class="muted" style="margin:10px 0 0">Sudoku با برنامه‌های سازگار با <b dir="ltr">Sudoku</b> مثل <b dir="ltr">Hiddify</b> یا <b dir="ltr">Clash Meta</b> کار می‌کند؛ این کانفیگ را جدا کپی کنید (داخل لینک اشتراک پایه نیست).</p>"#
+            } else { "" };
             let awg_hint = if proto == "amneziawg" {
                 r#"<p class="muted" style="margin:10px 0 0">برای AmneziaWG برنامه رسمی <b dir="ltr">AmneziaWG</b> را نصب کنید، فایل <span dir="ltr">.conf</span> را با دکمه بالا دانلود کنید و داخل برنامه از بخش افزودن تونل، همان فایل را وارد (Import) کنید.</p>"#
             } else { "" };
@@ -485,7 +493,7 @@ pub fn render_sub_page(user: &Value, links: &[(String, String)], geo: &geo::GeoI
 <button type="button" class="copy" data-copy-target="cfg-{i}" onclick="copyCfg(this)">کپی کانفیگ</button>
 {wg_block}
 {qr_block}
-</div>{awg_hint}</div>"#,
+</div>{awg_hint}{sudoku_hint}</div>"#,
                 name = html_escape(&geo::config_name(geo, proto)),
                 proto = html_escape(proto),
                 link = html_escape(link))
@@ -714,11 +722,13 @@ pub async fn public_sub(
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
     if wants_html(accept, q.format.as_deref()) {
         // The page renders for every status so the user sees why.
-        // Sudoku has its own section/users/subscription; it is not
-        // shown on the main subscription page.
+        // Verified Sudoku IS shown here (copyable link + QR like
+        // every other config): build_links already withholds it
+        // until enabled+verified. Only the base64 format below
+        // excludes it (v2rayNG/Xray sudoku is an incompatible
+        // finalmask); clash/singbox carry it.
         let links = if status == "active" {
-            build_links(&pool, &user).await?.into_iter()
-                .filter(|(proto, _)| proto != "sudoku").collect()
+            build_links(&pool, &user).await?
         } else { vec![] };
         let map = settings::get_all(&pool).await;
         let geo = geo::from_map(&map);
@@ -871,7 +881,7 @@ async fn public_wg_conf(
     }
     // Same direct-host rule as build_links for both WG and AWG:
     // host IP / own domain, never the go.altare proxy domain.
-    let front = crate::inbounds::front_domain();
+    let front = crate::inbounds::effective_front_domain_from_map(&map);
     let global = map.get("host").cloned()
         .unwrap_or_else(|| "example.com".into());
     let entry_ip = map.get("entry_public_ip").cloned()

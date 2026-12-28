@@ -241,7 +241,7 @@ pub async fn public_sub(State(state): State<AppState>, Path(token): Path<String>
     // go.altare proxy domain (same rule as main subscription).
     let host = protocols::direct_endpoint_host(
         &ps.host, map.get("host").map(|s| s.as_str()).unwrap_or(""),
-        &crate::inbounds::front_domain(),
+        &crate::inbounds::effective_front_domain_from_map(&map),
         map.get("entry_public_ip").map(|s| s.as_str()).unwrap_or(""));
     let key = secrets::decrypt_secret(&row.get::<String, _>("key_encrypted"))
         .map_err(|e| ApiError::internal(format!("sudoku key: {e}")))?;

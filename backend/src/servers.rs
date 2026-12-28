@@ -232,7 +232,7 @@ pub async fn resources_history(State(state): State<AppState>, Query(q): Query<Hi
     let hours = q.hours.unwrap_or(24).clamp(1, 720);
     let since = now() - hours * 3600;
     let rows = sqlx::query(
-        "SELECT * FROM resource_samples WHERE sampled_at>=? ORDER BY sampled_at ASC, id ASC LIMIT 2000")
+        "SELECT * FROM (SELECT * FROM resource_samples WHERE sampled_at>=? ORDER BY sampled_at DESC, id DESC LIMIT 2000) ORDER BY sampled_at ASC, id ASC")
         .bind(since).fetch_all(&pool).await?;
     let items: Vec<Value> = rows.iter().map(|r| {
         let mem_total: i64 = r.get("memory_total_bytes");
@@ -478,9 +478,17 @@ pub async fn health_check(State(state): State<AppState>) -> ApiResult<Json<Value
     let global_host = map.get("host").cloned().unwrap_or_else(|| "example.com".into());
     let checked_at = crate::now();
     let mut tasks = Vec::new();
+    let front = crate::inbounds::effective_front_domain_from_map(&map);
+    let entry_ip = map.get("entry_public_ip").cloned().unwrap_or_default();
     for proto in PROTOCOLS {
         let ps = settings::protocol_settings(&map, proto);
-        let host = if ps.host.is_empty() { global_host.clone() } else { ps.host.clone() };
+        // Probe the endpoint clients actually dial, not raw settings.
+        let host = if proto == "mtproto" {
+            crate::protocols::mtproto_endpoint_host(&ps.host, &global_host, &front, &entry_ip, ps.port, crate::inbounds::front_port())
+        } else if matches!(proto, "wireguard" | "hysteria2" | "sudoku") {
+            crate::protocols::direct_endpoint_host(&ps.host, &global_host, &front, &entry_ip)
+        } else if !front.is_empty() { front.clone() }
+        else if ps.host.is_empty() { global_host.clone() } else { ps.host.clone() };
         tasks.push(tokio::spawn(async move {
             if !ps.enabled {
                 return json!({"protocol": proto, "host": host, "port": ps.port,

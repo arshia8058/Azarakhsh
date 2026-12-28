@@ -218,7 +218,7 @@ async fn resource_alerts(state: &AppState) -> Value {
     }
     let map = settings::get_all(&pool).await;
     for proto in crate::protocols::PROTOCOLS {
-        if map.get(&format!("diag_{proto}_status")).map(|v| v.as_str()) == Some("offline") {
+        if map.get(&format!("diag_{proto}_status")).map(|v| v.as_str()) == Some("data_disruption") {
             let marker = format!("notify_marker_core_{proto}_{day}");
             if settings::get(&pool, &marker).await.is_empty()
                 && telegram::notify_event(state, "core",

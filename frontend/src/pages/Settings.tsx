@@ -31,6 +31,7 @@ export default function Settings() {
   const [entryMode, setEntryMode] = useState('legacy');
   const [entryIp, setEntryIp] = useState('');
   const [entryDomain, setEntryDomain] = useState('');
+  const [frontDomain, setFrontDomain] = useState('');
   const [entryPort, setEntryPort] = useState('443');
   const [ports, setPorts] = useState<Record<string, string>>({});
   const [tgToken, setTgToken] = useState('');
@@ -57,6 +58,7 @@ export default function Settings() {
     setEntryMode(String(d.entry_mode ?? 'legacy'));
     setEntryIp(String(d.entry_public_ip ?? ''));
     setEntryDomain(String(d.entry_domain ?? ''));
+    setFrontDomain(String(d.front_domain ?? ''));
     setEntryPort(String(d.entry_port ?? 443));
     const p: Record<string, string> = {};
     for (const [k] of PORT_FIELDS) {
@@ -148,8 +150,11 @@ export default function Settings() {
         : 'Switching never rewrites existing configs; it only sets defaults for new inbounds. IP Mode shares one entry port for HTTP transports (no TLS).'}</p>
       {entryMode === 'ip' && <><label className={`${label} mt-3`}>{lang === 'fa' ? 'IP عمومی سرور' : 'Public server IP'}</label>
         <input className={`${input} ${fieldBolt}`} value={entryIp} onChange={e => setEntryIp(e.target.value)} dir="ltr" placeholder="203.0.113.10" /></>}
-      {entryMode === 'domain' && <><label className={`${label} mt-3`}>{lang === 'fa' ? 'دامنه ورودی' : 'Entry domain'}</label>
-        <input className={`${input} ${fieldBolt}`} value={entryDomain} onChange={e => setEntryDomain(e.target.value)} dir="ltr" placeholder="vpn.example.com" /></>}
+      <label className={`${label} mt-3`}>{lang === 'fa' ? 'دامنه ورودی (front)' : 'Entry (front) domain'}</label>
+      <input className={`${input} ${fieldBolt}`} value={entryDomain} onChange={e => setEntryDomain(e.target.value)} dir="ltr" placeholder="vpn.example.com" />
+      <p className="text-xs text-muted mt-1">{lang === 'fa'
+        ? `اگر دامنه front در محیط سرور تنظیم نشده باشد، همین دامنه برای لینک‌ها و مسیرهای nginx استفاده می‌شود و اینباندهای دامنه‌ای به آن منتقل می‌شوند.${frontDomain ? ` دامنه front فعلی: ${frontDomain}` : ''}`
+        : `When no front domain is set in the server environment, this domain is used for links and nginx routes and domain inbounds move to it.${frontDomain ? ` Current front domain: ${frontDomain}` : ''}`}</p>
       {entryMode !== 'legacy' && <><label className={`${label} mt-3`}>{lang === 'fa' ? 'پورت ورودی اصلی' : 'Main entry port'}</label>
         <input className={`${input} ${fieldBolt}`} type="number" min="1" max="65535" value={entryPort} onChange={e => setEntryPort(e.target.value)} dir="ltr" /></>}
       <label className={`${label} mt-4`}>{t('language')}</label>

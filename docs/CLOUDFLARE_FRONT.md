@@ -32,6 +32,20 @@ never touches the Altare ingress.
    `cloudflared tunnel --no-autoupdate --protocol http2 run --token <token>`
    and set panel env `VIREON_FRONT_DOMAIN=vireon.<zone>`
    (`VIREON_FRONT_PORT` unset = 443, the CDN/tunnel front).
+   With the one-command installer this is wired for you:
+   `--panel-domain <panel> --front-domain vireon.<zone>
+   --direct-host <server IP>` generates a dedicated nginx front
+   block on `127.0.0.1:18081` (generated routes + 404, no panel),
+   writes `CLOUDFLARED.md` guidance, and starts cloudflared
+   automatically when a token file exists
+   (`<install-dir>/cloudflared.token`, mode 600, token passed via
+   `TUNNEL_TOKEN` env) and the binary is at
+   `<install-dir>/cores/cloudflared` or on PATH. Point the tunnel
+   public hostname at `http://127.0.0.1:18081`. The watcher also
+   restarts a dead cloudflared/core. If `VIREON_FRONT_DOMAIN` is
+   empty, the panel `entry_domain` setting is the effective front
+   domain for links, nginx route metadata and inbound host/SNI
+   (env wins when both are set).
 4. Restart the panel: domain inbounds are backfilled to the front
    domain (public_host/host/sni), xhttp switches to `packet-up` in
    both the xray sidecar config and subscription links.
@@ -39,7 +53,10 @@ never touches the Altare ingress.
    download, not just ping.
 
 Removing `VIREON_FRONT_DOMAIN` and restarting does not rewrite the
-backfilled hosts; edit inbounds back if reverting.
+backfilled hosts; edit inbounds back if reverting. Changing the
+panel `entry_domain` setting (with no env front) does rewrite
+domain-inbound host/sni/public_host and nginx routes immediately;
+clearing it reverts them to the panel-domain fallback.
 
 ## Direct front (allocated port, no CDN)
 
