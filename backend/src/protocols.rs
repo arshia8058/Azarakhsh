@@ -120,7 +120,7 @@ pub fn client_link(protocol: &str, credential: &str, extra: &Value, ctx: &LinkCt
         format!("&sni={}", urlencode(if ctx.sni.is_empty() { h } else { ctx.sni }))
     } else { String::new() };
     let reality_q = if security == "reality" {
-        format!("&fp=chrome&pbk={}&sid={}", urlencode(ctx.reality_public_key), urlencode(ctx.reality_short_id))
+        format!("{}&fp=chrome&pbk={}&sid={}", if protocol=="vless" && transport=="tcp" {"&flow=xtls-rprx-vision"} else {""}, urlencode(ctx.reality_public_key), urlencode(ctx.reality_short_id))
     } else { String::new() };
     // Iran/DPI: a bare Go TLS ClientHello is fingerprinted and reset
     // on some ISPs (configs show -1ms while UDP WireGuard works).

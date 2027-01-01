@@ -635,10 +635,24 @@ fn validate(b: &InboundBody, cur: Option<&Inbound>, front: &str) -> ApiResult<(S
             }
         }
     }
+    if let Some(m)=extra.get("xhttp_mode").and_then(|v|v.as_str()) {
+        if !matches!(m,"auto"|"packet-up"|"stream-up"|"stream-one") { return Err(ApiError::bad("xhttp_mode must be auto/packet-up/stream-up/stream-one")); }
+    }
     if security == "reality" {
-        let pk = extra.get("reality_public_key").and_then(|v| v.as_str()).unwrap_or("");
-        if pk.is_empty() {
-            return Err(ApiError::bad("reality needs extra.reality_public_key (and reality_private_key for xray)"));
+        if sni.is_empty() { sni="www.microsoft.com".into(); }
+        let pk = extra.get("reality_public_key").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let privk = extra.get("reality_private_key").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if pk.is_empty() || privk.is_empty() || privk=="***" {
+            let secret=x25519_dalek::StaticSecret::from(crate::random_bytes(32).try_into().unwrap_or([0u8;32]));
+            use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+            extra["reality_private_key"]=json!(URL_SAFE_NO_PAD.encode(secret.to_bytes()));
+            extra["reality_public_key"]=json!(URL_SAFE_NO_PAD.encode(x25519_dalek::PublicKey::from(&secret).as_bytes()));
+        }
+        if extra.get("reality_short_id").and_then(|v|v.as_str()).unwrap_or("").is_empty() {
+            extra["reality_short_id"]=json!(hex::encode(&crate::random_bytes(4)));
+        }
+        if extra.get("reality_dest").and_then(|v|v.as_str()).unwrap_or("").is_empty() {
+            extra["reality_dest"]=json!(format!("{sni}:443"));
         }
     }
     Ok((protocol, transport, security, path, port, host, sni,
@@ -1457,14 +1471,14 @@ pub fn inbound_link_with(ib: &Inbound, credential: &str, extra: &Value,
 /// Only WS+TLS can traverse an HTTP CDN; MTProto/UDP cannot.
 pub fn inbound_link_cdn(ib: &Inbound, credential: &str, extra: &Value,
     geo: &geo::GeoInfo, edge_ip: &str, cdn_domain: &str) -> Result<String,String> {
-    if ib.transport != "ws" { return Err("cdn route supports ws transport only".into()); }
-    let name = format!("CDNarvan {} {}", geo::config_name(geo,&ib.protocol), edge_ip.rsplit('.').next().unwrap_or(""));
+    if !matches!(ib.transport.as_str(), "ws"|"xhttp") { return Err("cdn route supports ws/xhttp transport only".into()); }
+    let name = format!("CDNarvan {} {} {}", geo::config_name(geo,&ib.protocol), ib.transport.to_uppercase(), edge_ip.rsplit('.').next().unwrap_or(""));
     let ctx = protocols::LinkCtx { host: edge_ip, port: 443, name: &name,
-        wg_server_public: "", transport: "ws", security: "tls", path: &ib.path,
+        wg_server_public: "", transport: &ib.transport, security: "tls", path: &ib.path,
         sni: cdn_domain, insecure: false, pinned_ca256: "", mtu: 1280,
         keepalive: 25, dns: "1.1.1.1", up_mbps: 0, down_mbps: 0,
         obfs_password: "", wg_ws: false, reality_public_key: "",
-        reality_short_id: "", xhttp_mode: "" };
+        reality_short_id: "", xhttp_mode: if ib.transport=="xhttp" {"packet-up"} else {""} };
     protocols::client_link(&ib.protocol, credential, extra, &ctx)
 }
 async fn users_for(pool: &SqlitePool, protocol: &str, inbound_id: i64)
@@ -1536,6 +1550,7 @@ fn xray_inbound_with(ib: &Inbound, users: &[protocols::ServerUser],
     -> Result<Value, String>
 {
     let clients: Vec<Value> = users.iter().map(|u| match ib.protocol.as_str() {
+        "vless" if ib.security=="reality" && ib.transport=="tcp" => json!({"id": u.credential, "email": u.username, "flow":"xtls-rprx-vision"}),
         "vless" => json!({"id": u.credential, "email": u.username}),
         "vmess" => json!({"id": u.credential, "alterId": 0, "email": u.username}),
         "trojan" => json!({"password": u.credential, "email": u.username}),
@@ -1585,8 +1600,9 @@ fn xray_inbound_with(ib: &Inbound, users: &[protocols::ServerUser],
                 "certificateFile": if cert.is_empty() { "/etc/vireon/cert.pem" } else { cert },
                 "keyFile": if key.is_empty() { "/etc/vireon/key.pem" } else { key }}]});
     } else if security == "reality" {
+        let dest = { let d=ib.extra_str("reality_dest"); if d.is_empty() { format!("{}:443", ib.sni) } else { d.to_string() } };
         stream["realitySettings"] = json!({"show": false,
-            "dest": format!("{}:443", ib.sni), "xver": 0,
+            "dest": dest, "xver": 0,
             "serverNames": [ib.sni],
             "privateKey": ib.reality_private_key()?,
             "shortIds": [ib.extra_str("reality_short_id")]});
@@ -1630,7 +1646,7 @@ pub fn xhttp_mode(ib: &Inbound) -> &'static str {
 /// enabled xhttp inbound made the whole singbox config endpoint
 /// fail and broke sync for every other protocol too.
 pub fn needs_xray(ib: &Inbound) -> bool {
-    ib.transport == "xhttp"
+    ib.transport == "xhttp" || ib.security == "reality"
 }
 
 #[derive(Deserialize, Default)]
@@ -1889,10 +1905,23 @@ mod tests {
         let cred = uuid::Uuid::new_v4().to_string();
         let link = inbound_link(&ib("vless", "tcp", "reality"), &cred, &json!({}),
             "example.com", &geo).unwrap();
-        assert!(link.contains("security=reality") && link.contains("pbk=PUBKEY")
+        assert!(link.contains("security=reality") && link.contains("flow=xtls-rprx-vision") && link.contains("pbk=PUBKEY")
             && link.contains("sid=ab12"), "{link}");
         // private key masked in API json
         assert_eq!(ib("vless", "tcp", "reality").to_json()["extra"]["reality_private_key"], "***");
+    }
+    #[test]
+    fn cdn_xhttp_packet_up_and_reality_autokey() {
+        let geo=geo::GeoInfo::default(); let cred=uuid::Uuid::new_v4().to_string();
+        let mut x=ib("vless","xhttp","tls"); x.path="/xh".into();
+        let link=inbound_link_cdn(&x,&cred,&json!({}),&geo,"185.143.235.122","cdn.example.com").unwrap();
+        assert!(link.contains("@185.143.235.122:443")&&link.contains("type=xhttp")&&link.contains("mode=packet-up")&&link.contains("sni=cdn.example.com")&&link.contains("host=cdn.example.com"),"{link}");
+        let body=InboundBody{protocol:Some("vless".into()),transport:Some("tcp".into()),security:Some("reality".into()),port:Some(27977),sni:Some("www.microsoft.com".into()),extra:Some(json!({})),..Default::default()};
+        let v=validate(&body,None,"").unwrap();
+        assert!(!v.9["reality_public_key"].as_str().unwrap().is_empty());
+        assert!(!v.9["reality_private_key"].as_str().unwrap().is_empty());
+        assert_eq!(v.9["reality_dest"],"www.microsoft.com:443");
+        assert!(needs_xray(&ib("vless","tcp","reality")));
     }
     #[test]
     fn public_port_and_proxy_tls() {
@@ -2314,8 +2343,9 @@ mod tests {
         assert!(validate(&bad, None, "").is_err());
         let bad = InboundBody { protocol: Some("hysteria2".into()), ..Default::default() };
         assert!(validate(&bad, None, "").is_err());
-        let bad = InboundBody { security: Some("reality".into()), ..Default::default() };
-        assert!(validate(&bad, None, "").is_err());
+        // Reality with empty keys auto-generates them now.
+        let ok = InboundBody { security: Some("reality".into()), ..Default::default() };
+        assert!(validate(&ok, None, "").is_ok());
     }
     #[test]
     fn port_detection_and_conflicts() {

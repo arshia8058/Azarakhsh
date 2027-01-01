@@ -474,6 +474,9 @@ pub fn public_view(map: &HashMap<String, String>, fallback_panel_port: u16) -> s
         "entry_domain": map.get("entry_domain").cloned().unwrap_or_default(),
         "cdn_domain": map.get("cdn_domain").cloned().unwrap_or_default(),
         "cdn_edge_ips": map.get("cdn_edge_ips").cloned().unwrap_or_default(),
+        "reality_dest": map.get("reality_dest").cloned().unwrap_or_else(|| "www.microsoft.com:443".into()),
+        "reality_sni": map.get("reality_sni").cloned().unwrap_or_else(|| "www.microsoft.com".into()),
+        "xhttp_direct_mode": map.get("xhttp_direct_mode").cloned().unwrap_or_else(|| "stream-one".into()),
         // Effective front actually used by links/nginx/hosts:
         // VIREON_FRONT_DOMAIN env, else entry_domain above.
         "front_domain": crate::inbounds::effective_front_domain_from_map(map),
@@ -577,6 +580,9 @@ pub struct UpdateSettings {
     pub allocated_ports: Option<String>,
     pub cdn_domain: Option<String>,
     pub cdn_edge_ips: Option<String>,
+    pub reality_dest: Option<String>,
+    pub reality_sni: Option<String>,
+    pub xhttp_direct_mode: Option<String>,
 }
 
 pub async fn update_settings(
@@ -807,6 +813,9 @@ pub async fn update_settings(
         }
         set(&pool, "cdn_edge_ips", &list.join(",")).await?;
     }
+    if let Some(v)=&body.reality_dest { let v=v.trim(); if !v.is_empty() && (!v.contains(':') || v.contains(char::is_whitespace)) { return Err(ApiError::bad("reality_dest must be host:port")); } set(&pool,"reality_dest",v).await?; }
+    if let Some(v)=&body.reality_sni { let v=v.trim(); if !v.is_empty() && !valid_host(v) { return Err(ApiError::bad("invalid reality_sni")); } set(&pool,"reality_sni",v).await?; }
+    if let Some(v)=&body.xhttp_direct_mode { let v=v.trim(); if !matches!(v,"auto"|"packet-up"|"stream-up"|"stream-one") { return Err(ApiError::bad("invalid xhttp_direct_mode")); } set(&pool,"xhttp_direct_mode",v).await?; }
     if let Some(notifications) = &body.notifications {
         for (event, enabled) in notifications {
             if !NOTIFY_EVENTS.contains(&event.as_str()) {

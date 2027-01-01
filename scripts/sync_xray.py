@@ -87,11 +87,10 @@ def fetch_xray_config(panel_url, opener):
                 f"inbound {ib.get('tag')}: streamSettings must be "
                 "an object")
         net = (stream or {}).get("network")
-        if net != "xhttp":
+        if not (net == "xhttp" or (stream or {}).get("security") == "reality"):
             raise ValueError(
                 f"inbound {ib.get('tag')}: network {net!r} in xray "
-                "sidecar config; only xhttp belongs here (sing-box "
-                "serves the rest, ports would collide)")
+                "sidecar config; only xhttp/reality belongs here")
     normalize_front_xhttp(cfg)
     return cfg
 

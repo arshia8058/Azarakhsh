@@ -155,6 +155,7 @@ export default function Inbounds() {
             <option value="core">core</option><option value="proxy">proxy</option>
           </select></div>
         </>}
+        {form.transport==='xhttp' && <div><label className={label}>XHTTP mode</label><select className={`${input} ${fieldBolt}`} value={form.extra?.xhttp_mode ?? 'auto'} onChange={e=>setExtra('xhttp_mode',e.target.value)}>{['auto','packet-up','stream-up','stream-one'].map(m=><option key={m}>{m}</option>)}</select><p className="text-[11px] text-muted mt-1">CDN: packet-up · Direct: stream-one/stream-up</p></div>}
         <label className="flex items-center gap-2 text-sm"><input type="checkbox"
           checked={Boolean(form.enabled)} onChange={e => set('enabled', e.target.checked)} />{t('enabled')}</label>
         {!isDomain && form.security === 'reality' && <>
@@ -164,6 +165,8 @@ export default function Inbounds() {
           <div><label className={label}>Reality Private Key</label>
             <input className={`${input} ${fieldBolt}`} dir="ltr" value={form.extra?.reality_private_key ?? ''}
               onChange={e => setExtra('reality_private_key', e.target.value)} /></div>
+          <div><label className={label}>Reality dest</label><input className={`${input} ${fieldBolt}`} dir="ltr" placeholder="www.microsoft.com:443" value={form.extra?.reality_dest ?? ''} onChange={e=>setExtra('reality_dest',e.target.value)} /></div>
+          <p className="text-[11px] text-muted">کلید Reality اگر خالی باشد خودکار ساخته می‌شود.</p>
           <div><label className={label}>Reality Short ID</label>
             <input className={`${input} ${fieldBolt}`} dir="ltr" value={form.extra?.reality_short_id ?? ''}
               onChange={e => setExtra('reality_short_id', e.target.value)} /></div>

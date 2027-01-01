@@ -33,6 +33,7 @@ export default function Settings() {
   const [entryDomain, setEntryDomain] = useState('');
   const [frontDomain, setFrontDomain] = useState('');
   const [entryPort, setEntryPort] = useState('443');
+  const [cdnDomain,setCdnDomain]=useState(''); const [cdnIps,setCdnIps]=useState(''); const [realityDest,setRealityDest]=useState('www.microsoft.com:443'); const [realitySni,setRealitySni]=useState('www.microsoft.com'); const [xhttpMode,setXhttpMode]=useState('stream-one');
   const [ports, setPorts] = useState<Record<string, string>>({});
   const [tgToken, setTgToken] = useState('');
   const [tgChat, setTgChat] = useState('');
@@ -59,7 +60,7 @@ export default function Settings() {
     setEntryIp(String(d.entry_public_ip ?? ''));
     setEntryDomain(String(d.entry_domain ?? ''));
     setFrontDomain(String(d.front_domain ?? ''));
-    setEntryPort(String(d.entry_port ?? 443));
+    setEntryPort(String(d.entry_port ?? 443)); setCdnDomain(String(d.cdn_domain??'')); setCdnIps(String(d.cdn_edge_ips??'')); setRealityDest(String(d.reality_dest??'www.microsoft.com:443')); setRealitySni(String(d.reality_sni??'www.microsoft.com')); setXhttpMode(String(d.xhttp_direct_mode??'stream-one'));
     const p: Record<string, string> = {};
     for (const [k] of PORT_FIELDS) {
       const v = pick(d, k) ?? d.ports?.[k.replace('_port', '')] ?? d.ports?.[k];
@@ -87,7 +88,7 @@ export default function Settings() {
     setBusy(true); setMsg('');
     const body: any = { server_host: host, host, language: lang, telegram_chat_id: tgChat, tls_cert_path: tlsPath,
       timezone, panel_https: panelHttps, data_retention_days: Number(retentionDays || 0),
-      update_url: updateUrl, notifications, entry_mode: entryMode, entry_public_ip: entryIp, entry_domain: entryDomain, entry_port: Number(entryPort || 443) };
+      update_url: updateUrl, notifications, entry_mode: entryMode, entry_public_ip: entryIp, entry_domain: entryDomain, entry_port: Number(entryPort || 443), cdn_domain: cdnDomain, cdn_edge_ips: cdnIps, reality_dest: realityDest, reality_sni: realitySni, xhttp_direct_mode: xhttpMode };
     for (const [k] of PORT_FIELDS) if (ports[k]) body[k] = Number(ports[k]);
     if (tgToken) body.telegram_bot_token = tgToken;
     try { await api.put('/settings', body); setMsg('✓ ' + t('saved')); setTgToken(''); reload(); }
@@ -185,6 +186,13 @@ export default function Settings() {
               {versionInfo.error ? <> · <span dir="ltr">{versionInfo.error}</span></> : null}</>
           : <> · {t('noUpdateUrl')}</>}
       </p>}
+      <h4 className={`${headBolt} mt-6 mb-2`}>CDN / XHTTP / Reality</h4>
+      <label className={label}>CDN domain (Arvan)</label><input className={`${input} ${fieldBolt}`} dir="ltr" value={cdnDomain} onChange={e=>setCdnDomain(e.target.value)} placeholder="cdn.example.com" />
+      <label className={`${label} mt-3`}>CDN edge IPs</label><input className={`${input} ${fieldBolt}`} dir="ltr" value={cdnIps} onChange={e=>setCdnIps(e.target.value)} placeholder="185.143.235.122,..." />
+      <label className={`${label} mt-3`}>XHTTP direct mode</label><select className={`${input} ${fieldBolt}`} value={xhttpMode} onChange={e=>setXhttpMode(e.target.value)}>{['stream-one','stream-up','packet-up','auto'].map(m=><option key={m}>{m}</option>)}</select>
+      <p className="text-xs text-muted mt-1">CDN XHTTP همیشه packet-up است؛ Direct طبق این انتخاب.</p>
+      <label className={`${label} mt-3`}>Reality SNI</label><input className={`${input} ${fieldBolt}`} dir="ltr" value={realitySni} onChange={e=>setRealitySni(e.target.value)} />
+      <label className={`${label} mt-3`}>Reality dest</label><input className={`${input} ${fieldBolt}`} dir="ltr" value={realityDest} onChange={e=>setRealityDest(e.target.value)} />
       <h4 className={`${headBolt} mt-6 mb-3`}>{t('ports')}</h4>
       <div className="grid grid-cols-2 gap-3">{PORT_FIELDS.map(([k, name]) =>
         <div key={k}><label className={label}><span dir="ltr">{name}</span></label>

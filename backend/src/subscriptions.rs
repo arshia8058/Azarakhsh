@@ -230,7 +230,7 @@ pub async fn build_links(pool: &SqlitePool, user: &Value) -> ApiResult<Vec<(Stri
                     ib.tag, ib.protocol),
             }
             }
-            if route != "direct" && ib.transport == "ws" && !cdn_domain.is_empty() {
+            if route != "direct" && matches!(ib.transport.as_str(),"ws"|"xhttp") && !cdn_domain.is_empty() {
                 let ips: Vec<String> = if cdn_ips.is_empty() { vec![cdn_domain.clone()] } else { cdn_ips.clone() };
                 for ip in &ips {
                     match crate::inbounds::inbound_link_cdn(ib,&credentials[&ib.protocol],&extra,&geo,ip,&cdn_domain) {

@@ -71,6 +71,11 @@ class SyncXrayTest(unittest.TestCase):
         settings = out["inbounds"][0]["streamSettings"]["xhttpSettings"]
         self.assertEqual(settings, {"mode": "packet-up", "host": ""})
 
+    def test_fetch_accepts_reality_tcp(self):
+        cfg=json.loads(json.dumps(XHTTP)); ib=cfg["inbounds"][0]
+        ib["streamSettings"]={"network":"tcp","security":"reality","realitySettings":{"dest":"www.microsoft.com:443"}}
+        out=x.fetch_xray_config("http://x",FakeOpener({"config":cfg}))
+        self.assertEqual(out["inbounds"][0]["streamSettings"]["security"],"reality")
     def test_fetch_rejects_non_xhttp_and_ciphertext(self):
         bad = json.loads(json.dumps(XHTTP))
         bad["inbounds"][0]["streamSettings"]["network"] = "ws"
