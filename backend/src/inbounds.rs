@@ -1453,6 +1453,20 @@ pub fn inbound_link_with(ib: &Inbound, credential: &str, extra: &Value,
     protocols::client_link(&ib.protocol, credential, extra, &ctx)
 }
 
+/// CDN variant: dial Arvan edge IP:443, SNI/Host = CDN domain.
+/// Only WS+TLS can traverse an HTTP CDN; MTProto/UDP cannot.
+pub fn inbound_link_cdn(ib: &Inbound, credential: &str, extra: &Value,
+    geo: &geo::GeoInfo, edge_ip: &str, cdn_domain: &str) -> Result<String,String> {
+    if ib.transport != "ws" { return Err("cdn route supports ws transport only".into()); }
+    let name = format!("CDNarvan {} {}", geo::config_name(geo,&ib.protocol), edge_ip.rsplit('.').next().unwrap_or(""));
+    let ctx = protocols::LinkCtx { host: edge_ip, port: 443, name: &name,
+        wg_server_public: "", transport: "ws", security: "tls", path: &ib.path,
+        sni: cdn_domain, insecure: false, pinned_ca256: "", mtu: 1280,
+        keepalive: 25, dns: "1.1.1.1", up_mbps: 0, down_mbps: 0,
+        obfs_password: "", wg_ws: false, reality_public_key: "",
+        reality_short_id: "", xhttp_mode: "" };
+    protocols::client_link(&ib.protocol, credential, extra, &ctx)
+}
 async fn users_for(pool: &SqlitePool, protocol: &str, inbound_id: i64)
     -> ApiResult<Vec<protocols::ServerUser>>
 {

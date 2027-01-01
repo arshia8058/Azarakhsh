@@ -472,6 +472,8 @@ pub fn public_view(map: &HashMap<String, String>, fallback_panel_port: u16) -> s
         "entry_mode": map.get("entry_mode").cloned().unwrap_or_else(|| "legacy".into()),
         "entry_public_ip": map.get("entry_public_ip").cloned().unwrap_or_default(),
         "entry_domain": map.get("entry_domain").cloned().unwrap_or_default(),
+        "cdn_domain": map.get("cdn_domain").cloned().unwrap_or_default(),
+        "cdn_edge_ips": map.get("cdn_edge_ips").cloned().unwrap_or_default(),
         // Effective front actually used by links/nginx/hosts:
         // VIREON_FRONT_DOMAIN env, else entry_domain above.
         "front_domain": crate::inbounds::effective_front_domain_from_map(map),
@@ -573,6 +575,8 @@ pub struct UpdateSettings {
     pub entry_domain: Option<String>,
     pub entry_port: Option<i64>,
     pub allocated_ports: Option<String>,
+    pub cdn_domain: Option<String>,
+    pub cdn_edge_ips: Option<String>,
 }
 
 pub async fn update_settings(
@@ -788,6 +792,20 @@ pub async fn update_settings(
     if let Some(ap) = &body.allocated_ports {
         if ap.len() > 512 { return Err(ApiError::bad("allocated_ports too long")); }
         set(&pool, "allocated_ports", ap.trim()).await?;
+    }
+    if let Some(d) = &body.cdn_domain {
+        let d = crate::inbounds::normalize_front_domain(d);
+        if !body.cdn_domain.as_deref().unwrap_or("").trim().is_empty() && d.is_empty() {
+            return Err(ApiError::bad("cdn_domain must be a domain name or empty"));
+        }
+        set(&pool, "cdn_domain", &d).await?;
+    }
+    if let Some(ips) = &body.cdn_edge_ips {
+        let list: Vec<&str> = ips.split([',',' ','\n']).map(|x| x.trim()).filter(|x| !x.is_empty()).collect();
+        if list.len() > 8 || list.iter().any(|ip| ip.parse::<std::net::Ipv4Addr>().is_err()) {
+            return Err(ApiError::bad("cdn_edge_ips must be up to 8 IPv4 addresses"));
+        }
+        set(&pool, "cdn_edge_ips", &list.join(",")).await?;
     }
     if let Some(notifications) = &body.notifications {
         for (event, enabled) in notifications {

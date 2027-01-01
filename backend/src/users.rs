@@ -60,6 +60,7 @@ pub fn row_to_json(r: &sqlx::sqlite::SqliteRow) -> Value {
         // Per-user sponsored-channel opt-in (migration 0013);
         // missing column (pre-migration row) = opted in.
         "sponsor_enabled": r.try_get::<i64,_>("sponsor_enabled").unwrap_or(1) != 0,
+        "connection_route": r.try_get::<String,_>("connection_route").unwrap_or_else(|_| "all".into()),
     });
     // Online is set by annotate_users from fresh not-ended
     // connections only; last_seen alone must not pin a user online.
@@ -375,8 +376,16 @@ pub struct CreateUser {
     /// Pass through the Telegram sponsored channel; absent = true
     /// (existing behaviour). False = non-sponsor secret always.
     pub sponsor_enabled: Option<bool>,
+    pub connection_route: Option<String>,
 }
-
+pub fn normalize_connection_route(v: Option<&str>) -> ApiResult<String> {
+    match v.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") | Some("all") => Ok("all".into()),
+        Some("cdn") => Ok("cdn".into()),
+        Some("direct") => Ok("direct".into()),
+        Some(o) => Err(ApiError::bad(format!("invalid connection_route: {o} (cdn|direct|all)"))),
+    }
+}
 pub fn validate_lifecycle(device_limit: Option<i64>, expiry_message: Option<&str>) -> ApiResult<()> {
     if device_limit.is_some_and(|d| !(0..=10_000).contains(&d)) {
         // Explicit range + meaning: a bare "invalid device_limit"
@@ -608,8 +617,8 @@ pub async fn create(
     let id = sqlx::query(
         "INSERT INTO users(username,note,enabled,expires_at,volume_limit_bytes,created_at,updated_at,\
                            owner_admin_id,start_at,device_limit,expiry_message,\
-                           speed_limit_up_kbps,speed_limit_down_kbps,sponsor_enabled) \
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+                           speed_limit_up_kbps,speed_limit_down_kbps,sponsor_enabled,connection_route) \
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
         .bind(&username).bind(body.note.clone().unwrap_or_default())
         .bind(if body.enabled.unwrap_or(true) { 1 } else { 0 })
         .bind(expires_at).bind(volume).bind(now()).bind(now())
@@ -618,6 +627,7 @@ pub async fn create(
         .bind(body.expiry_message.clone().unwrap_or_default())
         .bind(speed_up).bind(speed_down)
         .bind(if body.sponsor_enabled.unwrap_or(true) { 1 } else { 0 })
+        .bind(normalize_connection_route(body.connection_route.as_deref())?)
         .execute(&mut *tx).await?.last_insert_rowid();
     for (proto, cred, extra) in protocols::generate_credentials(id) {
         let enabled = proto_list.as_ref()
@@ -754,6 +764,7 @@ pub struct UpdateUser {
     pub inbound_ids: Option<Vec<i64>>,
     /// Present = set sponsored-channel opt-in for this user.
     pub sponsor_enabled: Option<bool>,
+    pub connection_route: Option<String>,
 }
 
 pub async fn update(
@@ -916,6 +927,10 @@ pub async fn update(
     }
     if body.inbound_ids.is_some() {
         set_user_inbounds_on(&mut *tx, id, body.inbound_ids.as_deref()).await?;
+    }
+    if body.connection_route.is_some() {
+        let route = normalize_connection_route(body.connection_route.as_deref())?;
+        sqlx::query("UPDATE users SET connection_route=? WHERE id=?").bind(&route).bind(id).execute(&mut *tx).await?;
     }
     if let Some(se) = body.sponsor_enabled {
         sqlx::query("UPDATE users SET sponsor_enabled=? WHERE id=?")
@@ -1526,6 +1541,11 @@ pub async fn links(State(state): State<AppState>, Extension(ctx): Extension<Admi
 
 #[cfg(test)]
 mod tests {
+    #[test] fn connection_route_validation() {
+        assert_eq!(normalize_connection_route(None).unwrap(),"all");
+        assert_eq!(normalize_connection_route(Some("CDN")).unwrap(),"cdn");
+        assert!(normalize_connection_route(Some("x")).is_err());
+    }
     use super::*;
     #[test]
     fn amneziawg_legacy_input_maps_to_wireguard() {

@@ -1170,14 +1170,14 @@ async fn health_check_shape_and_auth() {
         // UDP protocols must not be TCP-probed (false offline).
         if matches!(item["protocol"].as_str(), Some("wireguard")) {
             assert_eq!(item["test_type"], "udp_icmp", "{item}");
-            assert!(item["status"] == "needs_review" || item["status"] == "data_disruption", "{item}");
+            assert!(matches!(item["status"].as_str(), Some("unknown"|"unreachable")), "{item}");
         } else {
             assert_eq!(item["test_type"], "tcp_connect", "{item}");
         }
         assert!(item["last_checked"].as_i64().unwrap() > 0);
         assert!(item["host"].is_string() && item["port"].as_i64().unwrap() > 0);
         if item["protocol"] == "mtproto" {
-            assert_eq!(item["status"], "disabled");
+            assert_eq!(item["status"], "offline");
         } else if item["test_type"] == "tcp_connect" {
             assert_eq!(item["online"], false, "{item}");
             assert!(item["error"].as_str().unwrap().len() > 3, "{item}");

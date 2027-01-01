@@ -472,6 +472,16 @@ pub async fn udp_probe(host: &str, port: i64, timeout: std::time::Duration)
 /// (3s timeout each) against every configured protocol host:port.
 /// Latency here is TCP connect time, not ICMP ping and not proof the
 /// protocol handshake works; `test_type` says exactly what was measured.
+pub fn classify_health(enabled: bool, tcp_ok: Option<bool>, latency_ms: Option<f64>, handshake_ok: Option<bool>) -> &'static str {
+    if !enabled { return "offline"; }
+    match (tcp_ok, handshake_ok) {
+        (Some(false), _) => "unreachable",
+        (Some(true), Some(true)) if latency_ms.is_some_and(|m| m > 1000.0) => "degraded",
+        (Some(true), Some(true)) => "online",
+        (Some(true), Some(false)) => "degraded",
+        _ => "unknown",
+    }
+}
 pub async fn health_check(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let pool = state.pool().await;
     let map = settings::get_all(&pool).await;
@@ -530,6 +540,17 @@ pub async fn health_check(State(state): State<AppState>) -> ApiResult<Json<Value
     for t in tasks {
         items.push(t.await.unwrap_or_else(|_| json!({"status": "error",
             "online": false, "error": "probe task failed"})));
+    }
+    for item in &mut items {
+        let route = if item["host"].as_str().is_some_and(|h| h == front) { "cdn" } else { "direct" };
+        item["route"] = json!(route);
+        item["tcp"] = json!(if item["latency_ms"].is_number() { "ok" } else if item["enabled"].as_bool()==Some(true) { "failed" } else { "not_tested" });
+        item["tls"] = json!("not_tested"); item["handshake"] = json!("not_tested");
+        item["data_transfer"] = json!("not_tested");
+        item["health_state"] = json!(classify_health(item["enabled"].as_bool().unwrap_or(false),
+            if item["latency_ms"].is_number() { Some(true) } else if item["enabled"].as_bool()==Some(true) { Some(false) } else { None },
+            item["latency_ms"].as_f64(), None));
+        item["status"] = item["health_state"].clone();
     }
     // Persist last result per protocol for /api/protocols/diagnostics.
     for item in &items {
@@ -642,6 +663,12 @@ pub async fn logs(State(state): State<AppState>, Query(q): Query<LogsQ>)
 
 #[cfg(test)]
 mod tests {
+    #[test] fn health_states_honest() {
+        assert_eq!(classify_health(true,Some(true),Some(10.0),None),"unknown");
+        assert_eq!(classify_health(true,Some(true),Some(10.0),Some(true)),"online");
+        assert_eq!(classify_health(true,Some(false),None,None),"unreachable");
+        assert_eq!(classify_health(false,None,None,None),"offline");
+    }
     use super::*;
     #[test]
     fn parsers() {

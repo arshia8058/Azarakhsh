@@ -202,7 +202,7 @@ pub async fn dashboard(State(state): State<AppState>, Extension(ctx): Extension<
             for svc in &services {
                 let proto = svc["id"].as_str().unwrap_or("");
                 if svc["enabled"].as_bool() == Some(true)
-                    && map.get(&format!("diag_{proto}_status")).map(|v| v.as_str()) == Some("data_disruption") {
+                    && map.get(&format!("diag_{proto}_status")).map(|v| v.as_str()) == Some("data_disruption") || map.get(&format!("diag_{proto}_status")).map(|v| v.as_str()) == Some("unreachable") {
                     alerts.push(json!({"type": "core_service_down", "protocol": proto,
                         "last_checked": map.get(&format!("diag_{proto}_last_checked"))
                             .and_then(|v| v.parse::<i64>().ok()),

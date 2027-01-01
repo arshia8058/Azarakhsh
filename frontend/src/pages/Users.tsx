@@ -52,6 +52,7 @@ function UserForm({ initial, onClose, onSaved }: { initial?: any; onClose: () =>
   const [enabled, setEnabled] = useState(initial ? userStatus(initial) !== 'disabled' : true);
   // Sponsored-channel opt-in: default checked (existing behaviour).
   const [sponsorEnabled, setSponsorEnabled] = useState(initial ? initial.sponsor_enabled !== false : true);
+  const [connectionRoute, setConnectionRoute] = useState(initial?.connection_route ?? 'all');
   const [protos, setProtos] = useState<string[]>(() => {
     const p = initial?.protocols;
     if (Array.isArray(p)) return p
@@ -105,7 +106,7 @@ function UserForm({ initial, onClose, onSaved }: { initial?: any; onClose: () =>
       speed_limit_down_mbps: speedDown ? Number(speedDown) : 0,
       expiry_message: expiryMessage,
       inbound_ids: ibSel,
-      sponsor_enabled: sponsorEnabled,
+      sponsor_enabled: sponsorEnabled, connection_route: connectionRoute,
     };
     if (!initial && days) body.duration_days = Number(days);
     try {
@@ -130,6 +131,14 @@ function UserForm({ initial, onClose, onSaved }: { initial?: any; onClose: () =>
           : <div><label className={label}>{t('expiry')}</label>
               <input className={input} type="date" value={expiry} onChange={e => setExpiry(e.target.value)} dir="ltr" /></div>}
       </div>
+      </FormSection>
+      <FormSection title="مسیر اتصال (Connection Route)">
+        <div className="flex flex-wrap gap-2">
+          {[['cdn','فقط CDN'],['direct','فقط Direct'],['all','همه مسیرها (All)']].map(([v,l]) =>
+            <label key={v} className={`bolt-cut-sm ${chipCls(connectionRoute===v)}`}>
+              <input type="radio" name="connection_route" checked={connectionRoute===v} onChange={()=>setConnectionRoute(v)} />{l}</label>)}
+        </div>
+        <p className="text-[11px] text-muted">پروکسی تلگرام و پروتکل‌های UDP فقط Direct هستند؛ CDN آروان آن‌ها را عبور نمی‌دهد.</p>
       </FormSection>
       <FormSection title={t('protocol')}>
       <div><label className={label}>{t('protocol')}</label>

@@ -112,7 +112,8 @@ pub fn client_link(protocol: &str, credential: &str, extra: &Value, ctx: &LinkCt
         else { format!("&path={}", urlencode(ctx.path)) };
     // WS clients need an explicit Host header value; without host=
     // several clients send the IP and CDN/reverse-proxy routing fails.
-    let host_q = if matches!(transport, "ws" | "httpupgrade" | "xhttp") { format!("&host={}", urlencode(h)) } else { String::new() };
+    let ws_host = if h.parse::<std::net::IpAddr>().is_ok() && !ctx.sni.is_empty() { ctx.sni } else { h };
+    let host_q = if matches!(transport, "ws" | "httpupgrade" | "xhttp") { format!("&host={}", urlencode(ws_host)) } else { String::new() };
     // SNI only makes sense with TLS/Reality; emitting sni= with
     // security=none confuses strict parsers.
     let sni_q = if security == "tls" || security == "reality" {
@@ -138,6 +139,7 @@ pub fn client_link(protocol: &str, credential: &str, extra: &Value, ctx: &LinkCt
     // grpc gun mode is what nginx grpc_pass + sing-box expect;
     // vless packetEncoding=xudp carries UDP (DNS/QUIC) over the
     // TCP transport instead of leaking/failing on filtered UDP.
+    let xudp_q = if transport=="ws" { "" } else { "&packetEncoding=xudp" };
     let grpc_q = if transport == "grpc" { "&mode=gun" } else { "" };
     // xhttp clients default mode varies; pin it so the link matches
     // the xray sidecar server config (xhttp_mode extra / backfill).
@@ -180,7 +182,7 @@ pub fn client_link(protocol: &str, credential: &str, extra: &Value, ctx: &LinkCt
         }
     }
     Ok(match protocol {
-        "vless" => format!("vless://{credential}@{h}:{p}?encryption=none&security={security}&type={transport}{mode_q}{grpc_q}&packetEncoding=xudp{sni_q}{reality_q}{fp_q}{alpn_q}{host_q}{path_q}#{name}"),
+        "vless" => format!("vless://{credential}@{h}:{p}?encryption=none&security={security}&type={transport}{mode_q}{grpc_q}{xudp_q}{sni_q}{reality_q}{fp_q}{alpn_q}{host_q}{path_q}#{name}"),
         "vmess" => {
             let cfg = json!({"v":"2","ps":ctx.name,"add":h,"port":p.to_string(),"id":credential,
                 // aid=0 selects VMess AEAD; scy must be explicit:
@@ -190,7 +192,7 @@ pub fn client_link(protocol: &str, credential: &str, extra: &Value, ctx: &LinkCt
                 // supported by sing-box, Xray and v2rayNG alike
                 // (verified locally sing-box<->sing-box and
                 // Xray-client -> sing-box, ws transport).
-                "aid":"0","scy":"aes-128-gcm","net":transport,"type":"none","host":h,
+                "aid":"0","scy":"aes-128-gcm","net":transport,"type":"none","host":if h.parse::<std::net::IpAddr>().is_ok() && !ctx.sni.is_empty() { ctx.sni } else { h },
                 // grpc: path IS the serviceName, no leading slash
                 // (core service_name has none; a slash makes some
                 // clients POST a different method path and 404).
@@ -2182,7 +2184,7 @@ pub async fn diagnostics(State(state): State<crate::AppState>) -> ApiResult<Json
                 || (*p == "mtproto" && ps.mtproto_secret.is_empty())
                 || host.is_empty() || host == "example.com" {
                 "config_error"
-            } else if diag_status == "data_disruption"
+            } else if matches!(diag_status.as_str(), "data_disruption"|"unreachable"|"degraded")
                 || diag_status == "offline" { "data_disruption" }
             else if diag_status == "running" { "running" }
             else if diag_status == "checking" { "checking" }

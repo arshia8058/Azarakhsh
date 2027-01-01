@@ -206,12 +206,19 @@ pub async fn build_links(pool: &SqlitePool, user: &Value) -> ApiResult<Vec<(Stri
     // link below (domain inbounds, direct-host fallback, MTProto
     // shared-front) resolves against this one domain.
     let front = crate::inbounds::effective_front_domain_from_map(&map);
+    let route = user["connection_route"].as_str().unwrap_or("all");
+    let cdn_domain = crate::inbounds::normalize_front_domain(map.get("cdn_domain").map(|s| s.as_str()).unwrap_or(""));
+    let cdn_ips: Vec<String> = map.get("cdn_edge_ips").cloned().unwrap_or_default()
+        .split(',').map(|x| x.trim().to_string()).filter(|x| x.parse::<std::net::Ipv4Addr>().is_ok()).collect();
     for ib in crate::inbounds::list_inbounds(pool).await.iter().filter(|i| i.enabled && settings::protocol_settings(&map,&i.protocol).enabled)
         .filter(|i| selected.as_ref().is_none_or(|ids| ids.contains(&i.id))) {
         if let Some(r) = rows.iter().find(|r| r.get::<String, _>("protocol") == ib.protocol) {
             let extra: Value = serde_json::from_str(&r.get::<String, _>("extra_json"))
                 .map_err(|e| ApiError::internal(format!(
                     "corrupt extra_json for {}: {e}", ib.protocol)))?;
+            // CDN-only duplicate inbounds (live hack rows) are not direct.
+            let is_cdn_row = ib.tag.to_ascii_lowercase().contains("cdnarvan");
+            if route != "cdn" && !is_cdn_row {
             match crate::inbounds::inbound_link_with(ib,
                 &credentials[&ib.protocol], &extra, &host, &geo,
                 &front, crate::inbounds::front_port()) {
@@ -222,9 +229,21 @@ pub async fn build_links(pool: &SqlitePool, user: &Value) -> ApiResult<Vec<(Stri
                     "subscription link skipped: inbound {} protocol {}: {e}",
                     ib.tag, ib.protocol),
             }
+            }
+            if route != "direct" && ib.transport == "ws" && !cdn_domain.is_empty() {
+                let ips: Vec<String> = if cdn_ips.is_empty() { vec![cdn_domain.clone()] } else { cdn_ips.clone() };
+                for ip in &ips {
+                    match crate::inbounds::inbound_link_cdn(ib,&credentials[&ib.protocol],&extra,&geo,ip,&cdn_domain) {
+                        Ok(link) => out.push((ib.protocol.clone(), link)),
+                        Err(e) => tracing::warn!("cdn link skipped {}: {e}", ib.tag),
+                    }
+                }
+            }
         }
     }
     for proto in protocols::PROTOCOLS {
+        // UDP/raw/MTProto cannot traverse HTTP CDN: direct route only.
+        if route == "cdn" { continue; }
         // Inbound protocols handled above.
         if crate::inbounds::INBOUND_PROTOCOLS.contains(&proto) { continue; }
         let ps = settings::protocol_settings(&map, proto);
